@@ -1,11 +1,101 @@
 import { defaults } from "./settings-models-ui.js";
+import type { ButtonFn, DomQuery, ElementText, ElFn, IconFn, Notice } from "./renderer-types.js";
 export { mountModelAtelier } from "./settings-models-ui.js";
 export { mountCatalog } from "./settings-catalog-ui.js";
+
+/** One settings page: its group in the rail and the words that find it. */
+interface SettingsPage { group: string; terms: string }
+/** What a form reports to the rail. The rail shows the worst one. */
+type SaveState = "saved" | "dirty" | "pending" | "saving" | "failed";
+interface SaveTracker {
+  /** Section key of the page that holds the form. Absent for an ID without an element. */
+  page?: string;
+  value: string;
+  retry?: () => unknown;
+  message?: string;
+}
+type Timer = ReturnType<typeof setTimeout> | number;
+type FormField = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+/** Whatever the search lists: a field, a button, a disclosure or a `data-search` element. */
+type SearchControl = HTMLElement & Partial<Pick<HTMLInputElement, "labels" | "name">>;
+
+/** One search result. `name` ranks above `title`, which can carry the group's legend. */
+interface SearchHit {
+  title: string;
+  name: string;
+  section: string;
+  weight: number;
+  terms: string;
+  run(): void;
+}
+
+/** Something searchable that is not a setting itself, such as a model or an MCP server. */
+export interface SettingsEntity {
+  title: string;
+  section: string;
+  terms?: string;
+  /** Filters without the "@" that keep this entry. */
+  tags: Array<string | undefined>;
+  run(): void;
+}
+
+/** A card of the overview. It opens the page `key` unless it has its own action. */
+export interface SettingsSummaryCard {
+  key: string;
+  symbol: string;
+  status?: "ready" | "attention" | null;
+  title: string;
+  value: ElementText;
+  note?: string;
+  run?(): void;
+}
+
+export interface SettingsAttentionItem {
+  key: string;
+  title: string;
+  note: string;
+  run(): void;
+}
+
+export interface AutosaveOptions {
+  /** Whether changes are saved now. The desktop window decides by default. */
+  enabled?(): boolean;
+}
+
+export interface ManualFormOptions {
+  read?(): string;
+  restore(): void;
+  save(): Promise<unknown>;
+}
+
+export interface SettingsDeps {
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
+  notice: Notice;
+  /** Opens a `.view` section by its ID. */
+  show(view: string): void;
+  /** Goes to a page, and to one of its settings or subsections. Former names resolve too. */
+  navigate(section: string, anchor?: string): void;
+  onNavigate?(push: boolean, restoring: boolean): void;
+  copy(text: string): Promise<void>;
+  entities(): SettingsEntity[];
+  facts(): { summary: SettingsSummaryCard[]; attention: SettingsAttentionItem[] };
+  /** "config" when a configuration file sets the value. */
+  origin(id: string): string | undefined;
+  /** Whether this window can save preferences. */
+  native(): boolean;
+  /** The color palette has no single control to reset. */
+  resets: { palette(): void; paletteChanged(): boolean };
+  /** Draws rows that only exist on demand before a link looks for them. */
+  reveal(section: string, anchor: string): void;
+}
 
 // Settings shell: page registry, deep links, search, provenance and save state.
 // Section keys are public: links, the command palette and the server's settings
 // search use them. Renamed pages keep their former names as aliases.
-const pages = {
+const pages: Record<string, SettingsPage> = {
   overview: { group: "", terms: "start home summary" },
   interface: { group: "General", terms: "general appearance theme themes gallery colors look density" },
   "chat-input": { group: "General", terms: "composer queue steer send" },
@@ -24,7 +114,7 @@ const pages = {
   advanced: { group: "System", terms: "reset export diagnostics" },
   about: { group: "System", terms: "version license" },
 };
-const aliases = {
+const aliases: Record<string, string> = {
   general: "interface", appearance: "interface", theme: "interface", chat: "chat-input", composer: "chat-input",
   dictation: "voice", microphone: "voice", speech: "voice",
   keyboard: "shortcuts", keymap: "shortcuts", providers: "models", reasoning: "models", behavior: "agent",
@@ -32,15 +122,15 @@ const aliases = {
   plugins: "integrations", extensions: "integrations", project: "workspace", trust: "workspace",
   sources: "memory", permissions: "security", sandbox: "security", system: "advanced",
 };
-const sectionKey = value => Object.hasOwn(pages, value) ? value : Object.hasOwn(aliases, value) ? aliases[value] : null;
+const sectionKey = (value: string) => Object.hasOwn(pages, value) ? value : Object.hasOwn(aliases, value) ? aliases[value] : null;
 
-const scopes = {
+const scopes: Record<string, [label: string, description: string]> = {
   global: ["Global", "Saved in your profile. Applies to every project on this computer."],
   project: ["Project", "Saved for the selected project only."],
   chat: ["This chat", "Saved with the current chat. Overrides the global default."],
   device: ["Device", "Saved in this window’s local storage. It is not part of your profile."],
 };
-const filterInfo = [
+const filterInfo: Array<[token: string, description: string]> = [
   ["@modified", "Changed from the default"], ["@global", "Applies to every project"], ["@project", "Applies to one project"],
   ["@chat", "Applies to one chat"], ["@device", "Applies to this device"], ["@needs-attention", "Needs an action from you"],
   ["@advanced", "Advanced and diagnostics"], ["@theme", "Theme and colors"], ["@model", "Models and providers"],
@@ -48,29 +138,29 @@ const filterInfo = [
 ];
 const recentsKey = "penguin.settingsRecents";
 
-export function mountSettings({ $, show, button, el, icon, onNavigate, navigate, copy, notice, entities, facts, origin, native, resets, reveal }) {
-  const layout = document.querySelector(".settings-layout");
+export function mountSettings({ $, show, button, el, icon, onNavigate, navigate, copy, notice, entities, facts, origin, native, resets, reveal }: SettingsDeps) {
+  const layout = document.querySelector<HTMLElement>(".settings-layout")!;
   const nav = $("settings-categories");
-  const items = [...nav.querySelectorAll("[data-settings]")];
-  const panels = [...document.querySelectorAll("[data-settings-panel]")];
-  const search = $("settings-search");
+  const items = [...nav.querySelectorAll<HTMLElement>("[data-settings]")];
+  const panels = [...document.querySelectorAll<HTMLElement>("[data-settings-panel]")];
+  const search = $<HTMLInputElement>("settings-search");
   const results = $("settings-results");
-  const detail = document.querySelector(".settings-detail");
+  const detail = document.querySelector<HTMLElement>(".settings-detail")!;
   const anchors = $("settings-anchors");
   const popover = $("setting-popover");
-  const panelFor = key => panels.find(panel => panel.dataset.settingsPanel === key);
-  const itemFor = key => items.find(item => item.dataset.settings === key);
-  const label = key => itemFor(key)?.textContent.trim() ?? key;
+  const panelFor = (key: string) => panels.find(panel => panel.dataset.settingsPanel === key);
+  const itemFor = (key: string) => items.find(item => item.dataset.settings === key);
+  const label = (key: string) => itemFor(key)?.textContent.trim() ?? key;
   const current = () => items.find(item => item.hasAttribute("aria-current"))?.dataset.settings ?? "overview";
 
   // ---- Pages -------------------------------------------------------------
-  function subsections(panel) {
-    return [...panel.querySelectorAll("[data-subsection]")].filter(section => !section.hidden);
+  function subsections(panel: HTMLElement) {
+    return [...panel.querySelectorAll<HTMLElement>("[data-subsection]")].filter(section => !section.hidden);
   }
 
   const spy = new IntersectionObserver(entries => {
     for (const entry of entries) {
-      const chip = anchors.querySelector('[data-anchor="' + CSS.escape(entry.target.dataset.subsection) + '"]');
+      const chip = anchors.querySelector<HTMLElement>('[data-anchor="' + CSS.escape((entry.target as HTMLElement).dataset.subsection!) + '"]');
       if (chip) chip.dataset.visible = String(entry.isIntersecting);
     }
     const first = anchors.querySelector('[aria-current][data-visible="true"]') ??
@@ -81,13 +171,13 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     }
   }, { root: detail, rootMargin: "-56px 0px 0px 0px" });
 
-  function renderAnchors(panel) {
+  function renderAnchors(panel: HTMLElement) {
     spy.disconnect();
     const sections = subsections(panel);
     anchors.hidden = sections.length < 2;
     anchors.replaceChildren(...sections.map(section => {
       const chip = button(section.dataset.label, () => {
-        navigate(panel.dataset.settingsPanel, section.dataset.subsection);
+        navigate(panel.dataset.settingsPanel!, section.dataset.subsection);
       }, "anchor-chip");
       chip.dataset.anchor = section.dataset.subsection;
       spy.observe(section);
@@ -95,7 +185,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     }));
   }
 
-  function select(key, restoring = false) {
+  function select(key: string, restoring = false) {
     const panel = panelFor(key);
     if (!panel) return false;
     for (const item of items) {
@@ -117,12 +207,12 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   nav.onclick = event => {
-    const item = event.target.closest("[data-settings]");
-    if (item) navigate(item.dataset.settings);
+    const item = (event.target as Element).closest<HTMLElement>("[data-settings]");
+    if (item) navigate(item.dataset.settings!);
   };
   nav.onkeydown = event => {
-    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-    const index = items.indexOf(document.activeElement);
+    const step = ({ ArrowDown: 1, ArrowUp: -1 } as Record<string, number | undefined>)[event.key];
+    const index = items.indexOf(document.activeElement as HTMLElement);
     if (!step || index < 0) return;
     event.preventDefault();
     items[(index + step + items.length) % items.length].focus();
@@ -131,9 +221,9 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     layout.dataset.page = "list";
     itemFor(current())?.focus();
   };
-  for (const link of detail.querySelectorAll("[data-open-view]")) {
+  for (const link of detail.querySelectorAll<HTMLElement>("[data-open-view]")) {
     link.onclick = () => {
-      const view = link.dataset.openView;
+      const view = link.dataset.openView!;
       show(view);
       const heading = $(view + "-title");
       heading.tabIndex = -1;
@@ -142,29 +232,29 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   // ---- Scope highlighting -------------------------------------------------
-  const scopeOf = node => {
+  const scopeOf = (node: HTMLElement) => {
     const own = node.dataset.scope && Object.hasOwn(scopes, node.dataset.scope) ? node.dataset.scope : null;
-    return own ?? node.closest("[data-scope-strip]")?.dataset.scopeStrip ??
-      node.closest(".section-block")?.querySelector("[data-scope-chip]")?.dataset.scopeChip ?? null;
+    return own ?? node.closest<HTMLElement>("[data-scope-strip]")?.dataset.scopeStrip ??
+      node.closest(".section-block")?.querySelector<HTMLElement>("[data-scope-chip]")?.dataset.scopeChip ?? null;
   };
   let scopeChoice = "all";
-  function renderScopes(panel) {
+  function renderScopes(panel: HTMLElement) {
     const host = $("settings-scope-filter");
-    const blocks = [...panel.querySelectorAll(".section-block, [data-scope-strip]")].filter(block => !block.hidden);
-    const present = [...new Set(blocks.map(scopeOf).filter(Boolean))];
-    const choices = [...(present.length > 1 ? present.map(key => [key, scopes[key][0]]) : []),
-      ...(panel.querySelector("[data-modified]") ? [["modified", "Changed"]] : [])];
+    const blocks = [...panel.querySelectorAll<HTMLElement>(".section-block, [data-scope-strip]")].filter(block => !block.hidden);
+    const present = [...new Set(blocks.map(scopeOf).filter(Boolean) as string[])];
+    const choices: Array<[value: string, text: string]> = [...(present.length > 1 ? present.map((key): [string, string] => [key, scopes[key][0]]) : []),
+      ...(panel.querySelector("[data-modified]") ? [["modified", "Changed"] as [string, string]] : [])];
     host.hidden = !choices.length;
-    const apply = value => {
+    const apply = (value: string) => {
       scopeChoice = value;
-      for (const chip of host.children) chip.setAttribute("aria-pressed", String(chip.dataset.scopeFilter === value));
+      for (const chip of host.children as HTMLCollectionOf<HTMLElement>) chip.setAttribute("aria-pressed", String(chip.dataset.scopeFilter === value));
       for (const block of blocks) {
         block.classList.toggle("scope-dimmed", value === "modified" ? !block.querySelector("[data-modified]")
           : value !== "all" && scopeOf(block) !== value);
       }
     };
-    const focused = host.contains(document.activeElement) ? document.activeElement.dataset.scopeFilter : undefined;
-    host.replaceChildren(...(choices.length ? [["all", "All"], ...choices] : []).map(([value, text]) => {
+    const focused = host.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.scopeFilter : undefined;
+    host.replaceChildren(...(choices.length ? [["all", "All"] as [string, string], ...choices] : []).map(([value, text]) => {
       const chip = button(text, () => apply(value), "filter-chip");
       chip.dataset.scopeFilter = value;
       return chip;
@@ -172,45 +262,45 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     apply(choices.some(([value]) => value === scopeChoice) ? scopeChoice : "all");
     // This row is redrawn after every save. Keep the keyboard position, also when the focused chip is gone.
     if (focused) {
-      (host.querySelector('[data-scope-filter="' + focused + '"]') ?? host.querySelector('[aria-pressed="true"]') ?? $("settings-page-title"))
+      (host.querySelector<HTMLElement>('[data-scope-filter="' + focused + '"]') ?? host.querySelector<HTMLElement>('[aria-pressed="true"]') ?? $<HTMLElement>("settings-page-title"))
         .focus({ preventScroll: true });
     }
   }
 
   // ---- Setting IDs ---------------------------------------------------------
-  const settingNodes = () => [...detail.querySelectorAll("[data-setting-id]")];
+  const settingNodes = () => [...detail.querySelectorAll<HTMLElement>("[data-setting-id]")];
   // "section.anchor" wins. Anchors that moved to another page still resolve by
   // their last part, so every link from an earlier version keeps working.
-  function settingNode(section, anchor) {
+  function settingNode(section: string, anchor: string): HTMLElement | null {
     const wanted = anchor.replaceAll("/", ".");
     // Model rows are drawn on demand.
     reveal(section, wanted);
     const nodes = settingNodes();
     const panel = panelFor(section);
     return nodes.find(node => node.dataset.settingId === section + "." + wanted) ??
-      nodes.find(node => node.dataset.settingId.endsWith("." + wanted)) ??
+      nodes.find(node => node.dataset.settingId!.endsWith("." + wanted)) ??
       (panel && subsections(panel).find(node => node.dataset.subsection === wanted)) ?? null;
   }
 
   const focusable = 'input, select, textarea, [tabindex="-1"], summary, button:not(.setting-menu, .scope)';
-  function controlOf(node) {
+  function controlOf(node: HTMLElement): HTMLElement {
     if (node.matches("input, select, textarea, button")) return node;
-    return node.querySelector("[data-setting-focus]") ?? node.querySelector('input[type="radio"]:checked') ??
-      node.querySelector("input, select, textarea") ?? node.querySelector(focusable) ?? node;
+    return node.querySelector<HTMLElement>("[data-setting-focus]") ?? node.querySelector<HTMLElement>('input[type="radio"]:checked') ??
+      node.querySelector<HTMLElement>("input, select, textarea") ?? node.querySelector<HTMLElement>(focusable) ?? node;
   }
 
-  function flash(node) {
+  function flash(node: Element) {
     for (const previous of detail.querySelectorAll(".setting-target")) previous.classList.remove("setting-target");
     node.classList.add("setting-target");
     setTimeout(() => node.classList.remove("setting-target"), 1600);
   }
 
-  function focusControl(control) {
-    for (let disclosure = control.closest("details"); disclosure; disclosure = disclosure.parentElement.closest("details")) disclosure.open = true;
+  function focusControl(control: HTMLElement) {
+    for (let disclosure = control.closest("details"); disclosure; disclosure = disclosure.parentElement!.closest("details")) disclosure.open = true;
     // Prompt fields depend on the selected mode. Never change it during search.
-    if (control.closest("#prompt-settings [hidden]")) control = $("prompt-settings").elements.promptMode;
+    if (control.closest("#prompt-settings [hidden]")) control = ($<HTMLFormElement>("prompt-settings").elements as HTMLFormControlsCollection & { promptMode: HTMLElement }).promptMode;
     if (control.matches(":disabled")) {
-      control = control.closest("label, .setting, .section-block, .settings-links") ?? control.parentElement;
+      control = control.closest<HTMLElement>("label, .setting, .section-block, .settings-links") ?? control.parentElement!;
       control.tabIndex = -1;
     }
     if (!control.matches("a[href], input, select, textarea, button, summary, [tabindex]")) control.tabIndex = -1;
@@ -219,16 +309,16 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     flash(control.closest(".setting, [data-setting-id]") ?? control);
   }
 
-  function open(section, anchor, restoring = false) {
+  function open(section: string, anchor?: string, restoring = false) {
     const key = sectionKey(section);
     if (!key) return;
     const node = anchor ? settingNode(key, anchor) : null;
-    const home = node?.closest("[data-settings-panel]")?.dataset.settingsPanel ?? key;
+    const home = node?.closest<HTMLElement>("[data-settings-panel]")?.dataset.settingsPanel ?? key;
     select(home, restoring);
     if (!node) return home;
     if (node.dataset.subsection === anchor) {
-      anchors.querySelector('[data-anchor="' + CSS.escape(anchor) + '"]')?.setAttribute("aria-current", "location");
-      const heading = node.querySelector("h2, summary") ?? node;
+      anchors.querySelector('[data-anchor="' + CSS.escape(anchor!) + '"]')?.setAttribute("aria-current", "location");
+      const heading = node.querySelector<HTMLElement>("h2, summary") ?? node;
       if (!heading.matches("summary")) heading.tabIndex = -1;
       heading.focus({ preventScroll: true });
       node.scrollIntoView({ block: "start" });
@@ -237,54 +327,54 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   // ---- Values, defaults and provenance --------------------------------------
-  function valueOf(node) {
+  function valueOf(node: HTMLElement): string | boolean | undefined {
     const radio = node.querySelector('input[type="radio"]');
-    if (radio) return node.querySelector('input[type="radio"]:checked')?.value ?? "";
-    const control = node.querySelector("input:not(.setting-menu), select, textarea");
-    return !control ? undefined : control.type === "checkbox" ? control.checked : control.value;
+    if (radio) return node.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.value ?? "";
+    const control = node.querySelector<FormField>("input:not(.setting-menu), select, textarea");
+    return !control ? undefined : control.type === "checkbox" ? (control as HTMLInputElement).checked : control.value;
   }
-  function nameOf(node) {
+  function nameOf(node: HTMLElement) {
     const legend = node.querySelector("legend");
     const own = node.querySelector("label");
     return (legend?.textContent || (own && text(own)) || own?.textContent || node.dataset.label ||
-      node.querySelector("h2, summary") && text(node.querySelector("h2, summary")) || node.dataset.settingId).trim();
+      node.querySelector("h2, summary") && text(node.querySelector("h2, summary")!) || node.dataset.settingId!).trim();
   }
-  const changed = node => {
-    const id = node.dataset.settingId;
+  const changed = (node: HTMLElement) => {
+    const id = node.dataset.settingId!;
     if (id === "interface.palette") return Boolean(resets.paletteChanged());
-    return Object.hasOwn(defaults, id) && valueOf(node) !== undefined && valueOf(node) !== defaults[id];
+    return Object.hasOwn(defaults, id) && valueOf(node) !== undefined && valueOf(node) !== (defaults as Record<string, string | boolean>)[id];
   };
   function refreshModified() {
-    for (const node of detail.querySelectorAll(".setting[data-setting-id]")) {
+    for (const node of detail.querySelectorAll<HTMLElement>(".setting[data-setting-id]")) {
       node.toggleAttribute("data-modified", changed(node));
     }
   }
-  function reset(node) {
-    const id = node.dataset.settingId;
+  function reset(node: HTMLElement) {
+    const id = node.dataset.settingId!;
     if (id === "interface.palette") return resets.palette();
-    const value = defaults[id];
+    const value = (defaults as Record<string, string | boolean>)[id];
     const control = node.querySelector('input[type="radio"]')
-      ? node.querySelector('input[type="radio"][value="' + CSS.escape(value) + '"]')
-      : node.querySelector("input, select, textarea");
+      ? node.querySelector<HTMLInputElement>('input[type="radio"][value="' + CSS.escape(value as string) + '"]')
+      : node.querySelector<FormField>("input, select, textarea");
     if (!control) return;
-    if (typeof value === "boolean") control.checked = value;
-    else if (control.type === "radio") control.checked = true;
+    if (typeof value === "boolean") (control as HTMLInputElement).checked = value;
+    else if (control.type === "radio") (control as HTMLInputElement).checked = true;
     else control.value = value;
     for (const type of ["input", "change"]) control.dispatchEvent(new Event(type, { bubbles: true }));
     refreshModified();
   }
 
-  const linkFor = id => {
+  const linkFor = (id: string) => {
     const [section, ...rest] = id.split(".");
     return "#settings/" + section + "/" + rest.map(encodeURIComponent).join("/");
   };
-  async function copied(value, message) {
+  async function copied(value: string, message: string) {
     try { await copy(value); notice(message, "success"); }
     catch { notice("Could not copy. Select the text to copy it manually.", "warning"); }
   }
 
-  let popoverOwner;
-  function openPopover(owner, title, children) {
+  let popoverOwner: HTMLElement | undefined;
+  function openPopover(owner: HTMLElement, title: string, children: Node[]) {
     if (popover.matches(":popover-open")) popover.hidePopover();
     popoverOwner = owner;
     popover.setAttribute("aria-label", title);
@@ -296,7 +386,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     popover.style.top = (box.bottom + height + 8 > innerHeight ? Math.max(8, box.top - height - 4) : box.bottom + 4) + "px";
     // The first action is often disabled, such as resetting a value that is already the default.
     popover.tabIndex = -1;
-    (popover.querySelector("button:enabled") ?? popover).focus({ preventScroll: true });
+    (popover.querySelector<HTMLElement>("button:enabled") ?? popover).focus({ preventScroll: true });
   }
   // A dialog only while open: the composer's Enter guard blocks sending for any exposed dialog.
   popover.addEventListener("beforetoggle", event => {
@@ -310,19 +400,19 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
       popoverOwner?.focus({ preventScroll: true });
     }
   });
-  const action = (text, symbol, run) => {
+  const action = (text: string, symbol: string, run: () => unknown) => {
     const item = button(text, () => { popover.hidePopover(); run(); }, "popover-action");
     item.prepend(icon(symbol));
     return item;
   };
-  const linkActions = id => [
+  const linkActions = (id: string) => [
     action("Copy link", "copy", () => void copied(linkFor(id), "Link copied.")),
     action("Copy setting ID", "copy", () => void copied(id, "Setting ID copied.")),
   ];
 
-  function settingMenu(node, owner) {
-    const id = node.dataset.settingId;
-    const children = [el("strong", nameOf(node)), el("code", id)];
+  function settingMenu(node: HTMLElement, owner: HTMLElement) {
+    const id = node.dataset.settingId!;
+    const children: HTMLElement[] = [el("strong", nameOf(node)), el("code", id)];
     if (Object.hasOwn(defaults, id) || id === "interface.palette") {
       const isChanged = changed(node);
       children.push(el("p", sourceText(node), "muted"));
@@ -337,47 +427,47 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     openPopover(owner, "Options for " + nameOf(node), [...children, ...linkActions(id)]);
   }
 
-  function sourceText(node) {
-    const source = origin(node.dataset.settingId);
+  function sourceText(node: HTMLElement) {
+    const source = origin(node.dataset.settingId!);
     if (source === "config") return "Set by penguin.json or the user configuration file.";
     if (!changed(node)) return "Built-in default.";
-    return { project: "Changed for this project.", device: "Changed on this device.", chat: "Changed for this chat." }[scopeOf(node)] ?? "Changed in your profile.";
+    return ({ project: "Changed for this project.", device: "Changed on this device.", chat: "Changed for this chat." } as Record<string, string | undefined>)[scopeOf(node)!] ?? "Changed in your profile.";
   }
 
   // Say where values come from only as far as the app can know it.
-  function provenance(owner) {
-    const key = owner.dataset.scopeChip;
-    const block = owner.closest(".section-block");
+  function provenance(owner: HTMLElement) {
+    const key = owner.dataset.scopeChip!;
+    const block = owner.closest<HTMLElement>(".section-block")!;
     const [title, description] = scopes[key];
     const chain = el("ol", undefined, "provenance-chain");
     const steps = ["Built-in default", ...(key === "device" ? ["This device"]
       : ["Configuration file", "Your profile", ...(key === "project" ? ["This project"] : []),
-        ...(block.querySelector("[data-scope-strip]") || ["models", "security"].includes(block.closest("[data-settings-panel]").dataset.settingsPanel) ? ["This chat"] : [])])];
+        ...(block.querySelector("[data-scope-strip]") || ["models", "security"].includes(block.closest<HTMLElement>("[data-settings-panel]")!.dataset.settingsPanel!) ? ["This chat"] : [])])];
     chain.append(...steps.map(step => el("li", step)));
     const rows = el("dl", undefined, "provenance-values");
-    for (const node of block.querySelectorAll(".setting[data-setting-id]")) {
-      if (!Object.hasOwn(defaults, node.dataset.settingId)) continue;
+    for (const node of block.querySelectorAll<HTMLElement>(".setting[data-setting-id]")) {
+      if (!Object.hasOwn(defaults, node.dataset.settingId!)) continue;
       rows.append(el("dt", nameOf(node)), el("dd", sourceText(node)));
     }
-    const id = block.dataset.settingId ?? block.closest("[data-settings-panel]").dataset.settingsPanel + "." + block.dataset.subsection;
+    const id = block.dataset.settingId ?? block.closest<HTMLElement>("[data-settings-panel]")!.dataset.settingsPanel + "." + block.dataset.subsection;
     openPopover(owner, title + " scope", [el("strong", title + " scope"), el("p", description, "muted"), chain,
       el("small", "Later entries override earlier ones.", "muted"), ...(rows.childElementCount ? [rows] : []), ...linkActions(id)]);
   }
 
-  for (const node of detail.querySelectorAll(".setting[data-setting-id]")) {
-    const menu = button("", () => settingMenu(node, menu), "icon setting-menu");
+  for (const node of detail.querySelectorAll<HTMLElement>(".setting[data-setting-id]")) {
+    const menu: HTMLButtonElement = button("", () => settingMenu(node, menu), "icon setting-menu");
     menu.append(icon("kebab"));
     menu.ariaLabel = menu.title = "Options for " + nameOf(node);
     menu.setAttribute("aria-haspopup", "dialog");
     node.append(menu);
   }
   detail.addEventListener("click", event => {
-    const chip = event.target.closest("[data-scope-chip]");
+    const chip = (event.target as Element).closest<HTMLElement>("[data-scope-chip]");
     if (chip) provenance(chip);
   });
-  for (const chip of detail.querySelectorAll("[data-scope-chip]")) {
+  for (const chip of detail.querySelectorAll<HTMLElement>("[data-scope-chip]")) {
     chip.setAttribute("aria-haspopup", "dialog");
-    chip.title = scopes[chip.dataset.scopeChip][1];
+    chip.title = scopes[chip.dataset.scopeChip!][1];
   }
   for (const type of ["input", "change"]) detail.addEventListener(type, () => refreshModified());
 
@@ -385,17 +475,17 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   // Every form reports here. The rail shows the worst state, and page dots show
   // where unsaved work is. Drafts survive page changes because hidden panels
   // keep their fields, so only leaving the window needs a guard.
-  const trackers = new Map();
-  function setState(id, value, retry, message) {
-    const tracker = trackers.get(id) ?? { page: $(id)?.closest("[data-settings-panel]")?.dataset.settingsPanel };
+  const trackers = new Map<string, SaveTracker>();
+  function setState(id: string, value: string, retry?: () => unknown, message?: string) {
+    const tracker = trackers.get(id) ?? { page: $<HTMLElement | null>(id)?.closest<HTMLElement>("[data-settings-panel]")?.dataset.settingsPanel } as SaveTracker;
     Object.assign(tracker, { value, retry, message });
     trackers.set(id, tracker);
     renderSaveState();
   }
-  const inState = (...values) => [...trackers.values()].filter(({ value }) => values.includes(value));
+  const inState = (...values: SaveState[]) => [...trackers.values()].filter(({ value }) => (values as string[]).includes(value));
   function renderSaveState() {
     const host = $("settings-save-state");
-    const [copyNode, control] = host.children;
+    const [copyNode, control] = host.children as HTMLCollectionOf<HTMLElement>;
     const failed = inState("failed"), saving = inState("saving", "pending"), dirty = inState("dirty");
     host.dataset.state = failed.length ? "failed" : saving.length ? "saving" : dirty.length ? "dirty" : "saved";
     const message = failed.length ? "Couldn’t save" : saving.length ? "Saving…"
@@ -403,9 +493,9 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     if (copyNode.textContent !== message) copyNode.textContent = message;
     control.hidden = !failed.length && !dirty.length;
     control.textContent = failed.length ? "Retry" : "Show";
-    control.onclick = () => failed.length ? failed[0].retry?.() : navigate(dirty[0].page);
+    control.onclick = () => failed.length ? failed[0].retry?.() : navigate(dirty[0].page!);
     for (const item of items) {
-      const dot = item.querySelector(".nav-dot");
+      const dot = item.querySelector<HTMLElement>(".nav-dot")!;
       const own = [...trackers.values()].filter(({ page }) => page === item.dataset.settings).map(({ value }) => value);
       const state = own.includes("failed") ? "failed" : own.includes("dirty") ? "dirty" : "";
       dot.hidden = !state;
@@ -413,21 +503,21 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
       dot.ariaLabel = state === "failed" ? "Not saved" : state ? "Unsaved changes" : "";
     }
   }
-  const hint = (form, message, state = "") => {
-    const node = form.querySelector("[data-save-status]");
+  const hint = (form: HTMLElement, message: string, state = "") => {
+    const node = form.querySelector<HTMLElement>("[data-save-status]");
     if (!node) return;
     node.textContent = message;
     node.dataset.state = state;
   };
 
   /** Save a form shortly after each change. Writes are serialized; edits made meanwhile go into the next one. */
-  const flushers = new Set();
-  function autosave(id, save, { enabled = native } = {}) {
-    const form = $(id);
+  const flushers = new Set<() => void>();
+  function autosave(id: string, save: (explicit: boolean) => Promise<unknown>, { enabled = native }: AutosaveOptions = {}) {
+    const form = $<HTMLFormElement>(id);
     const initialHint = form.querySelector("[data-save-status]")?.textContent ?? "";
-    let timer = 0, running = null, queued = false;
+    let timer: Timer = 0, running: Promise<void> | null = null, queued = false;
     const stop = () => { clearTimeout(timer); timer = 0; };
-    async function flush(explicit = false) {
+    async function flush(explicit = false): Promise<void> {
       stop();
       if (running) { queued = true; return running; }
       if (!form.reportValidity()) return setState(id, "failed", () => void flush(), "invalid");
@@ -441,8 +531,8 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
           else { setState(id, "saved"); hint(form, "Saved", "saved"); }
         } catch (error) {
           setState(id, "failed", () => void flush());
-          hint(form, "Not saved. " + error.message, "failed");
-          if (explicit) notice(error.message);
+          hint(form, "Not saved. " + (error as Error).message, "failed");
+          if (explicit) notice((error as Error).message);
         } finally { running = null; }
       })();
       await running;
@@ -473,16 +563,16 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     };
   }
 
-  const snapshot = form => JSON.stringify([...form.elements].filter(field => field.name)
-    .map(field => [field.name, field.type === "checkbox" ? field.checked : field.value]));
+  const snapshot = (form: HTMLFormElement) => JSON.stringify(([...form.elements] as FormField[]).filter(field => field.name)
+    .map(field => [field.name, field.type === "checkbox" ? (field as HTMLInputElement).checked : field.value]));
 
   /** A form with explicit Save and Discard. `read` returns its current value, `restore` puts the saved one back. */
-  function manual(id, { read = () => snapshot($(id)), restore, save }) {
-    const form = $(id);
-    const discard = form.querySelector("[data-discard]");
+  function manual(id: string, { read = () => snapshot($<HTMLFormElement>(id)), restore, save }: ManualFormOptions) {
+    const form = $<HTMLFormElement>(id);
+    const discard = form.querySelector<HTMLButtonElement>("[data-discard]")!;
     // `saving` identifies the running save. Rebasing (another project, a reset) detaches it from the form.
-    let baseline = read(), saving = null, running = Promise.resolve();
-    const track = own => { saving = own; discard.disabled = Boolean(own); };
+    let baseline = read(), saving: object | null = null, running: Promise<void> = Promise.resolve();
+    const track = (own: object | null) => { saving = own; discard.disabled = Boolean(own); };
     const sync = () => {
       const dirty = read() !== baseline;
       discard.hidden = !dirty;
@@ -495,7 +585,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
       if (!saving) running = store({});
       return running;
     };
-    const store = async own => {
+    const store = async (own: object) => {
       track(own);
       setState(id, "saving");
       hint(form, "Saving…", "saving");
@@ -511,21 +601,21 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
         refreshModified();
         if (read() === baseline) hint(form, "Saved", "saved");
       } catch (error) {
-        if (saving !== own) return notice(error.message);
+        if (saving !== own) return notice((error as Error).message);
         track(null);
         setState(id, "failed", submit);
-        hint(form, "Not saved. " + error.message, "failed");
-        notice(error.message);
+        hint(form, "Not saved. " + (error as Error).message, "failed");
+        notice((error as Error).message);
       }
     };
     for (const type of ["input", "change"]) form.addEventListener(type, sync);
     form.onsubmit = event => { event.preventDefault(); void submit(); };
-    discard.onclick = () => { restore(); rebase(); form.querySelector("input, select, textarea, button")?.focus(); };
+    discard.onclick = () => { restore(); rebase(); form.querySelector<HTMLElement>("input, select, textarea, button")?.focus(); };
     return { sync, rebase, submit, dirty: () => read() !== baseline, settled: () => running };
   }
 
-  const busyStates = ["dirty", "pending", "saving", "failed"];
-  const locked = id => busyStates.includes(trackers.get(id)?.value);
+  const busyStates: Array<string | undefined> = ["dirty", "pending", "saving", "failed"];
+  const locked = (id: string) => busyStates.includes(trackers.get(id)?.value);
   let leaveAllowed = 0;
   addEventListener("beforeunload", event => {
     // Autosaved fields need no decision: send what still waits. Only drafts and failed saves hold the window.
@@ -548,14 +638,14 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
 
   // ---- Danger zones -----------------------------------------------------------
   /** A destructive action that needs a second step: another press, or a typed word. */
-  function danger(title, description, confirm, run, { word } = {}) {
+  function danger(title: string, description: string, confirm: string, run: () => Promise<string | undefined>, { word }: { word?: string } = {}) {
     const row = el("div", undefined, "danger-row");
     const copyNode = el("div");
     copyNode.append(el("strong", title), el("p", description, "muted"));
     const controls = el("div", undefined, "row-actions");
     const status = el("p", "", "save-hint");
     status.setAttribute("role", "status");
-    let timer;
+    let timer: Timer | undefined;
     const start = button(title, arm, "danger");
     function rest() {
       clearTimeout(timer);
@@ -567,7 +657,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
         clearTimeout(timer);
         go.disabled = true;
         try { status.textContent = await run() ?? "Done."; }
-        catch (error) { status.textContent = error.message; }
+        catch (error) { status.textContent = (error as Error).message; }
         rest();
       }, "danger armed");
       const cancel = button("Cancel", () => { rest(); start.focus(); });
@@ -595,29 +685,29 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
 
   // ---- Search -----------------------------------------------------------------
   // Hoisted: nameOf() already needs this while the setting menus are built at mount.
-  function text(node) {
+  function text(node: Node) {
     return [...node.childNodes].filter(child => child.nodeType === Node.TEXT_NODE)
-      .map(child => child.textContent.trim()).join(" ").trim();
+      .map(child => child.textContent!.trim()).join(" ").trim();
   }
 
-  function recents() {
+  function recents(): string[] {
     try {
-      const saved = JSON.parse(localStorage.getItem(recentsKey) ?? "[]");
+      const saved: unknown = JSON.parse(localStorage.getItem(recentsKey) ?? "[]");
       return Array.isArray(saved) ? saved.filter(item => typeof item === "string" && /^[a-z-]+(\.[a-z0-9-]+)*$/.test(item)).slice(0, 5) : [];
     } catch { return []; }
   }
   // Store destinations only. Search text may contain anything the user typed.
-  function remember(id) {
+  function remember(id: string) {
     try { localStorage.setItem(recentsKey, JSON.stringify([id, ...recents().filter(item => item !== id)].slice(0, 5))); } catch { /* Private window. */ }
   }
 
   // Skip generated rows here; entities() supplies models, servers and skills.
   const generated = "#model-hero, #model-chat-strip, #atelier-toolbar, #reasoning-matrix, #pricing-table, #fallback-list, #fallback-picker, .model-card, .refresh-diff, #settings-overview, #theme-grid, #theme-stage-facts, #role-meters, [data-catalog-host]";
-  function controlHits(filters) {
-    const hits = [];
+  function controlHits(filters: string[]) {
+    const hits: SearchHit[] = [];
     for (const panel of panels) {
-      const key = panel.dataset.settingsPanel;
-      const controls = panel.querySelectorAll("input, select, textarea, summary, button:not([type=submit]), [data-search]");
+      const key = panel.dataset.settingsPanel!;
+      const controls = panel.querySelectorAll<SearchControl>("input, select, textarea, summary, button:not([type=submit]), [data-search]");
       for (const control of controls) {
         if (control.closest(generated) || control.matches(".setting-menu, .scope, [data-discard]")) continue;
         if (control.closest("#providers") && !control.matches("button")) continue;
@@ -628,16 +718,16 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
         const title = [legend, name].filter(Boolean).join(" · ");
         if (!title) continue;
         const provider = control.closest("[data-provider-id]")?.querySelector("h3")?.textContent;
-        const setting = control.closest("[data-setting-id]");
+        const setting = control.closest<HTMLElement>("[data-setting-id]");
         const tags = [scopeOf(control), setting?.hasAttribute("data-modified") && "modified",
           (key === "advanced" || control.closest("[data-subsection=diagnostics], #appearance-advanced, [data-setting-id='prompt.workflow-instructions']")) && "advanced",
-          setting?.dataset.settingId.match(/^interface\.(?!density)/) && "theme", key === "models" && "model"];
+          setting?.dataset.settingId!.match(/^interface\.(?!density)/) && "theme", key === "models" && "model"];
         if (!filters.every(filter => tags.includes(filter))) continue;
         hits.push({ title, name, section: label(key) + (provider ? " · " + provider : ""), weight: 1,
           terms: [key, pages[key].terms, title, heading && text(heading), control.name, control.id, provider].filter(Boolean).join(" "),
           run: () => {
-            if (setting) remember(setting.dataset.settingId);
-            navigate(key, setting?.dataset.settingId.startsWith(key + ".") ? setting.dataset.settingId.slice(key.length + 1) : undefined);
+            if (setting) remember(setting.dataset.settingId!);
+            navigate(key, setting?.dataset.settingId!.startsWith(key + ".") ? setting.dataset.settingId!.slice(key.length + 1) : undefined);
             focusControl(control);
           } });
       }
@@ -645,7 +735,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     return hits;
   }
 
-  function score(hit, query, words) {
+  function score(hit: SearchHit, query: string, words: string[]) {
     const name = hit.name.toLowerCase(), title = hit.title.toLowerCase();
     if (!words.every(word => (title + " " + hit.terms.toLowerCase() + " " + hit.section.toLowerCase()).includes(word))) return 0;
     const rank = !query ? 1 : name === query ? 100 : name.startsWith(query) ? 80 : title.includes(query) ? 60
@@ -668,8 +758,8 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     nav.hidden = Boolean(query);
     $("settings-count").textContent = "";
     if (!query) return;
-    const pageHits = filters.length ? [] : items.map(item => {
-      const key = item.dataset.settings;
+    const pageHits: SearchHit[] = filters.length ? [] : items.map(item => {
+      const key = item.dataset.settings!;
       const names = Object.keys(aliases).filter(name => aliases[name] === key).join(" ");
       return { title: label(key), name: label(key), section: pages[key].group || "Settings", weight: 0,
         terms: pages[key].terms + " " + names, run: () => navigate(key) };
@@ -694,18 +784,18 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   search.oninput = find;
   search.onfocus = search.onblur = syncSearching;
   search.onkeydown = event => {
-    if (event.key === "Enter") results.firstElementChild?.click();
+    if (event.key === "Enter") (results.firstElementChild as HTMLElement | null)?.click();
     if (event.key === "ArrowDown" && results.firstElementChild) {
       event.preventDefault();
-      results.firstElementChild.focus();
+      (results.firstElementChild as HTMLElement).focus();
     }
     if (event.key === "Escape") { search.value = ""; find(); }
   };
   results.onkeydown = event => {
-    const step = { ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" }[event.key];
+    const step = ({ ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" } as Record<string, "nextElementSibling" | "previousElementSibling" | undefined>)[event.key];
     if (!step) return;
     event.preventDefault();
-    (document.activeElement[step] ?? search).focus();
+    ((document.activeElement![step] ?? search) as HTMLElement).focus();
   };
   $("settings-filter-menu").replaceChildren(...filterInfo.map(([token, description]) => {
     const item = button("", () => {
@@ -729,7 +819,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   // ---- Overview ---------------------------------------------------------------
   function renderOverview() {
     const { summary, attention } = facts();
-    const blocks = [];
+    const blocks: HTMLElement[] = [];
     const board = el("div", undefined, "overview-board");
     board.append(...summary.map(({ key, symbol, status, title, value, note, run }) => {
       const card = button("", run ?? (() => navigate(key)), "overview-card");
@@ -745,7 +835,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
       if (note) card.append(el("span", note));
       return card;
     }));
-    const section = (kind, title, rows) => {
+    const section = (kind: "attention" | "recent" | "modified", title: string, rows: HTMLElement[]) => {
       const block = el("section", undefined, "overview-section overview-" + kind);
       const heading = el("h2", title);
       if (kind === "attention") heading.prepend(icon("warning"));
@@ -762,33 +852,33 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
       return row;
     })));
     blocks.push(board);
-    const modified = [...detail.querySelectorAll(".setting[data-modified]")];
-    const row = (node, kind) => {
-      const id = node.dataset.settingId;
+    const modified = [...detail.querySelectorAll<HTMLElement>(".setting[data-modified]")];
+    const row = (node: HTMLElement, kind: string) => {
+      const id = node.dataset.settingId!;
       const key = id.slice(0, id.indexOf("."));
       const link = button("", () => navigate(key, id.slice(key.length + 1)));
       link.dataset.focusKey = kind + ":" + id;
       link.append(el("span", nameOf(node)), el("small", label(key)), icon("right"));
       return link;
     };
-    const visited = recents().map(id => settingNodes().find(node => node.dataset.settingId === id)).filter(Boolean);
+    const visited = recents().map(id => settingNodes().find(node => node.dataset.settingId === id)).filter(Boolean) as HTMLElement[];
     if (visited.length) blocks.push(section("recent", "Recently opened", visited.map(node => row(node, "recent"))));
     if (modified.length) blocks.push(section("modified", "Changed from default", modified.map(node => row(node, "modified"))));
     const host = $("settings-overview");
-    const focused = host.contains(document.activeElement) && document.activeElement.dataset.focusKey;
+    const focused = host.contains(document.activeElement) && (document.activeElement as HTMLElement).dataset.focusKey;
     host.replaceChildren(...blocks);
     if (focused) {
-      const target = host.querySelector('[data-focus-key="' + CSS.escape(focused) + '"]');
-      (target ?? $("settings-page-title")).focus({ preventScroll: true });
+      const target = host.querySelector<HTMLElement>('[data-focus-key="' + CSS.escape(focused) + '"]');
+      (target ?? $<HTMLElement>("settings-page-title")).focus({ preventScroll: true });
     }
   }
 
   /** Where a link leads today: controls that moved to another page are named by that page. */
-  function resolve(section, anchor) {
+  function resolve(section: string, anchor?: string) {
     const key = sectionKey(section);
     const node = key && anchor ? settingNode(key, anchor) : null;
     if (!node) return { section: key ?? section, anchor };
-    return { section: node.closest("[data-settings-panel]").dataset.settingsPanel, anchor };
+    return { section: node.closest<HTMLElement>("[data-settings-panel]")!.dataset.settingsPanel!, anchor };
   }
 
   return {
@@ -804,10 +894,10 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     refresh() {
       refreshModified();
       if (current() === "overview") renderOverview();
-      renderScopes(panelFor(current()));
+      renderScopes(panelFor(current())!);
     },
-    dirty: id => trackers.get(id)?.value === "dirty" || trackers.get(id)?.value === "failed",
-    select(key, anchor, { restoring = false } = {}) {
+    dirty: (id: string) => trackers.get(id)?.value === "dirty" || trackers.get(id)?.value === "failed",
+    select(key: string, anchor?: string, { restoring = false }: { restoring?: boolean } = {}) {
       search.value = "";
       find();
       return open(key, anchor, restoring);

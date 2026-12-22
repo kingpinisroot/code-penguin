@@ -1,7 +1,126 @@
 import { helperActivity, helperState, helperTarget, sourceLink } from "./chat-activity.js";
 import { mountSubagentChat } from "./subagent-chat.js";
+import type { ChangeArtifact } from "../core/changes.js";
+import type { CheckpointRestoreRecord } from "../sessions/index.js";
+import type { conversationActivity, HelperAgent } from "./chat-activity.js";
+import type { GitStatusResponse } from "./git-read.js";
+import type { ContextUsage } from "./model-usage.js";
+import type { ApiError, ProjectRecord, RendererDeps, SavedSessionDetail } from "./renderer-types.js";
+import type { CheckpointDiffFile, CheckpointFile, TurnCheckpoint } from "./turn-checkpoints.js";
 
-export function mountActivityPanel(options) {
+/** One diff of a turn, ready to render. */
+export interface TurnPatch {
+  label: string;
+  /** Empty when there is nothing to show; the label says why. */
+  patch: string;
+  additions?: number | null;
+  deletions?: number | null;
+  binary?: boolean;
+}
+
+/** A turn of the rendered transcript. */
+export interface TurnRecord {
+  section: HTMLElement;
+  changes: ChangeArtifact[];
+  eventIndex: number;
+  prompt?: string;
+  /** Epoch milliseconds. A turn without a user message has no start. */
+  start?: number;
+  end?: number;
+}
+
+/** What the panel shows of a chat. A live run has no `turns` until its transcript is rendered. */
+export interface PanelActivity extends Pick<ReturnType<typeof conversationActivity>, "agents" | "sources"> {
+  turns?: TurnRecord[];
+  restores?: CheckpointRestoreRecord[];
+}
+
+interface ReviewDeps extends Pick<RendererDeps, "$" | "el" | "button" | "icon" | "request" | "notice" | "modal"> {
+  formatDuration(ms: number | undefined): string;
+  patch(part: TurnPatch): Node;
+  openDiff(path: string, patches: TurnPatch[]): void;
+  /** False while a run could edit the same files. */
+  canRestore(sessionId: string | null | undefined): boolean;
+  /** The chat after a restore. Absent when the server could not record it. */
+  restored(session: SavedSessionDetail | undefined): void;
+}
+
+export interface ActivityPanelDeps extends ReviewDeps, Omit<Parameters<typeof mountSubagentChat>[0], keyof ReviewDeps> {
+  reveal(tab: string): void;
+  closeDetails(): void;
+  repositoryChanged?(projectId: string, repository: boolean): void;
+}
+
+export interface ActivityPanel {
+  /** `force` renders again although the same activity object was mutated. */
+  sync(id: string | null | undefined, activity: PanelActivity, force?: boolean): void;
+  git(project: Pick<ProjectRecord, "id" | "name" | "workspace"> | null | undefined): Promise<void>;
+  markRead(): void;
+  dismissOverlay(): void;
+  /** Takes a helper ID or the ID of the tool call that started it. */
+  openAgent(id: string | undefined): boolean;
+  tick(): void;
+  progress(agents: Map<string, HelperAgent>): void;
+  context(usage: ContextUsage | null | undefined): void;
+  sidechat(exists: boolean, running: boolean): void;
+}
+
+interface PanelSection {
+  node: HTMLElement;
+  heading: HTMLElement;
+  count: HTMLElement;
+}
+
+interface LineCounts {
+  additions?: number | null;
+  deletions?: number | null;
+}
+
+/** One recorded edit, or a checkpoint's diff of the file. Edits carry `patch`, checkpoints `diff`. */
+interface FilePart extends LineCounts {
+  path: string;
+  status?: string;
+  binary?: boolean;
+  patch?: string | null;
+  diff?: string;
+  omitted?: string | null;
+  truncated?: boolean;
+  redacted?: boolean;
+}
+
+/** A changed file of a turn: its recorded edits, its checkpoint entry, or both. */
+interface ReviewFile extends FilePart {
+  /** Recorded edits, oldest first. */
+  parts?: FilePart[];
+  /** Status of the first edit. */
+  first?: string;
+  /** The turn created the file. */
+  created?: boolean;
+}
+
+type RecordedFile = ReviewFile & { parts: FilePart[] };
+
+interface SkippedFile { path: string; reason?: string }
+
+/** Response of a restore. A refused one has the same fields in its error details. */
+interface RestoreReply {
+  restored?: string[];
+  skipped?: Array<string | SkippedFile>;
+  session?: SavedSessionDetail;
+}
+
+type FileReason = [path: string, reason: string | undefined];
+
+/** The combined result over all checkpoints of a turn. */
+interface RestoreResult {
+  restored: string[];
+  partial: FileReason[];
+  skipped: FileReason[];
+  session?: SavedSessionDetail;
+  failure?: string;
+}
+
+export function mountActivityPanel(options: ActivityPanelDeps): ActivityPanel {
   const { $, el, button, icon, request, reveal, closeDetails, serverNow } = options;
   const chat = mountSubagentChat(options);
   const panel = $("activity-panel");
@@ -23,12 +142,12 @@ export function mountActivityPanel(options) {
       tab.setAttribute("aria-description", "New chat details");
     } else if (!count) markRead();
     entries = count;
-    $("details-count").textContent = count || "";
+    $("details-count").textContent = (count || "") as string;
     empty.hidden = Boolean(panel.querySelector(".panel-section:not([hidden])"));
   }
   $("activity-close").onclick = closeDetails;
 
-  function section(symbol, title, tab) {
+  function section(symbol: string, title: string, tab?: string): PanelSection {
     const node = el(tab ? "div" : "details", undefined, "panel-section");
     node.hidden = true;
     const heading = tab ? button("", () => reveal(tab), "quiet-button") : el("summary");
@@ -40,7 +159,7 @@ export function mountActivityPanel(options) {
   }
   const changes = section("fork", "Changes", "diffs");
   const repo = el("small");
-  changes.heading.querySelector("strong").append(repo);
+  changes.heading.querySelector("strong")!.append(repo);
   const sidechat = section("chat", "Sidechat", "sidechat");
   const subagents = section("reason", "Subagents");
   const helpers = el("div", undefined, "panel-helpers");
@@ -67,8 +186,8 @@ export function mountActivityPanel(options) {
   panel.append(sources);
 
   let generation = 0;
-  let projectId;
-  async function git(project) {
+  let projectId: string | undefined;
+  async function git(project: Parameters<ActivityPanel["git"]>[0]) {
     const id = project?.id;
     const check = ++generation;
     if (projectId !== id) {
@@ -78,12 +197,12 @@ export function mountActivityPanel(options) {
     }
     if (!id) return;
     try {
-      const status = await request("/api/git/status?" + new URLSearchParams({ projectId: id }));
+      const status = await request<GitStatusResponse>("/api/git/status?" + new URLSearchParams({ projectId: id }));
       if (check !== generation) return;
       options.repositoryChanged?.(id, status.repository);
       changes.node.hidden = !status.repository || !status.files.length;
       if (!changes.node.hidden) {
-        repo.textContent = status.repoName || project.name || project.workspace;
+        repo.textContent = status.repoName || project!.name || project!.workspace;
         const { stats, files } = status;
         const suffix = stats?.truncated ? "+" : "";
         changes.count.replaceChildren(...(stats ? [
@@ -98,38 +217,38 @@ export function mountActivityPanel(options) {
     layout();
   }
 
-  let owner, current;
+  let owner: string | null | undefined, current: PanelActivity | undefined;
   function renderLinks() {
     const all = more.ariaExpanded === "true";
-    const records = [...current.sources.values()];
+    const records = [...current!.sources.values()];
     sources.hidden = !records.length;
     more.hidden = records.length <= 3;
     more.textContent = all ? "Show fewer" : "Show all (" + records.length + ")";
     links.replaceChildren(...records.slice(0, all ? records.length : 3).map(item => {
       const link = sourceLink(el, item);
       link.title = item.url;
-      link.lastElementChild.textContent = item.host;
+      link.lastElementChild!.textContent = item.host;
       return link;
     }));
   }
-  const rowStatus = agent => [helperState(agent), helperActivity(agent, serverNow())].filter(Boolean).join(" · ");
+  const rowStatus = (agent: HelperAgent) => [helperState(agent), helperActivity(agent, serverNow())].filter(Boolean).join(" · ");
   function tick() {
     if (!current) return;
     chat.tick(current.agents);
-    for (const row of helpers.children) {
-      const agent = current.agents.get(row.dataset.id);
-      const status = row.querySelector(".helper-status");
+    for (const row of helpers.children as HTMLCollectionOf<HTMLElement>) {
+      const agent = current.agents.get(row.dataset.id!);
+      const status = row.querySelector(".helper-status")!;
       if (agent && status.textContent !== rowStatus(agent)) status.textContent = rowStatus(agent);
     }
   }
-  function sync(id, activity, force = false) {
+  function sync(id: string | null | undefined, activity: PanelActivity, force = false) {
     if (owner === id && current === activity && !force) return;
     if (owner !== id) {
       markRead();
       entries = activity.agents.size + activity.sources.size + Number(!changes.node.hidden);
       chat.dismiss();
       more.ariaExpanded = "false";
-      subagents.node.open = false;
+      (subagents.node as HTMLDetailsElement).open = false;
       panel.scrollTop = 0;
     }
     // Only a rendered transcript has turns. A live run starts without them.
@@ -145,10 +264,10 @@ export function mountActivityPanel(options) {
     subagents.count.textContent = [active && active + " active", finished && finished + " finished"].filter(Boolean).join(" · ");
     subagents.count.classList.toggle("running", !!active);
     subagents.count.classList.toggle("danger", !active && sorted.some(agent => ["failed", "stopped"].includes(agent.status)));
-    const focus = helpers.contains(document.activeElement) && document.activeElement.dataset.id;
+    const focus = helpers.contains(document.activeElement) && (document.activeElement as HTMLElement).dataset.id;
     helpers.replaceChildren(...sorted.map(agent => {
       const row = button("", () => {
-        chat.open(id, agent.id, agents);
+        chat.open(id!, agent.id, agents);
       }, "quiet-button");
       row.dataset.id = agent.id;
       const status = el("small", rowStatus(agent), "helper-status");
@@ -164,7 +283,7 @@ export function mountActivityPanel(options) {
       }
       return row;
     }));
-    if (focus) helpers.querySelector('[data-id="' + CSS.escape(focus) + '"]')?.focus({ preventScroll: true });
+    if (focus) helpers.querySelector<HTMLElement>('[data-id="' + CSS.escape(focus) + '"]')?.focus({ preventScroll: true });
     void chat.update(agents);
     layout();
   }
@@ -173,7 +292,7 @@ export function mountActivityPanel(options) {
     sync, git, markRead, dismissOverlay: chat.dismiss,
     openAgent(id) {
       if (!owner || !current?.agents?.size) return false;
-      const targetId = current.agents.has(id)
+      const targetId = current.agents.has(id!)
         ? id
         : [...current.agents.values()].find(agent => agent.parentToolCallId === id)?.id;
       if (!targetId) return false;
@@ -209,11 +328,11 @@ export function mountActivityPanel(options) {
 
 // A turn can touch the same path several times. Retain the individual patches
 // in order until a checkpoint supplies a single before/after diff.
-function changeFiles(changes) {
-  const files = new Map();
-  function add(path, part, status) {
+function changeFiles(changes: ChangeArtifact[]) {
+  const files = new Map<string, RecordedFile>();
+  function add(path: string, part: FilePart, status: string) {
     if (!validPath(path)) return;
-    const entry = files.get(path) ?? { path, additions: 0, deletions: 0, parts: [] };
+    const entry: RecordedFile = files.get(path) ?? { path, additions: 0, deletions: 0, parts: [] };
     entry.first ??= status;
     entry.status = entry.parts.length ? turnStatus(entry.first, status) : status;
     entry.parts.push(part);
@@ -235,46 +354,48 @@ function changeFiles(changes) {
 
 // The first edit tells whether the file existed before the turn, the last one
 // whether it still exists.
-function turnStatus(first, last) {
+function turnStatus(first: string, last: string) {
   if (last !== "added" && last !== "modified") return last;
   return first === "added" ? "added" : "modified";
 }
 
-function addLines(entry, file) {
-  for (const key of ["additions", "deletions"]) {
-    entry[key] = entry[key] != null && Number.isFinite(file[key]) ? entry[key] + file[key] : null;
+function addLines(entry: LineCounts, file: LineCounts) {
+  for (const key of ["additions", "deletions"] as const) {
+    entry[key] = entry[key] != null && Number.isFinite(file[key]) ? entry[key]! + file[key]! : null;
   }
 }
 
-function validPath(path) {
-  return typeof path === "string" && path && !/^(?:\/|~|[A-Za-z]:)|(?:^|\/)\.{1,2}(?:\/|$)|\\|\0/.test(path);
+function validPath(path: unknown): path is string {
+  return (typeof path === "string" && path && !/^(?:\/|~|[A-Za-z]:)|(?:^|\/)\.{1,2}(?:\/|$)|\\|\0/.test(path)) as boolean;
 }
 
-function lineTotals(files, totals) {
-  const sum = key => totals?.[key] ?? (files.every(file => Number.isFinite(file[key]))
-    ? files.reduce((total, file) => total + file[key], 0) : null);
+type FileTotals = Partial<TurnCheckpoint["totals"]>;
+
+function lineTotals(files: LineCounts[], totals?: FileTotals): string[] {
+  const sum = (key: keyof LineCounts) => totals?.[key] ?? (files.every(file => Number.isFinite(file[key]))
+    ? files.reduce((total, file) => total + file[key]!, 0) : null);
   const added = sum("additions"), removed = sum("deletions");
   return added == null || removed == null ? [] : ["+" + added, "−" + removed];
 }
 
-function fileCount(files, truncated, totals) {
-  const count = Number.isInteger(totals?.files) ? totals.files : files.length;
+function fileCount(files: LineCounts[], truncated: boolean | undefined, totals?: FileTotals) {
+  const count = Number.isInteger(totals?.files) ? totals!.files! : files.length;
   const partial = truncated && count === files.length;
   return [count + (partial ? "+" : "") + (count === 1 && !partial ? " file" : " files") + " changed",
     ...lineTotals(files, totals)].join(" ");
 }
 
-const skipReasons = {
+const skipReasons: Record<string, string> = {
   already_restored: "already restored", changed_since: "changed since this turn", unsafe_path: "path is not writable",
   snapshot_missing: "snapshot missing", write_failed: "could not be written", too_large: "too large to save",
   size_limit: "storage limit reached", unreadable: "could not be read", not_captured: "no copy from before this turn",
   run_started: "another run started",
 };
-const reasonText = reason => skipReasons[reason] ?? String(reason ?? "skipped").replaceAll("_", " ");
+const reasonText = (reason: string | undefined) => skipReasons[reason!] ?? String(reason ?? "skipped").replaceAll("_", " ");
 
-function restoreMessage({ restored, partial, skipped }) {
-  const limited = (items, text) => items.slice(0, 5).map(text).join(", ") + (items.length > 5 ? " and " + (items.length - 5) + " more" : "");
-  const explained = ([path, reason]) => path + " (" + reasonText(reason) + ")";
+function restoreMessage({ restored, partial, skipped }: RestoreResult) {
+  const limited = <T>(items: T[], text: (item: T) => string) => items.slice(0, 5).map(text).join(", ") + (items.length > 5 ? " and " + (items.length - 5) + " more" : "");
+  const explained = ([path, reason]: FileReason) => path + " (" + reasonText(reason) + ")";
   return [restored.length ? "Restored " + limited(restored, path => path) : !partial.length && "Nothing restored",
     partial.length && "Partially undone " + limited(partial, explained),
     skipped.length && "Skipped " + limited(skipped, explained)]
@@ -283,7 +404,7 @@ function restoreMessage({ restored, partial, skipped }) {
 
 // What restoring does to a file. A file the turn both created and deleted
 // was absent before, too.
-function restoreEffect(file) {
+function restoreEffect(file: ReviewFile) {
   if (file.status === "added") return "Will be deleted";
   if (file.status === "deleted") return file.created ? "Stays deleted" : "Will be recreated";
   return "Will be reverted";
@@ -291,50 +412,52 @@ function restoreEffect(file) {
 
 // Keep marks survive a reload. Limit them to the chats reviewed last.
 const keptStorage = "penguin.keptChanges";
-function storedKept() {
+function storedKept(): Map<string, string[]> {
   try {
-    const saved = JSON.parse(localStorage.getItem(keptStorage));
-    return new Map(Array.isArray(saved) ? saved.filter(entry => Array.isArray(entry) && typeof entry[0] === "string" && Array.isArray(entry[1])) : []);
+    const saved: unknown = JSON.parse(localStorage.getItem(keptStorage)!);
+    return new Map(Array.isArray(saved) ? saved.filter((entry: unknown): entry is [string, string[]] => Array.isArray(entry) && typeof entry[0] === "string" && Array.isArray(entry[1])) : []);
   } catch { return new Map(); }
 }
-function storeKept(sessionId, keys) {
+function storeKept(sessionId: string, keys: Set<string>) {
   const saved = storedKept();
   saved.delete(sessionId);
   if (keys.size) saved.set(sessionId, [...keys]);
   try { localStorage.setItem(keptStorage, JSON.stringify([...saved].slice(-50))); } catch { /* Private window. */ }
 }
 
-function mountReviews(options, history, layout) {
+function mountReviews(options: ReviewDeps, history: PanelSection, layout: () => void) {
   const { $, el, button, icon, request, formatDuration, notice, modal, patch, openDiff, canRestore, restored } = options;
   const list = el("div", undefined, "checkpoint-list");
   history.node.id = "checkpoint-history";
   history.node.append(list);
-  let owner, generation = 0, current = [], restores = [], shown, returnTo;
+  let owner: string | null | undefined, generation = 0, current: TurnRecord[] = [], restores: CheckpointRestoreRecord[] = [],
+    shown: string | undefined, returnTo: string | undefined;
   // Transcript and history are rebuilt after every run and restore, so nodes
   // look their review state up by key. It belongs to the shown chat.
-  const kept = new Set(), undone = new Set(), open = new Set();
-  const messages = new Map(), feedback = new Map(), headings = new Map();
-  const pending = new WeakMap();
-  const keyOf = (...parts) => JSON.stringify(parts);
-  const endpoint = checkpoint => "/api/checkpoints/" + encodeURIComponent(checkpoint.id);
+  const kept = new Set<string>(), undone = new Set<string>(), open = new Set<string>();
+  const messages = new Map<string, { text: string; severity: "warning" | "success" }>(), feedback = new Map<string, HTMLElement>(),
+    headings = new Map<string, HTMLElement>();
+  const pending = new WeakMap<TurnCheckpoint, Promise<{ files?: CheckpointDiffFile[] }>>();
+  const keyOf = (...parts: unknown[]) => JSON.stringify(parts);
+  const endpoint = (checkpoint: TurnCheckpoint) => "/api/checkpoints/" + encodeURIComponent(checkpoint.id);
 
-  function remember(details, key) {
+  function remember(details: HTMLDetailsElement, key: string) {
     details.open = open.has(key);
-    headings.set(key, details.firstElementChild);
+    headings.set(key, details.firstElementChild as HTMLElement);
     details.addEventListener("toggle", () => {
       if (details.open) open.add(key);
       else open.delete(key);
     });
   }
 
-  function feedbackNode(key) {
+  function feedbackNode(key: string) {
     const node = el("p", undefined, "review-feedback");
     node.setAttribute("role", "status");
     feedback.set(key, node);
     showFeedback(key);
     return node;
   }
-  function showFeedback(key) {
+  function showFeedback(key: string) {
     const node = feedback.get(key);
     if (!node) return;
     node.textContent = messages.get(key)?.text ?? "";
@@ -344,34 +467,34 @@ function mountReviews(options, history, layout) {
   // A continued turn has one checkpoint per run. Undo them from newest to
   // oldest, so each restore finds the file as that run left it. A file that
   // stops halfway holds the state between two runs: report it as partial.
-  async function apply(checkpoints, paths, allowed) {
-    const done = new Set(), partial = new Map(), skipped = new Map();
-    let session, failure, requested = false;
+  async function apply(checkpoints: TurnCheckpoint[], paths: string[], allowed: () => boolean): Promise<RestoreResult> {
+    const done = new Set<string>(), partial = new Map<string, string | undefined>(), skipped = new Map<string, string | undefined>();
+    let session: SavedSessionDetail | undefined, failure: string | undefined, requested = false;
     for (const [index, checkpoint] of checkpoints.entries()) {
-      const older = path => checkpoints.slice(index + 1).some(item => item.files.some(file => file.path === path));
+      const older = (path: string) => checkpoints.slice(index + 1).some(item => item.files.some(file => file.path === path));
       const wanted = paths.filter(path => !skipped.has(path) && !partial.has(path) &&
         checkpoint.files.some(file => file.path === path));
       if (!wanted.length) continue;
-      let result;
+      let result: RestoreReply;
       // The server only locks each single restore. A run can start in between.
       if (requested && !allowed()) result = { skipped: wanted.map(path => ({ path, reason: "run_started" })) };
       else try {
         requested = true;
-        result = await request(endpoint(checkpoint) + "/restore", "POST", { paths: wanted, confirm: true });
+        result = await request<RestoreReply>(endpoint(checkpoint) + "/restore", "POST", { paths: wanted, confirm: true });
         session = result.session ?? session;
       } catch (error) {
         // A conflict restores nothing. A failed audit record still restored the files.
-        if (Array.isArray(error.details?.skipped)) result = error.details;
-        else if (done.size || partial.size) result = { skipped: wanted.map(path => ({ path, reason: error.message })) };
+        if (Array.isArray((error as ApiError).details?.skipped)) result = (error as ApiError).details as RestoreReply;
+        else if (done.size || partial.size) result = { skipped: wanted.map(path => ({ path, reason: (error as Error).message })) };
         else throw error;
-        if (error.code === "audit_failed") failure = error.message;
+        if ((error as ApiError).code === "audit_failed") failure = (error as Error).message;
       }
       for (const path of result.restored ?? []) {
         done.add(path);
         undone.add(keyOf(checkpoint.id, path));
       }
       for (const item of result.skipped ?? []) {
-        const { path, reason } = typeof item === "string" ? { path: item } : item;
+        const { path, reason }: SkippedFile = typeof item === "string" ? { path: item } : item;
         if (reason === "already_restored") {
           undone.add(keyOf(checkpoint.id, path));
           if (!older(path) && !done.has(path)) skipped.set(path, reason);
@@ -382,7 +505,7 @@ function mountReviews(options, history, layout) {
     return { restored: [...done], partial: [...partial], skipped: [...skipped], session, failure };
   }
 
-  function restore(checkpoints, files, feedbackKey, focusKey) {
+  function restore(checkpoints: TurnCheckpoint[], files: ReviewFile[], feedbackKey: string, focusKey: string) {
     const sessionId = owner;
     if (!files.length) return;
     const allowed = () => owner === sessionId && canRestore(sessionId);
@@ -394,7 +517,7 @@ function mountReviews(options, history, layout) {
       names.append(item);
     }
     const label = files.length === 1 ? "Restore file" : "Restore " + files.length + " files";
-    const fields = [names];
+    const fields: HTMLElement[] = [names];
     if (checkpoints.some(item => item.superseded)) {
       fields.unshift(el("p", "The message of this turn was edited since. These files come from the earlier version of the turn.", "danger"));
     }
@@ -420,11 +543,11 @@ function mountReviews(options, history, layout) {
     $("cancel").focus();
   }
 
-  async function savedFile(checkpoint, path) {
+  async function savedFile(checkpoint: TurnCheckpoint, path: string) {
     // Share one in-flight request between files and the two review surfaces.
     let detail = pending.get(checkpoint);
     if (!detail) {
-      detail = request(endpoint(checkpoint)).finally(() => pending.delete(checkpoint));
+      detail = request<{ files?: CheckpointDiffFile[] }>(endpoint(checkpoint)).finally(() => pending.delete(checkpoint));
       pending.set(checkpoint, detail);
     }
     const file = (await detail).files?.find(item => item.path === path);
@@ -432,7 +555,7 @@ function mountReviews(options, history, layout) {
     return file;
   }
 
-  function diffParts(file, saved) {
+  function diffParts(file: ReviewFile, saved: FilePart[]): TurnPatch[] {
     // Saved entries without a diff carry a note. Show recorded patches instead
     // of notes only, but never drop a note between usable diffs.
     const usable = saved.some(item => item.diff && !item.omitted);
@@ -448,11 +571,11 @@ function mountReviews(options, history, layout) {
     });
   }
 
-  function showFile(file, checkpoints, key) {
+  function showFile(file: ReviewFile, checkpoints: TurnCheckpoint[], key: string) {
     const details = el("details", undefined, "review-file");
     details.dataset.path = file.path;
     const heading = el("summary");
-    const [added, removed] = file.binary || !file.additions && !file.deletions ? [] : lineTotals([file]);
+    const [added, removed] = file.binary || !file.additions && !file.deletions ? [] as string[] : lineTotals([file]);
     heading.append(icon("right"), el("span", file.path, "review-path"));
     if (file.status && file.status !== "modified") heading.append(el("small", file.status));
     if (added) heading.append(el("span", added, "wb-plus"), el("span", removed, "wb-minus"));
@@ -460,18 +583,18 @@ function mountReviews(options, history, layout) {
     const body = el("div", undefined, "turn-patch");
     details.append(heading, actions, body);
 
-    let loading;
+    let loading: Promise<TurnPatch[]> | undefined;
     const parts = () => loading ??= Promise.all([...checkpoints].reverse().map(item => savedFile(item, file.path)))
-      .then(saved => diffParts(file, saved)).catch(error => { loading = undefined; throw error; });
+      .then(saved => diffParts(file, saved)).catch((error: unknown) => { loading = undefined; throw error; });
     actions.append(button("Open in Diffs", async () => {
-      try { openDiff(file.path, await parts()); } catch (error) { notice(error.message); }
+      try { openDiff(file.path, await parts()); } catch (error) { notice((error as Error).message); }
     }, "wb-action open-turn-diff"));
     async function load() {
       if (!details.open || body.childElementCount) return;
       body.textContent = "Loading diff…";
       try { body.replaceChildren(...(await parts()).map(part => patch(part))); }
       catch (error) {
-        body.replaceChildren(el("p", error.message, "danger"), button("Retry", () => { body.replaceChildren(); void load(); }, "wb-action"),
+        body.replaceChildren(el("p", (error as Error).message, "danger"), button("Retry", () => { body.replaceChildren(); void load(); }, "wb-action"),
           ...(file.parts ? diffParts(file, []).map(part => patch(part)) : []));
       }
     }
@@ -480,20 +603,20 @@ function mountReviews(options, history, layout) {
     return { details, heading, actions };
   }
 
-  function turnFile(file, checkpoints, scope, start) {
+  function turnFile(file: ReviewFile, checkpoints: TurnCheckpoint[], scope: string, start: number | undefined) {
     const key = keyOf(scope, file.path);
     const { details, heading, actions } = showFile(file, checkpoints, key);
     const state = el("small", undefined, "review-state");
     heading.append(state);
     const blocked = checkpoints.map(item => item.files.find(entry => entry.path === file.path))
-      .find(entry => entry.restorable === false);
+      .find(entry => entry!.restorable === false);
     const reverted = checkpoints.length > 0 && checkpoints.every(item => undone.has(keyOf(item.id, file.path)));
     const partial = !reverted && checkpoints.length > 0 && undone.has(keyOf(checkpoints[0].id, file.path));
     // An edited message keeps its turn ID, but not its time.
     const keptKey = keyOf(scope, file.path, start);
     const keep = button("Keep", () => {
       if (!kept.delete(keptKey)) kept.add(keptKey);
-      storeKept(owner, kept);
+      storeKept(owner!, kept);
       mark();
     }, "wb-action keep-change");
     const undo = button(reverted ? "Undone" : "Undo", () => restore(checkpoints, [file], scope, key), "wb-action undo-change");
@@ -516,7 +639,7 @@ function mountReviews(options, history, layout) {
     return details;
   }
 
-  function historyItem(checkpoint, prompt) {
+  function historyItem(checkpoint: TurnCheckpoint, prompt: string) {
     const item = el("details", undefined, "checkpoint");
     item.dataset.checkpointId = checkpoint.id;
     const date = new Date(checkpoint.createdAt);
@@ -530,7 +653,7 @@ function mountReviews(options, history, layout) {
     item.append(heading);
     function fill() {
       if (!item.open || item.childElementCount > 1) return;
-      const selected = new Map(), boxes = [];
+      const selected = new Map<string, CheckpointFile>(), boxes: HTMLInputElement[] = [];
       const submit = button("Restore selected", () => restore([checkpoint], [...selected.values()], checkpoint.id, checkpoint.id), "wb-action restore-selected");
       const all = button("Select all", () => {
         const check = selected.size < boxes.length;
@@ -581,14 +704,14 @@ function mountReviews(options, history, layout) {
     return item;
   }
 
-  function turnSummary(record) {
+  function turnSummary(record: TurnRecord) {
     const { section, changes, start, end } = record;
     const scope = keyOf("turn", owner, section.dataset.turnId ?? record.eventIndex);
-    const rows = [...section.querySelectorAll(".tool-status")];
+    const rows = [...section.querySelectorAll<HTMLElement>(".tool-status")];
     const commands = rows.filter(row => row.dataset.category === "command").length;
-    const duration = formatDuration(end - start);
+    const duration = formatDuration(end! - start!);
     const artifacts = changeFiles(changes);
-    const plugins = [...section.querySelectorAll(".plugin-inclusion")];
+    const plugins = [...section.querySelectorAll<HTMLElement>(".plugin-inclusion")];
     const summary = el("details", undefined, "turn-summary turn-receipt");
     const heading = el("summary");
     const label = el("span");
@@ -601,16 +724,16 @@ function mountReviews(options, history, layout) {
     const work = commands ? commands + (commands === 1 ? " command" : " commands")
       : rows.length ? rows.length + (rows.length === 1 ? " tool call" : " tool calls") : "";
     if (Number.isFinite(start) && Number.isFinite(end)) {
-      activity.append(el("small", new Date(start).toLocaleTimeString() + " – " + new Date(end).toLocaleTimeString()));
+      activity.append(el("small", new Date(start!).toLocaleTimeString() + " – " + new Date(end!).toLocaleTimeString()));
     }
     if (plugins.length) activity.append(el("small", "Plugins · " + plugins.map(chip => chip.dataset.label).join(", ")));
     function fill() {
       if (!summary.open || activity.querySelector("button")) return;
       for (const row of rows) {
-        const text = [".tool-label", ".tool-state", ".tool-elapsed"].map(part => row.querySelector(part).textContent).filter(Boolean);
+        const text = [".tool-label", ".tool-state", ".tool-elapsed"].map(part => row.querySelector(part)!.textContent).filter(Boolean);
         const link = button(text.join(" · "), () => {
-          for (let node = row; node && node !== section; node = node.parentElement) if (node.tagName === "DETAILS") node.open = true;
-          row.firstElementChild.focus();
+          for (let node: HTMLElement | null = row; node && node !== section; node = node.parentElement) if (node.tagName === "DETAILS") (node as HTMLDetailsElement).open = true;
+          (row.firstElementChild as HTMLElement).focus();
         }, "quiet-button");
         link.title = text[0];
         link.dataset.lifecycle = row.dataset.lifecycle;
@@ -619,13 +742,13 @@ function mountReviews(options, history, layout) {
     }
     summary.addEventListener("toggle", fill);
     remember(summary, scope);
-    return function update(checkpoints) {
-      const files = new Map(artifacts);
-      const sources = path => checkpoints.filter(item => item.files.some(file => file.path === path));
+    return function update(checkpoints: TurnCheckpoint[]) {
+      const files = new Map<string, ReviewFile>(artifacts);
+      const sources = (path: string) => checkpoints.filter(item => item.files.some(file => file.path === path));
       for (const path of new Set(checkpoints.flatMap(item => item.files.map(file => file.path)))) {
-        const saved = sources(path).map(item => item.files.find(file => file.path === path));
-        const first = saved.at(-1).status;
-        const entry = { ...files.get(path), ...saved[0], created: first === "added",
+        const saved = sources(path).map(item => item.files.find(file => file.path === path)!);
+        const first = saved.at(-1)!.status;
+        const entry: ReviewFile = { ...files.get(path), ...saved[0], created: first === "added",
           status: saved.length > 1 ? turnStatus(first, saved[0].status) : first };
         for (const older of saved.slice(1)) addLines(entry, older);
         files.set(path, entry);
@@ -649,22 +772,22 @@ function mountReviews(options, history, layout) {
     };
   }
 
-  function showHistory(checkpoints) {
-    const prompts = new Map(current.map(({ section, eventIndex, prompt }) => [section.dataset.turnId ?? eventIndex, prompt]));
-    const preview = item => item.superseded ? "" :
+  function showHistory(checkpoints: TurnCheckpoint[]) {
+    const prompts = new Map<string | number, string | undefined>(current.map(({ section, eventIndex, prompt }) => [section.dataset.turnId ?? eventIndex, prompt]));
+    const preview = (item: TurnCheckpoint) => item.superseded ? "" :
       (prompts.get(item.turnId) ?? prompts.get(item.eventIndex) ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
     const content = JSON.stringify([owner, checkpoints.map(item => [item, preview(item)]), [...undone]]);
     // An unrelated render must not drop the selection or the focused row.
     if (shown === content && list.childElementCount) return;
     shown = content;
-    history.count.textContent = checkpoints.length;
+    history.count.textContent = checkpoints.length as unknown as string;
     list.replaceChildren(...checkpoints.map(item => historyItem(item, preview(item))));
   }
 
   // Rebuilding the nodes drops the focus the closed dialog would return to.
   function focusReturn() {
     if (!returnTo) return;
-    if ($("dialog").open) {
+    if ($<HTMLDialogElement>("dialog").open) {
       $("dialog").addEventListener("close", () => requestAnimationFrame(focusReturn), { once: true });
       return;
     }
@@ -672,16 +795,16 @@ function mountReviews(options, history, layout) {
     returnTo = undefined;
   }
 
-  async function sync(id, turns = [], records = []) {
+  async function sync(id: string | null | undefined, turns: TurnRecord[] = [], records: CheckpointRestoreRecord[] = []): Promise<void> {
     const check = ++generation;
     if (id !== owner) {
       owner = id;
-      history.node.open = false;
+      (history.node as HTMLDetailsElement).open = false;
       history.node.hidden = true;
       shown = undefined;
       list.replaceChildren();
       for (const state of [messages, feedback, headings, undone, open, kept]) state.clear();
-      for (const key of storedKept().get(id) ?? []) kept.add(key);
+      for (const key of storedKept().get(id!) ?? []) kept.add(key);
       returnTo = undefined;
     }
     current = turns;
@@ -690,14 +813,14 @@ function mountReviews(options, history, layout) {
     const updates = turns.map(turnSummary);
     for (const update of updates) update([]);
     if (!id) return;
-    const finish = visible => {
+    const finish = (visible: boolean) => {
       history.node.hidden = !visible;
       layout();
       focusReturn();
     };
-    let checkpoints;
+    let checkpoints: TurnCheckpoint[];
     try {
-      const result = await request("/api/sessions/" + encodeURIComponent(id) + "/checkpoints");
+      const result = await request<{ checkpoints?: TurnCheckpoint[] }>("/api/sessions/" + encodeURIComponent(id) + "/checkpoints");
       if (generation !== check) return;
       checkpoints = (Array.isArray(result.checkpoints) ? result.checkpoints : []).filter(item => item?.id && Array.isArray(item.files))
         .map(item => ({ ...item, files: item.files.filter(file => validPath(file?.path)) }))
@@ -705,7 +828,7 @@ function mountReviews(options, history, layout) {
     } catch (error) {
       if (check !== generation) return;
       // Servers without checkpoints keep the summaries and the recorded patches.
-      if (error.status === 404 || error.status === 405) return finish(false);
+      if ((error as ApiError).status === 404 || (error as ApiError).status === 405) return finish(false);
       shown = undefined;
       history.count.textContent = "";
       list.replaceChildren(el("p", "Checkpoint history unavailable", "muted"),

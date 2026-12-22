@@ -1,4 +1,619 @@
-export function mountRunCockpit(deps) {
+import type { ChangeArtifact } from "../core/changes.js";
+import type { GuidancePriority, GuidanceStatus, GuidanceUpdate } from "../core/guidance.js";
+import type { TurnLimitStats } from "../core/loop.js";
+import type { ToolDisplay, ToolDisplayStatus } from "../core/tool-display.js";
+import type { desktopModelName, formatModelName } from "../llm/model-names.js";
+import type { ProviderStatus } from "../llm/provider.js";
+import type { RuntimeSelection } from "../runtime/agent.js";
+import type { StreamingRedactorUpdate } from "../sessions/streaming-redactor.js";
+import type {
+  ApiError, ApprovalRequest, ArtifactRecord, ChatSettings, ComposerAttachment, ContextDraft, ContextToken, DraftState, HttpMethod, InboxItem,
+  LiveModel, MemoryDraftRecord, ModelSelection, PendingHandoff, PermissionPreset, ProviderProfile, ReadEventsFn, ReasoningMode, RendererDeps,
+  RunAgentState, RunSummary, RunView, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeModelOption, SavedSessionDetail, SessionDetail,
+  SessionEvent, ShellMode, SkillDetail, StreamEvent, StreamFn, StreamListener, TimelineMessage, ViewName,
+} from "./renderer-types.js";
+import type { EndedRun, RunInfo, RunKind } from "./run-registry.js";
+import type { SubagentState } from "./run-subagents.js";
+
+type Timer = ReturnType<typeof setTimeout>;
+
+// ---- Run view -----------------------------------------------------------------
+
+/** A provider retry that counts down in the run status. */
+interface RetryCountdown {
+  text: string;
+  timer: Timer | undefined;
+  backoff: boolean;
+  /** Mirrors the text in the conversation. Without a text it restores the default label. */
+  show: (text?: string) => void;
+}
+
+interface RetryNotice {
+  retry?: number;
+  retries?: number;
+  delayMs?: number;
+  nextRetryAt?: number;
+  backoff?: boolean;
+}
+
+/** Why a run ended early. Sessions and `result` events state only the stop reason, so the counters can be missing. */
+interface CockpitLimit {
+  kind: "turns" | "output" | "context";
+  source: "application" | "provider";
+  continuable: boolean;
+  maxTurns?: number;
+  skippedToolCalls?: number;
+}
+
+interface PausedRun {
+  turns?: number;
+  skippedToolCalls?: number;
+  /** Unsent text of the resume form. */
+  instruction?: string;
+}
+
+type RunOutcome = NonNullable<EndedRun["outcome"]>;
+
+/** A subagent of a live or reattached run. While `status` is "running", `state` tells what it does. */
+interface HelperAgent {
+  id: string;
+  name: string;
+  status: ToolDisplayStatus;
+  state?: SubagentState;
+  activity?: string | null;
+  lastActivityAt?: number;
+  canStop?: boolean;
+  turnId?: string;
+  parentToolCallId?: string;
+}
+
+/** Sources and subagents of one conversation (chat-activity.js). */
+interface ActivityModel {
+  agents: Map<string, HelperAgent>;
+  /** True when the event changed the activity. */
+  receive(type: string, data: unknown, at?: number): boolean;
+}
+
+/** One turn of the transcript (chat-turns.js). */
+interface ConversationTurn {
+  section: HTMLElement;
+}
+
+interface ConversationTurns {
+  begin(id?: string, cause?: string): ConversationTurn;
+  resolve(id?: string): ConversationTurn;
+  model(turn: ConversationTurn | undefined, label: string): void;
+  assistant(turn: ConversationTurn, runtime?: RuntimeId, label?: string): HTMLElement;
+  divider(node: HTMLElement): void;
+}
+
+type GuidanceMode = RunSummary["steering"];
+
+/** The part of a guidance queue (chat-guidance.js) that belongs to one run. */
+interface RunGuidance {
+  readonly mode: GuidanceMode | undefined;
+  start(id: string, mode: GuidanceMode): void;
+  bind(sessionId: string | null | undefined): void;
+  event(data: GuidanceUpdate | RunSummary["guidance"]["items"][number]): void;
+  delivered(id: string): void;
+  end(stopped?: boolean): void;
+}
+
+/** A tool call in the transcript (chat-renderer.js). The cockpit adds the turn, the call and whether it ended. */
+interface ToolRow {
+  row: HTMLDetailsElement;
+  turn?: ConversationTurn;
+  call?: ToolCallRef;
+  finished?: boolean;
+  describe(args?: Record<string, unknown>): void;
+  set(text: string, content?: unknown, failed?: boolean): void;
+  update(display: ToolDisplay, content?: unknown): void;
+  showHelper(agent: HelperAgent): void;
+  documentResult(content: unknown): void;
+}
+
+interface ToolCallRef {
+  id: string;
+  name?: string;
+  args?: Record<string, unknown>;
+}
+
+interface ApprovalEntry {
+  panel: HTMLElement;
+  tool?: ToolRow;
+  helper?: boolean;
+}
+
+interface RunOptions {
+  provider?: string;
+  model?: string;
+  "auto-continue"?: string;
+}
+
+/** The shared view with the fields only the run cockpit and the transcript use. */
+interface CockpitView extends RunView {
+  approvals: Map<string, ApprovalEntry>;
+  activity: ActivityModel;
+  turns: ConversationTurns;
+  guidance: RunGuidance;
+  options?: RunOptions;
+  info?: string;
+  error?: string;
+  limit?: CockpitLimit | null;
+  paused?: PausedRun | null;
+  /** The pause request is on its way. */
+  pausePending?: boolean;
+  loopGuard?: boolean;
+  completed?: boolean;
+  /** ID of the run that already accepted this message. */
+  recover?: string | false;
+  retry?: RetryCountdown | null;
+  recoveryNote?: string;
+  waitingBackground?: boolean;
+  readingSkills?: boolean;
+  /** Live updates were dropped before the run was reattached. */
+  gap?: boolean;
+  runModelLabel?: string | null;
+  runReasoning?: string | null;
+  turn?: number;
+  maxTurns?: number;
+  autoContinued?: number;
+  autoContinueLimit?: number;
+  /** Set while this window streams the run itself. */
+  updateHelper?: (agent: HelperAgent | undefined) => void;
+  // Restored runs only
+  phase?: string;
+  helpers?: HelperAgent[];
+  outcome?: RunOutcome | null;
+  preview?: HTMLElement | null;
+  transcriptTimer?: Timer | null;
+}
+
+/** What remains visible of a run after its view was replaced. */
+type RunOutcomeRecord = Pick<CockpitView, "paused" | "loopGuard" | "limit" | "error" | "info"> & {
+  status: string | null;
+  timing: string | null;
+};
+
+// ---- Stream events --------------------------------------------------------------
+
+type TurnRef = { turnId?: string };
+
+interface StartedEvent {
+  id: string;
+  sessionId?: string | null;
+  projectId?: string | null;
+  kind?: RunKind;
+  model?: RunInfo["model"];
+  reasoning?: string | null;
+  canPause?: boolean;
+  command?: { name: string };
+  handoff?: { from: RuntimeId; to: RuntimeId } | null;
+  guidance?: { mode: GuidanceMode };
+  browser?: { available: boolean; reason: string | null };
+}
+
+/** The result of a native slash command. Each command sets only its own fields. */
+interface CommandResultEvent {
+  name: string;
+  message: string;
+  settings?: ChatSettings;
+  /** A new fork. The full chat is loaded when the command ends. */
+  session?: Pick<SessionDetail, "id" | "projectId" | "title">;
+  exportSessionId?: string;
+  catalog?: object;
+  agents?: unknown[];
+  selection?: object;
+  modes?: ReasoningMode[];
+}
+
+interface RecoveryEvent {
+  kind: string;
+  attempt?: number;
+  maxAttempts?: number;
+  delayMs?: number;
+  nextRetryAt?: number;
+}
+
+interface RunResultEvent {
+  stopReason?: string;
+  turns?: number;
+  durationMs?: number;
+  firstTokenMs?: number;
+  limit?: CockpitLimit;
+  turnLimit?: Partial<TurnLimitStats>;
+}
+
+interface RuntimeActivityEvent extends TurnRef {
+  /** Missing from older producers. */
+  id?: string;
+  name: string;
+  status: string;
+  output?: string;
+  error?: string;
+  display?: ToolDisplay;
+}
+
+/** A committed or previewed message. A preview has no ID and no event index. */
+type MessageEvent = Omit<TimelineMessage, "id" | "eventIndex"> & Partial<Pick<TimelineMessage, "id" | "eventIndex">> & {
+  responseId?: string;
+  name?: string;
+};
+
+type AgentEvent = Omit<RunAgentState, "at" | "session" | "events" | "done">;
+
+/** Payloads of the run stream by event type. */
+interface RunEventData {
+  started: StartedEvent;
+  command_result: CommandResultEvent;
+  session: string;
+  turn_start: TurnRef & { cause?: string };
+  turn_progress: { turn: number };
+  turn_limit: Partial<TurnLimitStats> & { action?: string };
+  guidance: GuidanceUpdate;
+  steer_ready: { id: string };
+  steer_closed: { id: string };
+  model_usage: LiveModel;
+  run_status: ProviderStatus;
+  recovery: RecoveryEvent;
+  background: { action: "waiting" | "delivered" };
+  runtime_activity: RuntimeActivityEvent;
+  message_start: TurnRef & { responseId: string };
+  message_reasoning: StreamingRedactorUpdate & { responseId: string };
+  message_delta: StreamingRedactorUpdate & { responseId: string };
+  /** Legacy text stream without a response ID. */
+  delta: string;
+  message: MessageEvent;
+  tool_start: ToolCallRef & TurnRef & { name: string; display?: ToolDisplay };
+  tool_end: TurnRef & { id: string; tool: string; result: unknown; display?: ToolDisplay };
+  tool_error: TurnRef & { id: string; tool: string; error?: string; details?: unknown; display?: ToolDisplay };
+  approval: ApprovalRequest & TurnRef;
+  approval_closed: { id: string; allow: boolean | null; reason?: string };
+  agent_started: AgentEvent;
+  agent_status: TurnRef & { id: string; status?: SubagentState; activity?: string };
+  agent_event: TurnRef & { id: string; event: { type: string; data: { name?: string; tool?: string } } };
+  agent_delta: TurnRef & { id: string; text: string };
+  agent_finished: AgentEvent;
+  artifact: { action: string; artifact: ArtifactRecord; toolCallId: string };
+  memory_draft: { action: string; draft: MemoryDraftRecord; toolCallId: string };
+  context: { kind: string; rules?: unknown[]; dropped?: number };
+  log: unknown;
+  run_paused: PausedRun;
+  result: RunResultEvent;
+  error: unknown;
+  variant_committed: { eventIndex: number };
+  finished: RunOutcome;
+}
+
+/** The events this module handles. Others pass through and are ignored. */
+type RunStreamEvent = { [K in keyof RunEventData]: StreamEvent<K, RunEventData[K]> }[keyof RunEventData];
+type RunEventHandler = (event: RunStreamEvent) => void;
+
+/** `attached`: the first line of a reattached stream. */
+interface AttachedEvent {
+  run: RunState;
+  replay?: { from: number; to: number; gap: boolean };
+}
+
+// ---- API payloads -----------------------------------------------------------------
+
+/** An ended run reports none of the live fields. */
+type RunState = Partial<RunSummary>;
+
+interface RunListPayload {
+  runs: RunSummary[];
+  limit: number;
+  pendingApprovals: number;
+  now: number;
+}
+
+type RunPayload =
+  | { active: true; run: RunSummary & { approvals: InboxItem[] } }
+  | { active: false; run: EndedRun & { reattachable: boolean; approvals?: undefined } };
+
+/** Failures of the run routes, with the details this module reads. */
+interface RunApiError extends ApiError {
+  details?: { run?: EndedRun | null; runId?: string; limit?: number };
+}
+
+/** Where a run belongs. Views, summaries, approvals and notifications all name it this way. */
+interface RunTarget {
+  id?: string | null;
+  runId?: string;
+  sessionId?: string | null;
+  projectId?: string | null;
+  approvalId?: string;
+}
+
+interface RunTitleSource {
+  sessionId?: string | null;
+  projectId?: string | null;
+  label?: string | null;
+  session?: { title?: string } | null;
+}
+
+// ---- Composer and queue ---------------------------------------------------------------
+
+interface AttachedSkill {
+  id: string;
+  name: string;
+  revision?: string;
+}
+
+/** A message that could not be delivered, kept in the transcript for a retry. */
+interface FailedSend {
+  /** Composer key of the draft it belongs to. */
+  key: string;
+  id: string;
+  prompt: string;
+  attachments: readonly ComposerAttachment[];
+  node: HTMLElement;
+}
+
+/** A guidance message or a follow-up that waits for the run to end (chat-guidance.js). */
+interface GuidanceCard {
+  id: string;
+  session?: string | null;
+  text: string;
+  draft?: DraftState;
+  status?: GuidanceStatus;
+  priority?: GuidancePriority;
+  afterRun?: boolean;
+  starting?: boolean;
+}
+
+/** A queued message on its way into a run. */
+interface FollowUpRun {
+  id?: string;
+  draft?: DraftState;
+  /** The run took the message over. */
+  commit?(): void;
+  /** Returns the message to the queue. */
+  restore(): void;
+}
+
+/** Native runs also name the provider profile. */
+type RunSelection = RuntimeSelection & { provider?: string };
+
+/** The part of the assistant's answer that streams before its message is committed. */
+interface PendingResponse {
+  turn: ConversationTurn;
+  node: HTMLElement;
+  stage: HTMLElement;
+  details: HTMLDetailsElement | null;
+  text: string;
+  textReplaced: boolean;
+  textDirtyFrom: number | undefined;
+  renderedTextLen: number;
+  textPlainNode: Text | null;
+  reasoning: string;
+  reasoningReplaced: boolean;
+  reasoningDirtyFrom: number | undefined;
+  renderedReasoningLen: number;
+  reasoningPlainNode: Text | null;
+}
+
+/** A tool, command or skill that can show which plugin it came from. */
+interface PluginUse {
+  /** The row stands in for calls without an ID. */
+  id?: string | HTMLElement;
+  name?: string;
+  args?: Record<string, unknown>;
+  display?: ToolDisplay;
+}
+
+/** How a reasoning block was opened, scrolled and focused before it was replaced. */
+interface ReasoningDisclosure {
+  open: boolean;
+  visible: boolean | undefined;
+  top: number;
+  focused: boolean;
+}
+
+// ---- Dependencies ------------------------------------------------------------------------
+
+/** Reasoning effort of the selected provider model. */
+interface EffortState {
+  drafts: Map<string, ReasoningMode>;
+  data: { modes: ReasoningMode[] } | null;
+  error: string;
+  saving: boolean;
+  savePromise: Promise<unknown>;
+}
+
+interface CockpitWorkbench {
+  activity: {
+    openAgent(id: string): boolean;
+    progress(agents: Map<string, HelperAgent>): void;
+    sync(sessionId: string | null | undefined, activity: ActivityModel, live?: boolean): void;
+    tick(): void;
+    dismissOverlay(): void;
+  };
+  docs: { event(type: string, data: unknown): void };
+  artifact(row: HTMLElement, changes: ChangeArtifact | undefined): void;
+  browserRun?(browser: StartedEvent["browser"]): void;
+  dismissOverlay(): void;
+  exitBrowserFullscreen(): void;
+  refreshReview(): void;
+}
+
+type SharedDeps = Pick<RendererDeps,
+  "$" | "icon" | "request" | "state" | "el" | "button" | "notice" | "modal" | "field" | "activeProject">;
+
+/** Everything app.js passes in. From `runSummaries` on these are accessors, because their values change or are set after mounting. */
+interface RunCockpitDeps extends SharedDeps {
+  // Activity rows (chat-activity.js)
+  helperStatus(agents: readonly HelperAgent[], now: number): string;
+  helperState(agent: HelperAgent): string;
+  helperActivity(agent: HelperAgent, now: number): string;
+  formatDuration(ms: number | undefined): string;
+  updateActivityTimers(root: ParentNode): void;
+  settleActivity(group: HTMLElement | undefined): void;
+  startActivity(group: HTMLElement, action?: string): void;
+  appendActivity(block: HTMLElement, row: HTMLElement, el: RendererDeps["el"], icon: RendererDeps["icon"]): HTMLElement;
+  openActivity(block: HTMLElement, el: RendererDeps["el"], icon: RendererDeps["icon"], before?: HTMLElement): HTMLElement;
+  appendReasoning(group: HTMLElement, details: HTMLElement): void;
+
+  // Models and runtimes
+  formatModelName: typeof formatModelName;
+  desktopModelName: typeof desktopModelName;
+  runtimeNames: Record<string, string>;
+  handoffs: Map<string, PendingHandoff>;
+  pendingHandoff(): PendingHandoff | undefined;
+  activeRuntime(): RuntimeId;
+  runtimeInfo(): RuntimeDescriptor | undefined;
+  vendorDrafts: Map<string, RuntimeSelection>;
+  vendorKey(key?: string): string;
+  catalog(): RuntimeCatalog | undefined;
+  providerRuntime(): boolean;
+  sessionRuntime(): boolean;
+  vendorSelection(): RuntimeSelection | null | undefined;
+  vendorModes(model: string | undefined, selection?: RuntimeSelection): Pick<RuntimeSelection, "fast" | "ultracode">;
+  vendorModels(): RuntimeModelOption[];
+  loadRuntimeModels(): Promise<void>;
+  runtimeError(runtime: RuntimeId, message: string): string;
+  savedChatModel(session: SessionDetail): ModelSelection | null;
+  syncReasoningControls(refreshModes?: boolean): void;
+  toolArgsLabel(status: ProviderStatus): string;
+  renderModel(): void;
+
+  // Permissions
+  activePermissionPreset(): PermissionPreset;
+  permissionShell(preset: PermissionPreset): ShellMode;
+  defaultPermissionPreset(): PermissionPreset;
+  fullAccessWarning(): string;
+  openChatPermissions(): void;
+
+  // Composer
+  composerKey(): string;
+  contextFiles(tokens: ContextDraft): ComposerAttachment[];
+  pendingAttachments(): ComposerAttachment[];
+  attachedSkills(context: ContextDraft): Array<ContextToken & { skill: AttachedSkill }>;
+  snapshotPrompt(): DraftState;
+  /** Paths of pasted files that no message has used yet. */
+  unsentPastes: Set<string>;
+  discardUnusedPastes(): void;
+  setContext(tokens: ContextDraft, key?: string): void;
+  restorePrompt(draft: Pick<DraftState, "text"> & Partial<DraftState>, focus?: boolean): void;
+  focusComposer(): void;
+  submitDraft(): unknown;
+  promptStashes: Map<string, DraftState[]>;
+  syncControls(): void;
+  syncDraft(): void;
+
+  // Navigation and lists
+  stream: StreamFn;
+  readEvents: ReadEventsFn;
+  pretty(value: unknown): string;
+  updateRoute(push?: boolean): void;
+  show(name: ViewName): void;
+  updateBeacon(): void;
+  renderSessions(): void;
+  refreshSessions(): Promise<void>;
+  openSession(id: string): Promise<unknown>;
+  newChat(): Promise<void>;
+  changeProject(path: string, method: HttpMethod, data: object): Promise<unknown>;
+  loadCommands(): Promise<void>;
+  renderSources(): void;
+  refreshMemory(): Promise<void>;
+  downloadSession(id: string): Promise<void>;
+
+  // Runs by run ID, or by request ID until the server has accepted them. The other maps use the chat ID.
+  runs: Map<string, CockpitView>;
+  outcomes: Map<string, RunOutcomeRecord>;
+  autoDrafts: Map<string, string>;
+  guidanceCards: Map<string, GuidanceCard>;
+
+  // Read these through `deps`, never by destructuring.
+  runSummaries: RunSummary[];
+  /** Server time minus local time in milliseconds. */
+  clockOffset: number;
+  catalogRequest: number;
+  readonly currentView: CockpitView;
+  readonly modelSave: Promise<unknown>;
+  readonly permissionSave: Promise<unknown> | undefined;
+  readonly pluginChange: Promise<unknown>;
+  readonly effort: EffortState;
+  readonly effortLabel: (mode: string) => string;
+  readonly profiles: () => ProviderProfile[];
+  readonly reloadSequences: Map<string, number>;
+  readonly workbench: CockpitWorkbench;
+  readonly threads: { manage(id: string, action: string): void; shown(): Promise<void> | undefined };
+  readonly dictation: { moved(from: string, to: string): void };
+  readonly readSkill: (id: string, project: string | undefined) => Promise<{ skill: SkillDetail }>;
+  readonly showMcpCatalog: (open: boolean, data?: object) => void;
+  readonly renderAgents: () => void;
+  readonly refreshAgents: () => Promise<void>;
+  readonly toolPhase: (name: string) => string;
+
+  // Transcript (chat-renderer.js, chat-markdown.js)
+  readonly markdown: (text: string) => Node;
+  readonly renderChatContent: (container: HTMLElement, text: string, assistant: boolean, streaming?: boolean) => void;
+  readonly restoreRawCards: (root: HTMLElement, indexes: number[] | undefined) => void;
+  readonly rawCardIndexes: (root: HTMLElement) => number[];
+  readonly toolActivity: (call: Partial<ToolCallRef> & { display?: ToolDisplay }, activity: ActivityModel) => ToolRow;
+  readonly modelIdentity: (item: { responseModel?: unknown } | null, fallback?: unknown) => string;
+  readonly activityStatus: (display: ToolDisplay) => ToolDisplayStatus;
+  readonly pluginUses: WeakMap<HTMLElement, PluginUse>;
+  readonly includePlugin: (turn: ConversationTurn, use: PluginUse, anchor: Element | null) => void;
+  readonly finishTool: (tool: ToolRow, content: unknown, changes: ChangeArtifact | undefined, display: ToolDisplay | undefined) => void;
+  readonly activity: (title: string, text: string) => HTMLElement;
+  readonly followingChat: (scroll: HTMLElement) => boolean;
+  readonly setEmpty: (empty: boolean) => void;
+  readonly responseNode: (eventIndex: number) => HTMLElement | null;
+  readonly reasoningBlock: (text: string, options?: { interrupted?: boolean; streaming?: boolean }) => HTMLDetailsElement;
+  readonly appendUser: (
+    turns: ConversationTurns, item: MessageEvent, session: SessionDetail | null | undefined, activity: ActivityModel) => void;
+  readonly turnRail: { sync(): void };
+  readonly reasoningState: (details: HTMLDetailsElement | null | undefined) => ReasoningDisclosure | null | undefined;
+  readonly restoreReasoning: (
+    details: HTMLDetailsElement | null | undefined, state: ReasoningDisclosure | null | undefined) => void;
+  readonly runtimeActivity: (item: MessageEvent, activity: ActivityModel) => HTMLElement;
+  readonly appendSavedActivities: (item: MessageEvent, block: HTMLElement, turn: ConversationTurn, activity: ActivityModel) => void;
+  readonly activityKey: (item: MessageEvent) => string;
+  readonly storageNotice: (item: MessageEvent) => HTMLElement | null;
+  readonly placeResponse: (block: HTMLElement, node: HTMLElement | null, pending?: PendingResponse) => void;
+  readonly recoveryNotice: (status: "failed" | "cancelled", message: string, error?: string) => HTMLElement;
+  readonly transcript: (events: SessionEvent[]) => SessionEvent[];
+  readonly messageNode: (item: MessageEvent, session: SessionDetail | null | undefined) => HTMLElement | null;
+  readonly runtimeDivider: (
+    item: MessageEvent, label: string, settings: { runtimeSelection?: RunSelection; reasoning?: ReasoningMode }) => HTMLElement;
+  readonly renderMessages: (
+    anchorIndex?: number, activeReasoning?: ReasoningDisclosure | null, stopped?: boolean) => void;
+  readonly mountConversation: (session: SessionDetail) => void;
+  readonly newConversationView: () => CockpitView;
+  readonly restoreTerminalState: (view: CockpitView, session: SessionDetail) => void;
+  readonly runNotice: (view: CockpitView, text: string) => void;
+  readonly announceResponse: (view: CockpitView, message: string | null, approval?: boolean) => void;
+
+  // Follow-ups
+  readonly queuedFor: (sessionId: string | null | undefined) => GuidanceCard[];
+  readonly refreshQueueRail: () => void;
+  readonly followUps: {
+    peekFollowUp(sessionId: string | null | undefined): Pick<GuidanceCard, "id" | "text" | "draft"> | null;
+    commitFollowUp(id: string): void;
+    failFollowUps(sessionId: string | null | undefined, stopped?: boolean, reason?: string): void;
+  };
+
+  // Approvals (approvals-ui.js)
+  readonly approvalsUi: { inboxItems: InboxItem[] };
+  readonly inbox: HTMLDialogElement;
+  readonly refreshInbox: () => Promise<void>;
+  readonly removeInboxItem: (id: string) => void;
+  readonly approve: (
+    data: ApprovalRequest, view: CockpitView, expired: (id: string, allow?: boolean | null) => void) => HTMLElement;
+  readonly setSecretVisibility: (field: Element, visible: boolean) => void;
+  readonly pollError: (key: string, message: string) => void;
+  readonly clearPollError: (key: string) => void;
+
+  // Onboarding
+  readonly onboardingState: () => object | null;
+  readonly onboardingDetectedSet: () => Set<string>;
+  readonly onboardingUi: { pending: boolean };
+  readonly syncOnboarding: () => Promise<void>;
+}
+
+export function mountRunCockpit(deps: RunCockpitDeps) {
   const {
     helperStatus, helperState, helperActivity, formatDuration, updateActivityTimers, settleActivity,
     startActivity, appendActivity, openActivity, appendReasoning, formatModelName, desktopModelName,
@@ -17,15 +632,16 @@ export function mountRunCockpit(deps) {
 
   // Provider retries count down to the server's own retry time. `show` mirrors the
   // text in the conversation; without arguments it restores the default label.
-  function startRetry(view, { retry, retries, delayMs, nextRetryAt, backoff = false }, show = () => {}) {
+  function startRetry(view: CockpitView, { retry, retries, delayMs, nextRetryAt, backoff = false }: RetryNotice,
+    show: RetryCountdown["show"] = () => {}) {
     clearRetry(view);
-    const delay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : undefined;
+    const delay = Number.isFinite(delayMs) ? Math.max(0, delayMs!) : undefined;
     // A replayed event may be in the past. Never wait longer than the server does.
     const wait = Number.isFinite(nextRetryAt)
-      ? Math.min(Math.max(0, nextRetryAt - Date.now() - deps.clockOffset), delay ?? Infinity) : delay ?? 0;
+      ? Math.min(Math.max(0, nextRetryAt! - Date.now() - deps.clockOffset), delay ?? Infinity) : delay ?? 0;
     const until = Date.now() + wait;
-    const label = "Retry " + (retry ?? 1) + (retries > 0 ? "/" + retries : "");
-    const countdown = view.retry = { text: "", timer: undefined, backoff, show };
+    const label = "Retry " + (retry ?? 1) + (retries! > 0 ? "/" + retries : "");
+    const countdown: RetryCountdown = view.retry = { text: "", timer: undefined, backoff, show };
     function tick() {
       const left = until - Date.now();
       const seconds = Math.max(0, Math.ceil(left / 1000));
@@ -38,7 +654,7 @@ export function mountRunCockpit(deps) {
     tick();
   }
 
-  function clearRetry(view) {
+  function clearRetry(view: CockpitView) {
     const { retry } = view;
     if (!retry) return;
     clearTimeout(retry.timer);
@@ -60,12 +676,12 @@ export function mountRunCockpit(deps) {
   // states from the run list every two seconds.
   const serverNow = () => Date.now() + deps.clockOffset;
   const backgroundWait = "Waiting for background tasks";
-  const liveHelpers = run => (run.subagents ?? []).map(({ status, ...agent }) => ({ ...agent, state: status, status: "running" }));
-  const helpersOf = view => !view.running || view.finished ? []
+  const liveHelpers = (run: RunState) => (run.subagents ?? []).map(({ status, ...agent }): HelperAgent => ({ ...agent, state: status, status: "running" }));
+  const helpersOf = (view: CockpitView): HelperAgent[] => !view.running || view.finished ? []
     : view.restored ? view.helpers ?? [] : [...view.activity.agents.values()].filter(agent => agent.status === "running");
 
   /** The run status names the working subagents for as long as there are any, never the call that started them. */
-  function showHelperStatus(view) {
+  function showHelperStatus(view: CockpitView) {
     const helpers = helpersOf(view);
     const leadWaits = [...view.approvals.values()].some(entry => !entry.helper);
     if ((helpers.length || view.waitingBackground) && !view.stopping && !view.retry && !leadWaits) {
@@ -76,21 +692,21 @@ export function mountRunCockpit(deps) {
     if (view === deps.currentView) renderHelperStrip(helpers);
   }
 
-  const followHelpers = (view, handle) => event => {
+  const followHelpers = (view: CockpitView, handle: RunEventHandler) => ((event: RunStreamEvent) => {
     if (event.type === "background" || event.type === "started" || event.type === "message" && event.data.role === "user") {
       view.waitingBackground = event.type === "background" && event.data.action === "waiting";
       if (!view.waitingBackground && view.status.textContent === backgroundWait) view.status.textContent = "Waiting for the model…";
     }
     handle(event);
     showHelperStatus(view);
-  };
+  }) as StreamListener;
 
   // Rows are updated in place, so a click or the focus never lands on a replaced button.
-  function renderHelperStrip(helpers) {
+  function renderHelperStrip(helpers: HelperAgent[]) {
     // Registry-only runs have no live transcript to host the stop controls.
     const strip = $("subagent-strip");
     if (!deps.currentView.restored) helpers = [];
-    const rows = new Map([...strip.children].map(row => [row.dataset.id, row]));
+    const rows = new Map(([...strip.children] as HTMLElement[]).map((row): [string | undefined, HTMLElement] => [row.dataset.id, row]));
     for (const agent of helpers) {
       let row = rows.get(agent.id);
       rows.delete(agent.id);
@@ -107,10 +723,10 @@ export function mountRunCockpit(deps) {
         strip.append(row);
       }
       const label = [helperState(agent), helperActivity(agent, serverNow())].filter(Boolean).join(" · ");
-      const status = row.querySelector("span");
+      const status = row.querySelector("span")!;
       if (status.textContent !== label) status.textContent = label;
       row.dataset.state = agent.state ?? "running";
-      const stop = row.lastElementChild;
+      const stop = row.lastElementChild as HTMLButtonElement;
       // A runtime's own inner subagents end only with the run.
       stop.hidden = !agent.canStop;
       stop.disabled = agent.state === "stopping";
@@ -122,7 +738,7 @@ export function mountRunCockpit(deps) {
     strip.hidden = !helpers.length;
   }
 
-  async function stopHelper(subagentId) {
+  async function stopHelper(subagentId: string) {
     const view = deps.currentView;
     const agent = helpersOf(view).find(({ id }) => id === subagentId);
     if (!agent || agent.state === "stopping") return;
@@ -134,23 +750,23 @@ export function mountRunCockpit(deps) {
     try { await request("/api/subagent/stop", "POST", { id: view.id, subagentId }); }
     catch (error) {
       // Finished in the meantime: its result is already on the way.
-      if (["subagent_ended", "run_ended"].includes(error.code)) return;
+      if (["subagent_ended", "run_ended"].includes((error as RunApiError).code!)) return;
       agent.state = before;
       view.updateHelper?.(agent);
       showHelperStatus(view);
-      notice(error.message);
+      notice((error as RunApiError).message);
     }
   }
 
   // A request retry reports the attempt that failed, out of all attempts. A run
   // recovery already counts its own retries.
-  const requestRetry = data => ({ retry: data.attempt, retries: data.maxAttempts - 1,
+  const requestRetry = (data: ProviderStatus): RetryNotice => ({ retry: data.attempt, retries: data.maxAttempts - 1,
     delayMs: data.delayMs, nextRetryAt: data.nextRetryAt });
-  const backoffRetry = data => ({ retry: data.attempt, retries: data.maxAttempts,
+  const backoffRetry = (data: RecoveryEvent): RetryNotice => ({ retry: data.attempt, retries: data.maxAttempts,
     delayMs: data.delayMs, nextRetryAt: data.nextRetryAt, backoff: true });
-  const isBackoff = data => data.kind === "provider_backoff" && (Number.isFinite(data.nextRetryAt) || Number.isFinite(data.delayMs));
+  const isBackoff = (data: RecoveryEvent) => data.kind === "provider_backoff" && (Number.isFinite(data.nextRetryAt) || Number.isFinite(data.delayMs));
 
-  function restoredStatus(view) {
+  function restoredStatus(view: CockpitView) {
     const helpers = helpersOf(view);
     view.status.textContent = view.reconnecting ? "Reconnecting…"
       : view.pendingApprovals ? helpers.some(({ state }) => state === "waiting_approval") ? "Subagent waiting for approval" : "Waiting for approval"
@@ -161,21 +777,21 @@ export function mountRunCockpit(deps) {
     if (view === deps.currentView) renderRunNote();
   }
 
-  function runTitle(run) {
+  function runTitle(run: RunTitleSource) {
     const title = state.sessions.find(item => item.id === run.sessionId)?.title || run.label || run.session?.title || "Conversation";
-    const project = state.boot.projects.find(item => item.id === run.projectId);
+    const project = state.boot!.projects.find(item => item.id === run.projectId);
     return [project?.name, title].filter(Boolean).join(" / ");
   }
 
-  async function focusRun(target, permissions = false) {
-    if ($("approval-inbox").open) $("approval-inbox").close();
+  async function focusRun(target: RunTarget, permissions = false) {
+    if ($<HTMLDialogElement>("approval-inbox").open) $<HTMLDialogElement>("approval-inbox").close();
     if ($("run-cockpit").matches(":popover-open")) $("run-cockpit").hidePopover();
     deps.workbench.exitBrowserFullscreen();
     try {
       const id = target.runId ?? target.id;
-      let run = runs.get(id) ?? target;
+      let run: RunTarget = runs.get(id!) ?? target;
       if (!run.sessionId && !target.sessionId && id) {
-        ({ run } = await request("/api/runs/" + encodeURIComponent(id)));
+        ({ run } = await request<RunPayload>("/api/runs/" + encodeURIComponent(id)));
       }
       const projectId = run.projectId ?? target.projectId;
       const sessionId = run.sessionId ?? target.sessionId;
@@ -191,15 +807,15 @@ export function mountRunCockpit(deps) {
       deps.workbench.dismissOverlay();
       updateTimers();
       const deny = target.approvalId && deps.currentView.id === id &&
-        deps.currentView.approvals.get(target.approvalId)?.panel.querySelector('[data-action="deny"]:enabled');
+        deps.currentView.approvals.get(target.approvalId)?.panel.querySelector<HTMLElement>('[data-action="deny"]:enabled');
       if (deny) {
         deny.focus({ preventScroll: true });
-        deny.closest("form").scrollIntoView({ block: "nearest" });
+        deny.closest("form")!.scrollIntoView({ block: "nearest" });
       } else focusComposer();
-    } catch (error) { notice(error.message); }
+    } catch (error) { notice((error as RunApiError).message); }
   }
 
-  function runPhase(run) {
+  function runPhase(run: RunState) {
     return run.stopRequested ? "Stopping…" : run.pauseRequested ? "Pausing…"
       : run.phase === "delegating" && run.phaseDetail === backgroundWait ? backgroundWait
       : run.phase !== "approval" && run.subagents?.length ? helperStatus(liveHelpers(run), serverNow())
@@ -208,40 +824,40 @@ export function mountRunCockpit(deps) {
 
   function updateTimers() {
     const now = Date.now() + deps.clockOffset;
-    for (const timer of document.querySelectorAll(".run-duration")) {
+    for (const timer of document.querySelectorAll<HTMLElement>(".run-duration")) {
       timer.textContent = formatDuration(Math.max(0, now - Number(timer.dataset.startedAt)));
     }
-    for (const timer of document.querySelectorAll(".tool-elapsed[data-started-at]")) {
+    for (const timer of document.querySelectorAll<HTMLElement>(".tool-elapsed[data-started-at]")) {
       timer.textContent = formatDuration(Math.max(0, Date.now() - Number(timer.dataset.startedAt)));
     }
     updateActivityTimers(document);
     deps.workbench.activity.tick();
-    for (const timer of document.querySelectorAll(".approval-countdown")) {
+    for (const timer of document.querySelectorAll<HTMLElement>(".approval-countdown")) {
       const seconds = Math.max(0, Math.ceil((Number(timer.dataset.expiresAt) - now) / 1000));
-      timer.style.setProperty("--time-left", Math.min(1, seconds * 1000 / Number(timer.dataset.duration)));
+      timer.style.setProperty("--time-left", Math.min(1, seconds * 1000 / Number(timer.dataset.duration)) as unknown as string);
       if (seconds) {
         timer.textContent = "Auto-deny in " + Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
       } else if (timer.textContent !== "Expired") {
-        const panel = timer.closest("form");
-        const actions = panel.querySelector(".row-actions");
-        if (document.activeElement.closest(".row-actions, .secret-field")?.closest("form") === panel) panel.querySelector(".approval-links button")?.focus();
-        for (const control of actions.children) control.disabled = true;
+        const panel = timer.closest("form")!;
+        const actions = panel.querySelector(".row-actions")!;
+        if (document.activeElement!.closest(".row-actions, .secret-field")?.closest("form") === panel) panel.querySelector<HTMLElement>(".approval-links button")?.focus();
+        for (const control of actions.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = true;
         // An expired form cannot be sent, so it keeps no secret.
         for (const field of panel.querySelectorAll(".secret-field")) {
-          field.querySelector("input").value = "";
+          field.querySelector("input")!.value = "";
           deps.setSecretVisibility(field, false);
-          for (const control of field.children) control.disabled = true;
+          for (const control of field.children as HTMLCollectionOf<HTMLInputElement | HTMLButtonElement>) control.disabled = true;
         }
         timer.textContent = "Expired";
-        panel.querySelector(".approval-error").textContent = "This request expired. Ask the agent to try again.";
+        panel.querySelector(".approval-error")!.textContent = "This request expired. Ask the agent to try again.";
       }
     }
   }
 
-  function updateRunCount(id, count) {
+  function updateRunCount(id: string, count: number) {
     const counter = $(id);
     if (counter.textContent === String(count)) return;
-    counter.textContent = count;
+    (counter as { textContent: string | number | null }).textContent = count;
     updateBeacon();
     $("run-announcement").textContent = "Running conversations · " + $("run-count").textContent +
       ". Pending approvals · " + $("approval-count").textContent + ".";
@@ -251,7 +867,7 @@ export function mountRunCockpit(deps) {
     const list = $("run-list");
     updateRunCount("run-count", deps.runSummaries.length);
     $("run-cockpit-open").setAttribute("aria-label", "Running conversations · " + deps.runSummaries.length);
-    for (const card of list.querySelectorAll(".run-card")) {
+    for (const card of list.querySelectorAll<HTMLElement>(".run-card")) {
       if (deps.runSummaries.some(run => run.id === card.dataset.runId)) continue;
       if (card.contains(document.activeElement)) $("run-cockpit-close").focus();
       card.remove();
@@ -262,7 +878,7 @@ export function mountRunCockpit(deps) {
     }
     list.querySelector(":scope > p")?.remove();
     for (const run of deps.runSummaries) {
-      let card = list.querySelector('[data-run-id="' + CSS.escape(run.id) + '"]');
+      let card = list.querySelector<HTMLElement>('[data-run-id="' + CSS.escape(run.id) + '"]');
       if (!card) {
         card = el("article", undefined, "run-card");
         card.dataset.runId = run.id;
@@ -282,7 +898,7 @@ export function mountRunCockpit(deps) {
           el("span", undefined, "run-duration"), controls);
         list.append(card);
       }
-      const [title, model, phase, timer, controls] = card.children;
+      const [title, model, phase, timer, controls] = card.children as HTMLCollectionOf<HTMLElement>;
       title.textContent = runTitle(run);
       card.setAttribute("aria-label", title.textContent);
       for (const control of controls.children) control.setAttribute("aria-label", control.textContent + " · " + title.textContent);
@@ -290,29 +906,30 @@ export function mountRunCockpit(deps) {
       const cost = run.telemetry?.cost;
       const estimate = cost?.amount != null && (cost.status === "partial" ? "Partial cost " : "Est. cost ") +
         cost.amount + (cost.currency ? " " + cost.currency : "");
-      model.textContent = [runtimeNames[run.runtime] || run.runtime, modelName, run.permissionPreset, estimate].filter(Boolean).join(" · ");
+      model.textContent = [runtimeNames[run.runtime!] || run.runtime, modelName, run.permissionPreset, estimate].filter(Boolean).join(" · ");
       const view = runs.get(run.id);
       phase.textContent = [view?.stopping ? "Stopping…" : view?.reconnecting ? "Reconnecting…" : runPhase(run),
         run.pendingApprovals === 1 ? "1 approval" : (run.pendingApprovals ?? 0) + " approvals",
         (run.guidance?.pending ?? 0) + " queued"].join(" · ");
-      timer.dataset.startedAt = run.startedAt;
-      const [jump, steer, stop] = controls.children;
+      (timer.dataset as Record<string, string | number | undefined>).startedAt = run.startedAt;
+      const [jump, steer, stop] = controls.children as HTMLCollectionOf<HTMLButtonElement>;
       const focused = document.activeElement;
       jump.disabled = !run.sessionId;
       stop.disabled = Boolean(run.stopRequested || view?.stopping);
       steer.disabled = stop.disabled || !run.steering;
-      if (controls.contains(focused) && focused.disabled) (jump.disabled ? $("run-cockpit-close") : jump).focus();
+      if (controls.contains(focused) && (focused as HTMLButtonElement).disabled) (jump.disabled ? $("run-cockpit-close") : jump).focus();
     }
     updateTimers();
   }
 
-  function restoredView(run) {
+  function restoredView(run: RunSummary) {
     const view = deps.newConversationView();
     const after = deps.reloadSequences.get(run.id);
-    Object.assign(view, { id: run.id, restored: true, running: true, runtime: run.runtime,
+    // The server registers runs only with the ID of a known runtime.
+    Object.assign(view, { id: run.id, restored: true, running: true, runtime: run.runtime as RuntimeId | null,
       projectId: run.projectId, kind: run.kind, startedAt: run.startedAt,
-      lastSeq: Number.isSafeInteger(after) && after >= 0 && after <= run.lastSeq ? after : run.lastSeq ?? 0,
-      runModelLabel: run.model?.model || run.model?.label, runReasoning: run.reasoning });
+      lastSeq: Number.isSafeInteger(after) && after! >= 0 && after! <= run.lastSeq ? after : run.lastSeq ?? 0,
+      runModelLabel: run.model?.model || run.model?.label, runReasoning: run.reasoning } satisfies Partial<CockpitView>);
     view.guidance.start(run.id, run.steering);
     view.guidance.bind(run.sessionId);
     for (const item of run.guidance?.items ?? []) view.guidance.event(item);
@@ -320,13 +937,13 @@ export function mountRunCockpit(deps) {
     return view;
   }
 
-  async function finishRestored(view) {
-    if (runs.get(view.id) !== view) return;
-    runs.delete(view.id);
+  async function finishRestored(view: CockpitView) {
+    if (runs.get(view.id!) !== view) return;
+    runs.delete(view.id!);
     clearRetry(view);
     view.running = view.reconnecting = false;
     if (view === deps.currentView) renderHelperStrip([]);
-    clearTimeout(view.transcriptTimer);
+    clearTimeout(view.transcriptTimer!);
     const stopped = view.outcome?.stopped ?? view.stopping;
     view.stopping = false;
     view.guidance.end(stopped);
@@ -348,7 +965,7 @@ export function mountRunCockpit(deps) {
       // follow-up chain, even while another section (e.g. Settings) is open.
       if (view.sessionId && !deleting) {
         try {
-          const session = await request("/api/sessions/" + encodeURIComponent(view.sessionId));
+          const session = await request<SavedSessionDetail>("/api/sessions/" + encodeURIComponent(view.sessionId));
           if (view === deps.currentView && view.id === id && !view.running && state.session?.id === session.id) {
             const follow = deps.followingChat($("scroll"));
             state.session = session;
@@ -363,7 +980,7 @@ export function mountRunCockpit(deps) {
               void deps.threads.shown();
             }
           }
-        } catch (error) { deps.runNotice(view, error.message); }
+        } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
       }
     }
     if (view.id !== id || !deps.followUps.peekFollowUp(view.sessionId)) return;
@@ -372,9 +989,9 @@ export function mountRunCockpit(deps) {
     let outcome = view.outcome;
     if (!outcome && !stopped && !deleting && view === deps.currentView) {
       try {
-        const result = await request("/api/runs/" + encodeURIComponent(id), "GET", undefined, false, AbortSignal.timeout(8000));
+        const result = await request<{ run: Partial<EndedRun> }>("/api/runs/" + encodeURIComponent(id!), "GET", undefined, false, AbortSignal.timeout(8000));
         outcome = result.run.outcome;
-      } catch (error) { deps.runNotice(view, error.message); }
+      } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
     }
     if (view.id !== id) return;
     const selected = view === deps.currentView && state.session?.id === view.sessionId;
@@ -383,13 +1000,13 @@ export function mountRunCockpit(deps) {
     } else if (selected || stopped || outcome?.code) deps.followUps.failFollowUps(view.sessionId, outcome?.stopped ?? stopped);
   }
 
-  let registryTimer;
+  let registryTimer: Timer | undefined;
   let registryGeneration = 0;
-  async function restoreRuns(recoverId) {
+  async function restoreRuns(recoverId?: string) {
     clearTimeout(registryTimer);
     const generation = ++registryGeneration;
     try {
-      const { runs: active, limit, now, pendingApprovals } = await request("/api/runs", "GET", undefined, false, AbortSignal.timeout(8000));
+      const { runs: active, limit, now, pendingApprovals } = await request<RunListPayload>("/api/runs", "GET", undefined, false, AbortSignal.timeout(8000));
       if (generation !== registryGeneration) return;
       if (now) deps.clockOffset = now - Date.now();
       state.runLimit = limit;
@@ -408,7 +1025,7 @@ export function mountRunCockpit(deps) {
         Object.assign(view, {
           sessionId: info.sessionId, pendingApprovals: info.pendingApprovals, steer: Boolean(info.steering),
           phase: runPhase(info), helpers: liveHelpers(info), canPause: Boolean(info.canPause), pauseRequested: Boolean(info.pauseRequested || view.pausePending),
-        });
+        } satisfies Partial<CockpitView>);
         if (!known && Number.isInteger(info.lastSeq) && ["chat", "tool"].includes(info.kind)) void watchRestored(view);
         if (recoverId === info.id && view.sessionId && !state.session && !state.run) {
           state.busy = false;
@@ -432,9 +1049,9 @@ export function mountRunCockpit(deps) {
       if (changed || recoverId) syncControls();
       deps.clearPollError("runs");
     } catch (error) {
-      if (generation === registryGeneration) deps.pollError("runs", "Could not check running conversations. " + error.message);
+      if (generation === registryGeneration) deps.pollError("runs", "Could not check running conversations. " + (error as RunApiError).message);
     }
-    if (generation === registryGeneration && (runs.size || $("run-cockpit").matches(":popover-open") || $("approval-inbox").open)) {
+    if (generation === registryGeneration && (runs.size || $("run-cockpit").matches(":popover-open") || $<HTMLDialogElement>("approval-inbox").open)) {
       registryTimer = setTimeout(restoreRuns, 2000);
     }
   }
@@ -450,7 +1067,7 @@ export function mountRunCockpit(deps) {
     if (!document.hidden && (runs.size || deps.approvalsUi.inboxItems.length)) updateTimers();
   }, 1000);
 
-  function resultLimit(result, runtime) {
+  function resultLimit(result: RunResultEvent, runtime: RuntimeId): CockpitLimit | null {
     if (result.limit) return result.limit;
     if (result.stopReason === "truncated") return { kind: "output", source: "provider", continuable: true };
     if (result.stopReason === "max-turns") return { kind: "turns", source: runtime === "penguin" ? "application" : "provider",
@@ -458,7 +1075,7 @@ export function mountRunCockpit(deps) {
     return null;
   }
 
-  async function safePause(view) {
+  async function safePause(view: CockpitView) {
     if (view !== deps.currentView || !view.running || view.finished || view.paused || view.pauseRequested) return;
     const id = view.id;
     view.pausePending = true;
@@ -469,22 +1086,22 @@ export function mountRunCockpit(deps) {
     } catch (error) {
       if (view.id !== id || !view.running || view.finished || view.paused) return;
       view.pauseRequested = false;
-      deps.runNotice(view, error.message);
+      deps.runNotice(view, (error as RunApiError).message);
       if (view === deps.currentView) renderRunNote();
     } finally {
       view.pausePending = false;
     }
   }
 
-  function activeStrip(view) {
+  function activeStrip(view: CockpitView) {
     const strip = el("div", undefined, "autonomy-strip");
     const model = view.runModelLabel || $("model-label").textContent;
     const label = [model, view.runReasoning && deps.effortLabel(view.runReasoning)].filter(Boolean).join(" · ");
     const identity = el("strong", label, "run-model");
     identity.title = label;
     strip.append(identity);
-    if (view.turn != null) strip.append(el("span", "Turn " + view.turn + (view.maxTurns > 0 ? "/" + view.maxTurns : "")));
-    if (view.autoContinued > 0) strip.append(el("span", `Auto-continue ${view.autoContinued}/${view.autoContinueLimit}`, "run-pill"));
+    if (view.turn != null) strip.append(el("span", "Turn " + view.turn + (view.maxTurns! > 0 ? "/" + view.maxTurns : "")));
+    if (view.autoContinued! > 0) strip.append(el("span", `Auto-continue ${view.autoContinued}/${view.autoContinueLimit}`, "run-pill"));
     if (view.recoveryNote) strip.append(el("span", view.recoveryNote, "run-pill recovery"));
     if (view.startedAt != null) {
       const elapsed = el("span", formatDuration(Date.now() - view.startedAt), "muted");
@@ -501,31 +1118,31 @@ export function mountRunCockpit(deps) {
     return strip;
   }
 
-  function pausedStrip(paused, command) {
-    const form = $("resume-controls").content.firstElementChild.cloneNode(true);
+  function pausedStrip(paused: PausedRun, command: (text: string) => void) {
+    const form = $<HTMLTemplateElement>("resume-controls").content.firstElementChild!.cloneNode(true) as HTMLFormElement;
     const { turns, skippedToolCalls } = paused;
-    const summary = [];
+    const summary: string[] = [];
     if (turns != null) summary.push(turns + (turns === 1 ? " turn" : " turns"));
     if (skippedToolCalls) summary.push(skippedToolCalls + (skippedToolCalls === 1 ? " action skipped" : " actions skipped"));
-    form.querySelector(".pause-summary").textContent = summary.join(" · ");
-    const reasoning = form.querySelector("select");
+    form.querySelector(".pause-summary")!.textContent = summary.join(" · ");
+    const reasoning = form.querySelector("select")!;
     reasoning.onchange = () => {
-      $("reasoning-mode").value = reasoning.value;
+      $<HTMLSelectElement>("reasoning-mode").value = reasoning.value;
       $("reasoning-mode").dispatchEvent(new Event("change"));
     };
-    const input = form.querySelector("input");
+    const input = form.querySelector("input")!;
     input.value = paused.instruction ?? "";
     input.oninput = () => { paused.instruction = input.value; };
     form.onsubmit = event => {
       event.preventDefault();
-      if ($("resume-run")?.disabled) return;
+      if ($<HTMLButtonElement | null>("resume-run")?.disabled) return;
       command(input.value.trim() || "/continue");
     };
     return form;
   }
 
-  function runCommand(text) {
-    if ($("prompt").value.trim() || pendingAttachments().length) return notice("Save or send your current draft first.", "warning");
+  function runCommand(text: string) {
+    if ($<HTMLTextAreaElement>("prompt").value.trim() || pendingAttachments().length) return notice("Save or send your current draft first.", "warning");
     void runChat(text);
   }
 
@@ -557,8 +1174,8 @@ export function mountRunCockpit(deps) {
         : limit.skippedToolCalls + " proposed actions were not run."));
       if (!running) {
         if (limit.kind === "context") {
-          if (runtimeInfo().features.commands) box.append(button("Compact", () => runCommand("/compact")));
-          if (activeRuntime() === "penguin") box.append(button("Fork", () => deps.threads.manage(state.session.id, "fork")));
+          if (runtimeInfo()!.features.commands) box.append(button("Compact", () => runCommand("/compact")));
+          if (activeRuntime() === "penguin") box.append(button("Fork", () => deps.threads.manage(state.session!.id, "fork")));
           box.append(button("New chat", () => newChat()));
         } else if (limit.continuable) box.append(button("Continue", () => runCommand("/continue")));
       }
@@ -569,10 +1186,10 @@ export function mountRunCockpit(deps) {
   // Keep the text node across paints. A snapshot invalidates the entire
   // prefix even when more deltas arrive before the next paint, while a
   // bounded tail trim only replaces from `dirtyFrom` to the end.
-  function applyStreamUpdate(current, data) {
+  function applyStreamUpdate(current: string, data: StreamingRedactorUpdate) {
     if (typeof data.text === "string") return { value: data.text, replaced: true, dirtyFrom: undefined };
     const delta = typeof data.delta === "string" ? data.delta : "";
-    const trim = Number.isInteger(data.trim) && data.trim > 0 ? data.trim : 0;
+    const trim = Number.isInteger(data.trim) && data.trim! > 0 ? data.trim! : 0;
     if (!trim) return { value: current + delta, replaced: false, dirtyFrom: undefined };
     const cut = Math.max(0, current.length - trim);
     return { value: current.slice(0, cut) + delta, replaced: false, dirtyFrom: cut };
@@ -580,9 +1197,9 @@ export function mountRunCockpit(deps) {
 
   // A lost transport must never resubmit a prompt. Resume from the last
   // processed sequence and use the server's outcome if it finished offline.
-  async function reattachRun(view, event) {
+  async function reattachRun(view: CockpitView, event: StreamListener) {
     const id = view.id;
-    const path = "/api/runs/" + encodeURIComponent(id);
+    const path = "/api/runs/" + encodeURIComponent(id!);
     const activeView = () => view.id === id && view.running && !view.finished;
     let delay = 300;
     while (activeView()) {
@@ -592,13 +1209,13 @@ export function mountRunCockpit(deps) {
       view.status.dataset.state = "retry";
       const controller = new AbortController();
       // The registry sends a heartbeat every 15 seconds, even during long tools.
-      let watchdog;
+      let watchdog: Timer | undefined;
       function resetWatchdog() {
         clearTimeout(watchdog);
         watchdog = setTimeout(() => controller.abort(), 45000);
       }
       try {
-        const { active, run } = await request(path, "GET", undefined, false, AbortSignal.timeout(8000));
+        const { active, run } = await request<RunPayload>(path, "GET", undefined, false, AbortSignal.timeout(8000));
         if (!activeView()) return;
         if (!active && !run.reattachable) {
           if (run.outcome?.error) event({ type: "error", data: run.outcome.error });
@@ -614,7 +1231,7 @@ export function mountRunCockpit(deps) {
           resetWatchdog();
           if (line.type === "attached") {
             view.reconnecting = false;
-            const { run, replay } = line.data;
+            const { run, replay } = line.data as AttachedEvent;
             if (replay?.gap && run.approvalIds && !view.restored) {
               for (const id of view.approvals.keys()) {
                 if (!run.approvalIds.includes(id)) event({ type: "approval_closed", data: { id, allow: null } });
@@ -635,18 +1252,18 @@ export function mountRunCockpit(deps) {
             }
             return;
           }
-          if (line.seq != null && line.seq <= view.lastSeq) return;
+          if (line.seq != null && line.seq <= view.lastSeq!) return;
           if (line.type !== "ping") event(line);
           if (Number.isInteger(line.seq)) view.lastSeq = line.seq;
         });
       } catch (error) {
-        if (!activeView() || error.code === "run_not_found") return;
-        if (error.code === "run_ended" && error.details?.run?.outcome) {
-          event({ type: "finished", data: error.details.run.outcome, at: error.details.run.endedAt });
+        if (!activeView() || (error as RunApiError).code === "run_not_found") return;
+        if ((error as RunApiError).code === "run_ended" && (error as RunApiError).details?.run?.outcome) {
+          event({ type: "finished", data: (error as RunApiError).details!.run!.outcome, at: (error as RunApiError).details!.run!.endedAt });
           return;
         }
-        const transient = error instanceof TypeError || ["AbortError", "TimeoutError"].includes(error.name) ||
-          ["run_ended", "too_many_streams"].includes(error.code);
+        const transient = error instanceof TypeError || ["AbortError", "TimeoutError"].includes((error as RunApiError).name) ||
+          ["run_ended", "too_many_streams"].includes((error as RunApiError).code!);
         if (!transient) throw error;
       } finally {
         clearTimeout(watchdog);
@@ -659,11 +1276,11 @@ export function mountRunCockpit(deps) {
 
   // On reload the saved conversation already contains committed messages.
   // Listen from the registry snapshot, keeping uncommitted text separate.
-  async function watchRestored(view) {
+  async function watchRestored(view: CockpitView) {
     const preview = el("div", undefined, "chat-text restored-response");
     view.preview = preview;
     let text = "";
-    let frame;
+    let frame: number | null | undefined;
     let transcriptGeneration = 0;
     function refreshTranscript() {
       if (view !== deps.currentView || !view.sessionId || view.transcriptTimer) return;
@@ -671,17 +1288,17 @@ export function mountRunCockpit(deps) {
         view.transcriptTimer = null;
         const generation = ++transcriptGeneration;
         try {
-          const session = await request("/api/sessions/" + encodeURIComponent(view.sessionId));
+          const session = await request<SavedSessionDetail>("/api/sessions/" + encodeURIComponent(view.sessionId!));
           if (generation !== transcriptGeneration || view !== deps.currentView || !view.running || view.finished || !view.restored) return;
           const follow = deps.followingChat($("scroll"));
           state.session = session;
           deps.renderMessages();
           if (follow) $("scroll").scrollTop = $("scroll").scrollHeight;
-        } catch (error) { deps.runNotice(view, error.message); }
+        } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
       }, 350);
     }
     try {
-      await reattachRun(view, ({ type, data }) => {
+      await reattachRun(view, (({ type, data }: RunStreamEvent) => {
         if (view.retry && !keepsRetry.has(type)) {
           clearRetry(view);
           restoredStatus(view);
@@ -727,37 +1344,37 @@ export function mountRunCockpit(deps) {
           view.finished = true;
           view.outcome = data;
         }
-      });
-    } catch (error) { deps.runNotice(view, error.message); }
+      }) as StreamListener);
+    } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
     finally {
-      cancelAnimationFrame(frame);
+      cancelAnimationFrame(frame!);
       if (view.running) void restoreRuns();
     }
   }
 
   // Only committed messages enter conversationTurns. Pending sends and failures
   // have no event index and stay local to their composer, including new chats.
-  const failedSends = new Map();
+  const failedSends = new Map<string, FailedSend>();
 
-  function sameAttachments(left, right) {
+  function sameAttachments(left: readonly ComposerAttachment[], right: readonly ComposerAttachment[]) {
     return left.length === right.length && left.every((file, i) => file.id === right[i].id);
   }
 
-  function removeFailure(failure) {
+  function removeFailure(failure: FailedSend) {
     failedSends.delete(failure.id);
     discardUnusedPastes();
     failure.node.remove();
     deps.setEmpty(!$("messages").childElementCount);
   }
 
-  function failedSend(key, id, prompt, attachments, error, draft) {
+  function failedSend(key: string, id: string, prompt: string, attachments: readonly ComposerAttachment[], error: string, draft: DraftState) {
     const node = el("article", undefined, "message user send-failure");
     const failure = { key, id, prompt, attachments, node };
     failedSends.set(id, failure);
-    function recover(action) {
+    function recover(action: string) {
       const targetKey = failure.key;
       if (composerKey() !== targetKey || state.busy || state.operation || state.picking) return;
-      const input = $("prompt");
+      const input = $<HTMLTextAreaElement>("prompt");
       const sameText = input.value.trim() === prompt;
       const sameFiles = sameAttachments(pendingAttachments(), attachments);
       if (action !== "discard" && ((!sameText && input.value) || (!sameFiles && pendingAttachments().length))) {
@@ -769,7 +1386,7 @@ export function mountRunCockpit(deps) {
         input.dispatchEvent(new Event("input"));
       }
       removeFailure(failure);
-      if ($("alert").firstElementChild.textContent === error) $("alert").hidden = true;
+      if ($("alert").firstElementChild!.textContent === error) $("alert").hidden = true;
       focusComposer();
       if (action === "retry") submitDraft();
     }
@@ -788,7 +1405,8 @@ export function mountRunCockpit(deps) {
     }
   }
 
-  async function runChat(prompt, continueSession = false, regenerateAt, confirmed = false, followUp = null) {
+  async function runChat(prompt: string, continueSession = false, regenerateAt?: number, confirmed = false,
+    followUp: FollowUpRun | null = null): Promise<void> {
     // Wait for pending settings writes to release the session lease.
     if ($("editing-message")) {
       followUp?.restore?.();
@@ -805,23 +1423,23 @@ export function mountRunCockpit(deps) {
       owner.readingSkills = true;
       try {
         const project = state.session?.projectId ?? activeProject()?.id;
-        const unique = [...new Map(references.map(({ skill }) => [skill.id, skill])).values()];
+        const unique = [...new Map(references.map(({ skill }): [string, AttachedSkill] => [skill.id, skill])).values()];
         const details = await Promise.all(unique.map(skill => deps.readSkill(skill.id, project)));
         for (const [index, { skill: detail }] of details.entries()) {
           const skill = unique[index];
           if (detail.state !== "active" || detail.invocation === "explicit" || detail.revision !== skill.revision)
             throw new Error("Skill changed or unavailable. Reattach " + skill.name + " before sending.");
           expanded += "\n\n[Skill: " + detail.id + "]\n" + detail.instructions;
-          if (expanded.length > $("prompt").maxLength) throw new Error("Skill instructions exceed the message limit. Remove a skill or shorten your message.");
+          if (expanded.length > $<HTMLTextAreaElement>("prompt").maxLength) throw new Error("Skill instructions exceed the message limit. Remove a skill or shorten your message.");
         }
       } catch (error) {
         followUp?.restore?.();
-        return notice(error.message);
+        return notice((error as RunApiError).message);
       } finally { owner.readingSkills = false; }
     }
     // A retry or queued send can bypass the picker after a reload.
-    const savedVendor = !providerRuntime() && vendorSelection();
-    if ((savedVendor?.fast || savedVendor?.ultracode) && (!catalog()?.models || catalog().loading))
+    const savedVendor = (!providerRuntime() && vendorSelection()) as RuntimeSelection | null | undefined;
+    if ((savedVendor?.fast || savedVendor?.ultracode) && (!catalog()?.models || catalog()!.loading))
       await loadRuntimeModels();
     if (deps.permissionSave) await deps.permissionSave;
     await deps.modelSave;
@@ -834,7 +1452,7 @@ export function mountRunCockpit(deps) {
       followUp?.restore?.();
       return;
     }
-    if (!continueSession && !followUp && (initialDraft.text !== $("prompt").value || !sameAttachments(contextFiles(initialDraft.context), pendingAttachments()))) {
+    if (!continueSession && !followUp && (initialDraft.text !== $<HTMLTextAreaElement>("prompt").value || !sameAttachments(contextFiles(initialDraft.context), pendingAttachments()))) {
       return notice("The draft changed while settings were saving. Review it before sending.", "warning");
     }
     const projectId = state.session?.projectId ?? activeProject()?.id;
@@ -843,7 +1461,7 @@ export function mountRunCockpit(deps) {
       return;
     }
     const runtime = activeRuntime();
-    const info = runtimeInfo();
+    const info = runtimeInfo()!;
     const handoff = pendingHandoff();
     if (handoff && (continueSession || Number.isInteger(regenerateAt))) {
       followUp?.restore?.();
@@ -865,29 +1483,29 @@ export function mountRunCockpit(deps) {
     const view = deps.currentView;
     const { turns, guidance, timing, status } = view;
     const visible = () => deps.currentView === view;
-    const report = text => deps.runNotice(view, text);
-    const automatic = $("run-auto").value;
-    if (providerRuntime() && !$("run-auto").checkValidity()) {
+    const report = (text: string) => deps.runNotice(view, text);
+    const automatic = $<HTMLInputElement>("run-auto").value;
+    if (providerRuntime() && !$<HTMLInputElement>("run-auto").checkValidity()) {
       followUp?.restore?.();
       return notice("Choose 0–10 automatic continuations.");
     }
     const chatModel = pendingHandoff()?.model ?? (state.session?.id ? savedChatModel(state.session) : state.draftModel);
     const nonProfileSaved = Boolean(chatModel && !deps.profiles().some(({ id }) => id === chatModel.provider));
-    const options = providerRuntime() ? {
-      ...(nonProfileSaved ? {} : { provider: $("provider").value, model: $("model").value }),
+    const options: RunOptions = providerRuntime() ? {
+      ...(nonProfileSaved ? {} : { provider: $<HTMLSelectElement>("provider").value, model: $<HTMLSelectElement>("model").value }),
       ...(automatic ? { "auto-continue": automatic } : {}),
     } : {};
     const requestId = crypto.randomUUID();
     const selectionKey = vendorKey();
     const selection = !providerRuntime() && vendorSelection();
-    let runtimeSelection = selection ? {
-      model: selection.model, ...vendorModes(selection.model, selection), effort: vendorModels().length ? $(runtime + "-effort").value : selection.effort,
+    let runtimeSelection: RunSelection | undefined = selection ? {
+      model: selection.model, ...vendorModes(selection.model, selection), effort: vendorModels().length ? $<HTMLSelectElement>(runtime + "-effort").value : selection.effort,
     } : undefined;
     if (handoff && !providerRuntime() && !selection)
-      runtimeSelection = { model: $(runtime + "-model").value, effort: $(runtime + "-effort").value };
+      runtimeSelection = { model: $<HTMLSelectElement>(runtime + "-model").value, effort: $<HTMLSelectElement>(runtime + "-effort").value };
     const chosenReasoning = providerRuntime() ? deps.effort.drafts.get(composerKey()) : undefined;
     const reasoning = providerRuntime()
-      ? deps.effort.error ? "default" : deps.effort.data?.modes.includes(chosenReasoning) ? chosenReasoning : undefined : undefined;
+      ? deps.effort.error ? "default" : deps.effort.data?.modes.includes(chosenReasoning!) ? chosenReasoning : undefined : undefined;
     const reasoningKey = composerKey();
     if (handoff && providerRuntime() && options.provider && options.model)
       runtimeSelection = { provider: options.provider, model: options.model, effort: reasoning };
@@ -907,7 +1525,7 @@ export function mountRunCockpit(deps) {
       const context = state.contextDrafts.get(draftKey);
       if (context) state.contextDrafts.set(key, context);
       if (state.drafts.has(draftKey)) {
-        state.drafts.set(key, state.drafts.get(draftKey));
+        state.drafts.set(key, state.drafts.get(draftKey)!);
         state.drafts.delete(draftKey);
       }
       state.contextDrafts.delete(draftKey);
@@ -922,7 +1540,7 @@ export function mountRunCockpit(deps) {
     const regenerating = Number.isInteger(regenerateAt);
     const preview = regenerating ? el("div", undefined, "response-preview") : null;
     if (preview) {
-      const anchor = deps.responseNode(regenerateAt);
+      const anchor = deps.responseNode(regenerateAt!);
       if (!anchor) {
         followUp?.restore?.();
         state.busy = false;
@@ -932,7 +1550,7 @@ export function mountRunCockpit(deps) {
     }
     followUp?.commit?.();
     view.sentDraft = continueSession ? null : draft;
-    let optimistic;
+    let optimistic: HTMLElement | undefined;
     if (!continueSession) {
       for (const failure of failedSends.values()) {
         if (failure.key === draftKey && failure.prompt === prompt && sameAttachments(failure.attachments, attachments)) removeFailure(failure);
@@ -946,10 +1564,10 @@ export function mountRunCockpit(deps) {
       $("scroll").scrollTop = $("scroll").scrollHeight;
     }
     if (continueSession) {
-      const target = regenerating ? deps.responseNode(regenerateAt) : view.messages.querySelector(".chat-turn:last-of-type");
+      const target = regenerating ? deps.responseNode(regenerateAt!) : view.messages.querySelector(".chat-turn:last-of-type");
       const footer = target?.querySelector(".run-actions");
       footer?.classList.remove("run-actions");
-      footer?.querySelectorAll("[data-run-action]").forEach(control => delete control.dataset.runAction);
+      footer?.querySelectorAll<HTMLElement>("[data-run-action]").forEach(control => delete control.dataset.runAction);
     }
     const modelLabel = $("model-label").textContent;
     Object.assign(view, {
@@ -957,11 +1575,11 @@ export function mountRunCockpit(deps) {
       options, session: previous, sessionId: previous?.id, projectId, runtime,
       canPause: false, paused: null, loopGuard: false, id: null, finished: false, completed: false,
       recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null,
-    });
+    } satisfies Partial<CockpitView>);
     runs.set(requestId, view);
-    outcomes.delete(view.sessionId);
-    autoDrafts.delete(view.sessionId);
-    $("run-auto").value = "";
+    outcomes.delete(view.sessionId!);
+    autoDrafts.delete(view.sessionId!);
+    $<HTMLInputElement>("run-auto").value = "";
     $("alert").hidden = true;
     view.messages.querySelectorAll(":scope > .turn-notice").forEach(node => node.remove());
     renderRunNote();
@@ -969,23 +1587,23 @@ export function mountRunCockpit(deps) {
       if (visible()) {
         state.run = view.id;
         state.steer = view.steer;
-        state.liveModel = view.liveModel;
+        state.liveModel = view.liveModel as LiveModel | null;
       }
       syncControls();
     }
-    const toolCalls = new Map();
-    const liveActivities = new Map();
-    const runtimeKey = (turnId, id, name) => JSON.stringify([turnId, id, id ? null : name]);
-    const runtimeRows = [];
-    const pending = new Map();
-    let liveGroup;
-    function liveActivity(group, action) {
+    const toolCalls = new Map<string, ToolRow>();
+    const liveActivities = new Map<string, ToolRow[]>();
+    const runtimeKey = (turnId?: string, id?: string, name?: string) => JSON.stringify([turnId, id, id ? null : name]);
+    const runtimeRows: HTMLElement[] = [];
+    const pending = new Map<string, PendingResponse>();
+    let liveGroup: HTMLElement | undefined;
+    function liveActivity(group: HTMLElement, action?: string) {
       if (liveGroup !== group) settleActivity(liveGroup);
       liveGroup = group;
       startActivity(group, action);
     }
     let stopped = false;
-    function clearApproval(id, allow) {
+    function clearApproval(id: string, allow?: boolean | null) {
       const entry = view.approvals.get(id);
       if (!entry) return;
       if (typeof allow === "boolean" && entry.tool && !entry.tool.finished) entry.tool.set(allow ? "Running" : "Denied");
@@ -1008,11 +1626,11 @@ export function mountRunCockpit(deps) {
     let sent = false;
     let finished = false;
     let variantCommitted = false;
-    let lastStopReason;
+    let lastStopReason: string | undefined;
     let runFailed = false;
-    let lastRunTiming;
-    let runStartedAt;
-    let runTick;
+    let lastRunTiming: Pick<RunResultEvent, "durationMs" | "firstTokenMs"> | undefined;
+    let runStartedAt: number | undefined;
+    let runTick: ReturnType<typeof setInterval> | undefined;
     state.liveModel = null;
     renderModel();
     status.textContent = regenerating ? "Regenerating…" : "Starting…";
@@ -1022,14 +1640,14 @@ export function mountRunCockpit(deps) {
     }
     deps.setEmpty(false);
     syncControls();
-    function keepFollowing(change) {
+    function keepFollowing(change: () => void) {
       const scroll = $("scroll");
       const follow = visible() && deps.followingChat(scroll);
       change();
       if (follow) scroll.scrollTop = scroll.scrollHeight;
     }
-    const responseBlock = turn => preview ?? turns.assistant(turn, runtime);
-    function append(item, turn = turns.resolve()) {
+    const responseBlock = (turn: ConversationTurn) => preview ?? turns.assistant(turn, runtime);
+    function append(item: HTMLElement | null, turn = turns.resolve()) {
       keepFollowing(() => {
         if (!item) return;
         const block = responseBlock(turn);
@@ -1044,7 +1662,7 @@ export function mountRunCockpit(deps) {
       return item;
     }
     // The activity shows this label. The response itself stays hidden until it has text.
-    function showThinking(entry, label = "Thinking…", action = label) {
+    function showThinking(entry: PendingResponse | undefined, label = "Thinking…", action = label) {
       if (!entry || entry.text.trim()) return;
       entry.node.classList.remove("answering");
       keepFollowing(() => liveActivity(openActivity(responseBlock(entry.turn), el, icon, entry.node), action));
@@ -1052,7 +1670,7 @@ export function mountRunCockpit(deps) {
       if (!current) entry.stage.replaceChildren(thinkingLabel(label));
       else if (current.textContent !== label) current.textContent = label;
     }
-    function showAnswer(entry) {
+    function showAnswer(entry: PendingResponse) {
       if (!entry.text.trim()) return;
       keepFollowing(() => {
         entry.node.classList.add("answering");
@@ -1061,7 +1679,7 @@ export function mountRunCockpit(deps) {
     }
     // Tool argument progress belongs to the latest response in this run.
     const activePending = () => [...pending.values()].at(-1);
-    function pendingEntry(id, turnId) {
+    function pendingEntry(id: string, turnId?: string) {
       let entry = pending.get(id);
       if (!entry) {
         const turn = turns.resolve(turnId);
@@ -1083,7 +1701,8 @@ export function mountRunCockpit(deps) {
     const RENDER_INTERVAL_MS = 80;
     const PLAIN_REASONING_LIMIT = 12_000;
     const PLAIN_ANSWER_LIMIT = 40_000;
-    function renderPlainStream(container, text, node, renderedLen, replaced, dirtyFrom) {
+    function renderPlainStream(container: Element, text: string, node: Text | null, renderedLen: number, replaced: boolean,
+      dirtyFrom: number | undefined) {
       if (!replaced && node && dirtyFrom !== undefined && dirtyFrom <= renderedLen) {
         const cut = Math.max(0, Math.min(dirtyFrom, node.length));
         node.replaceData(cut, node.length - cut, text.slice(cut));
@@ -1097,7 +1716,7 @@ export function mountRunCockpit(deps) {
       container.replaceChildren(node);
       return node;
     }
-    function renderReasoning(entry) {
+    function renderReasoning(entry: PendingResponse) {
       if (!entry.reasoning) {
         entry.details?.closest(".tool-group")?.classList.remove("pending");
         entry.details?.remove();
@@ -1112,7 +1731,7 @@ export function mountRunCockpit(deps) {
         appendReasoning(group, entry.details);
         if (!plain) return;
       }
-      const body = entry.details.lastElementChild;
+      const body = entry.details.lastElementChild!;
       // Follow new text only while the reader is already at the bottom.
       const follow = body.scrollHeight - body.clientHeight - body.scrollTop <= 8;
       body.classList.toggle("chat-text", plain);
@@ -1125,7 +1744,7 @@ export function mountRunCockpit(deps) {
       }
       if (follow) body.scrollTop = body.scrollHeight;
     }
-    let renderTimer = 0;
+    let renderTimer: Timer | 0 = 0;
     let lastPaint = 0;
     function scheduleRender() {
       // A plain timer (rather than requestAnimationFrame) also runs when the
@@ -1174,7 +1793,7 @@ export function mountRunCockpit(deps) {
         renderTimer = 0;
       }
     }
-    function getTool(call, turn, start = false) {
+    function getTool(call: ToolCallRef, turn: ConversationTurn, start = false) {
       let tool = toolCalls.get(call.id);
       if (!tool || tool.turn !== turn || (start && tool.finished)) {
         tool = deps.toolActivity(call, view.activity);
@@ -1185,7 +1804,7 @@ export function mountRunCockpit(deps) {
       }
       return tool;
     }
-    const helperTools = new Map();
+    const helperTools = new Map<string, ToolRow>();
     view.updateHelper = agent => {
       if (!agent) return;
       const { id, turnId, name } = agent;
@@ -1219,7 +1838,7 @@ export function mountRunCockpit(deps) {
         renderSessions();
         if (visible()) updateRoute();
       }
-      const runPath = regenerating ? `/api/sessions/${previous.id}/regenerate` : "/api/run";
+      const runPath = regenerating ? `/api/sessions/${previous!.id}/regenerate` : "/api/run";
       await stream(runPath, {
         clientRequestId: requestId, prompt: expanded, session: previous?.id, projectId, continueSession, runtime, runtimeSelection,
         ...(attachments.length ? { attachments } : {}),
@@ -1236,7 +1855,7 @@ export function mountRunCockpit(deps) {
         if (["agent_started", "agent_finished", "tool_end", "runtime_activity", "message"].includes(type)
             && view.activity.receive(type, data, at) && visible()) deps.workbench.activity.sync(view.sessionId, view.activity, true);
         if (["agent_started", "agent_finished", "agent_status", "agent_event", "agent_delta"].includes(type)) {
-          view.updateHelper(view.activity.agents.get(data.id));
+          view.updateHelper!(view.activity.agents.get((data as { id: string }).id));
           if (type === "agent_started" || type === "agent_finished") renderSessions();
         }
         if (type === "started") {
@@ -1249,16 +1868,16 @@ export function mountRunCockpit(deps) {
             runModelLabel: typeof model === "string" ? model : model?.model ? desktopModelName(profile, model.model)
               : model?.label || modelLabel,
             runReasoning: data.reasoning ?? null, startedAt: Date.now(),
-          });
+          } satisfies Partial<CockpitView>);
           timing.textContent = "";
           timing.title = "";
           runStartedAt = at ?? view.startedAt;
           lastRunTiming = undefined;
           clearInterval(runTick);
           runTick = setInterval(() => {
-            timing.textContent = formatDuration(Date.now() - runStartedAt);
+            timing.textContent = formatDuration(Date.now() - runStartedAt!);
             showHelperStatus(view);
-            if (visible() && $("run-elapsed")) $("run-elapsed").textContent = formatDuration(Date.now() - view.startedAt);
+            if (visible() && $("run-elapsed")) $("run-elapsed").textContent = formatDuration(Date.now() - view.startedAt!);
           }, 1000);
           runs.delete(requestId);
           view.id = data.id;
@@ -1277,7 +1896,7 @@ export function mountRunCockpit(deps) {
             view.info = "Handing off from " + runtimeNames[data.handoff.from] + " to " + runtimeNames[data.handoff.to] + "…";
             if (visible()) renderRunNote();
           }
-          status.textContent = data.handoff ? view.info : data.command ? `Running /${data.command.name}…`
+          status.textContent = data.handoff ? view.info! : data.command ? `Running /${data.command.name}…`
             : info.session === "vendor" ? `Opening ${info.label}…`
             : regenerating ? "Regenerating…" : "Starting…";
           renderSessions();
@@ -1288,9 +1907,10 @@ export function mountRunCockpit(deps) {
           if (data.settings && view.session) view.session.settings = { ...view.session.settings, ...data.settings };
           if (!visible()) return;
           if (data.session) {
-            view.session = data.session;
+            // Only a stub until the full chat is loaded at the end of the run.
+            view.session = data.session as SessionDetail;
             view.sessionId = data.session.id;
-            state.session = data.session;
+            state.session = data.session as SessionDetail;
             state.permissionConfirmedFullAccess = false;
             inheritDraft();
             updateRoute();
@@ -1306,9 +1926,9 @@ export function mountRunCockpit(deps) {
           }
           if (data.name === "plugins") show("plugins");
           if (data.agents) show("agents");
-          if (data.name === "model" && data.selection) $("model-picker").open = true;
+          if (data.name === "model" && data.selection) $<HTMLDetailsElement>("model-picker").open = true;
           if (data.name === "reasoning" && data.modes) {
-            $("model-picker").open = true;
+            $<HTMLDetailsElement>("model-picker").open = true;
             $("reasoning-mode").focus();
           }
           notice(data.message, "info");
@@ -1350,8 +1970,8 @@ export function mountRunCockpit(deps) {
             const label = toolArgsLabel(data);
             status.textContent = label;
             status.dataset.state = "active";
-            const elapsed = Number.isFinite(data.elapsedMs) && data.elapsedMs >= 1000
-              ? ` · ${Math.floor(data.elapsedMs / 1000)}s` : "";
+            const elapsed = Number.isFinite(data.elapsedMs) && data.elapsedMs! >= 1000
+              ? ` · ${Math.floor(data.elapsedMs! / 1000)}s` : "";
             showThinking(activePending(), label + elapsed, label);
           } else if (data.phase === "retry") {
             startRetry(view, requestRetry(data), label => showThinking(activePending(), label));
@@ -1375,7 +1995,7 @@ export function mountRunCockpit(deps) {
           const queue = liveActivities.get(key) ?? [];
           const terminal = data.status === "failed" || data.status === "stopped";
           const display = data.display && terminal
-            ? { ...data.display, status: data.status, error: data.display.error || data.error } : data.display;
+            ? { ...data.display, status: data.status as ToolDisplayStatus, error: data.display.error || data.error } : data.display;
           const done = display ? deps.activityStatus(display) !== "running"
             : /^(completed|failed|stopped|cancelled|declined|success|error)$/i.test(data.status);
           let tool = data.id ? queue[0] : done ? queue.shift() : undefined;
@@ -1467,7 +2087,7 @@ export function mountRunCockpit(deps) {
                 for (const row of runtimeRows.splice(0)) row.dataset.activityKey = deps.activityKey(data);
               }
             } else {
-              const tool = getTool({ id: data.toolCallId, name: data.name ?? data.display?.title }, turn);
+              const tool = getTool({ id: data.toolCallId!, name: data.name ?? data.display?.title }, turn);
               deps.includePlugin(turn, { ...tool.call, display: data.display }, tool.row.closest(".tool-group"));
               if (!tool.finished || data.display) deps.finishTool(tool, data.content, data.changes, data.display);
               else deps.workbench.artifact(tool.row, data.changes);
@@ -1476,18 +2096,18 @@ export function mountRunCockpit(deps) {
             }
             status.textContent = "Waiting for the model…";
           } else {
-            const entry = pending.get(data.responseId) ?? pending.get("delta");
+            const entry = pending.get(data.responseId!) ?? pending.get("delta");
             const turn = entry?.turn ?? turns.resolve(data.turnId);
             turns.model(turn, deps.modelIdentity(data, view.liveModel));
             const node = deps.messageNode(data, view.session);
             if (entry) {
               const open = deps.reasoningState(entry.details);
-              pending.delete(data.responseId);
+              pending.delete(data.responseId!);
               pending.delete("delta");
               keepFollowing(() => {
                 if (node) deps.restoreRawCards(node, deps.rawCardIndexes(entry.stage));
                 entry.details?.closest(".tool-group")?.classList.remove("pending");
-                const details = node?.querySelector(":scope > .reasoning");
+                const details = node?.querySelector<HTMLDetailsElement>(":scope > .reasoning");
                 deps.placeResponse(responseBlock(turn), node, entry);
                 deps.restoreReasoning(details, open);
               });
@@ -1499,7 +2119,7 @@ export function mountRunCockpit(deps) {
         } else if (type === "tool_start") {
           activePending()?.stage.querySelector(".thinking")?.remove();
           const tool = getTool(data, turns.resolve(data.turnId), true);
-          deps.includePlugin(tool.turn, { ...tool.call, ...data }, tool.row.closest(".tool-group"));
+          deps.includePlugin(tool.turn!, { ...tool.call, ...data }, tool.row.closest(".tool-group"));
           if (data.display) tool.update(data.display);
           else {
             tool.describe(data.args);
@@ -1513,7 +2133,7 @@ export function mountRunCockpit(deps) {
         } else if (type === "approval") {
           if ((data.runId && data.runId !== view.id) || view.approvals.has(data.id)) return;
           const subject = data.subagentId ? "Subagent waiting" : "Waiting";
-          status.textContent = subject + (["input", "elicitation"].includes(data.kind) ? " for input" : " for approval");
+          status.textContent = subject + (["input", "elicitation"].includes(data.kind!) ? " for input" : " for approval");
           status.dataset.state = "approval";
           const tool = data.callId ? toolCalls.get(data.callId) : undefined;
           if (tool) tool.set("Waiting for approval");
@@ -1542,15 +2162,15 @@ export function mountRunCockpit(deps) {
           const agent = state.agents.get(data.id);
           const { type: kind, data: payload } = data.event;
           if (agent && ["tool_start", "tool_end", "tool_error"].includes(kind)) {
-            agent.events.push(`${kind === "tool_start" ? "Running" : kind === "tool_end" ? "Finished" : "Error"} ${payload.name ?? payload.tool}`);
-            if (agent.events.length > 40) agent.events.shift();
+            agent.events!.push(`${kind === "tool_start" ? "Running" : kind === "tool_end" ? "Finished" : "Error"} ${payload.name ?? payload.tool}`);
+            if (agent.events!.length > 40) agent.events!.shift();
             deps.renderAgents();
           }
         } else if (type === "agent_delta") {
           const agent = state.agents.get(data.id);
           if (agent) {
             agent.partial = ((agent.partial ?? "") + data.text).slice(-20000);
-            const output = document.querySelector(`[data-agent-output="${CSS.escape(data.id)}"]`);
+            const output = document.querySelector<HTMLElement>(`[data-agent-output="${CSS.escape(data.id)}"]`);
             if (output) {
               output.hidden = false;
               output.textContent = agent.partial;
@@ -1576,14 +2196,14 @@ export function mountRunCockpit(deps) {
           view.turn = data.turn;
           if (visible()) renderRunNote();
         } else if (type === "recovery") {
-          view.recoveryNote = {
+          view.recoveryNote = ({
             context_overflow: "Compacted context",
             truncated: "Continuing truncated response",
             provider_backoff: "Retrying provider",
             loop_guard: "Repeated tool errors",
             loop_guard_stop: "Stopping after repeated tool errors",
             steered: "Steering to next step",
-          }[data.kind] ?? "";
+          } as Record<string, string | undefined>)[data.kind] ?? "";
           if (isBackoff(data)) startRetry(view, backoffRetry(data), label => showThinking(activePending(), label));
           if (visible()) renderRunNote();
         } else if (type === "turn_limit") {
@@ -1639,7 +2259,7 @@ export function mountRunCockpit(deps) {
           deps.announceResponse(view, status.textContent === "Completed" ? "Response complete" : status.textContent);
           // Prefer the loop's measurement; fall back to the client-observed span
           // (which includes request and retry time) when the run failed early.
-          const metrics = lastRunTiming ?? (runStartedAt !== undefined ? { durationMs: at - runStartedAt } : undefined);
+          const metrics: typeof lastRunTiming = lastRunTiming ?? (runStartedAt !== undefined ? { durationMs: at! - runStartedAt } : undefined);
           if (metrics?.durationMs !== undefined) {
             timing.textContent = formatDuration(metrics.durationMs);
             timing.title = metrics.firstTokenMs !== undefined
@@ -1651,17 +2271,17 @@ export function mountRunCockpit(deps) {
       if (!finished) throw new Error("The connection closed before the run ended.");
     } catch (error) {
       clearRetry(view);
-      if (["duplicate_request", "session_busy"].includes(error.code) && error.details?.runId) {
-        view.recover = error.details.runId;
+      if (["duplicate_request", "session_busy"].includes((error as RunApiError).code!) && (error as RunApiError).details?.runId) {
+        view.recover = (error as RunApiError).details!.runId;
         status.textContent = "Checking run…";
       } else {
-        const message = error.code === "full_access_unconfirmed" ? "Confirm Full Access for the new runtime or choose a restricted preset."
-          : error.code === "handoff_unsupported" ? "This command cannot hand off. Switch back or send a new message."
-          : error.code === "run_limit" ? "Up to " + (error.details?.limit ?? state.runLimit ?? 3) +
-          " conversations can run at once. Stop one or wait." : runtimeError(runtime, error.message);
+        const message = (error as RunApiError).code === "full_access_unconfirmed" ? "Confirm Full Access for the new runtime or choose a restricted preset."
+          : (error as RunApiError).code === "handoff_unsupported" ? "This command cannot hand off. Switch back or send a new message."
+          : (error as RunApiError).code === "run_limit" ? "Up to " + ((error as RunApiError).details?.limit ?? state.runLimit ?? 3) +
+          " conversations can run at once. Stop one or wait." : runtimeError(runtime, (error as RunApiError).message);
         report(message);
         view.info = message;
-        status.textContent = error.code === "run_limit" ? "Run limit reached" : "Run interrupted";
+        status.textContent = (error as RunApiError).code === "run_limit" ? "Run limit reached" : "Run interrupted";
         deps.announceResponse(view, status.textContent);
       }
     } finally {
@@ -1685,10 +2305,10 @@ export function mountRunCockpit(deps) {
       }
       settleActivity(liveGroup);
       if (visible()) { state.run = null; state.steer = false; }
-      const previewReasoning = deps.reasoningState([...preview?.querySelectorAll(".reasoning") ?? []].at(-1));
+      const previewReasoning = deps.reasoningState([...preview?.querySelectorAll<HTMLDetailsElement>(".reasoning") ?? []].at(-1));
       if (handoff) {
         vendorDrafts.delete(selectionKey);
-        handoffs.delete(previous.id);
+        handoffs.delete(previous!.id);
         if (visible() && !sent) state.catalog = handoff.originalCatalog;
       }
       // Stop and delete: the chat is deleted once this run has ended.
@@ -1697,7 +2317,7 @@ export function mountRunCockpit(deps) {
         if (deletingRun) {
           // The delete flow resets the chat when it completes.
         } else if (view.sessionId) {
-          view.session = await request(`/api/sessions/${view.sessionId}`);
+          view.session = await request<SavedSessionDetail>(`/api/sessions/${view.sessionId}`);
           if (visible()) {
             state.session = view.session;
             state.permission = view.session.settings?.permissionPreset;
@@ -1731,10 +2351,10 @@ export function mountRunCockpit(deps) {
         if (visible() && finished && !deletingRun) await deps.threads.shown();
         if (!deletingRun) await refreshSessions();
         if (!deletingRun && deps.onboardingState() && !deps.onboardingDetectedSet().has("first-message") && !deps.onboardingUi.pending) {
-          void deps.syncOnboarding().catch(error => notice(error.message));
+          void deps.syncOnboarding().catch(error => notice((error as RunApiError).message));
         }
         if (state.view === "agents") await deps.refreshAgents();
-      } catch (error) { report(error.message); }
+      } catch (error) { report((error as RunApiError).message); }
       if (sent || view.completed || view.recover) {
         for (const file of attachments) unsentPastes.delete(file.path);
       }
@@ -1753,7 +2373,7 @@ export function mountRunCockpit(deps) {
       guidance.end(stopped);
       optimistic?.remove();
       if (!sent && !continueSession && !view.recover && !deletingRun && !view.completed && (attachments.length || !prompt.startsWith("/"))) {
-        const occupied = state.contextDrafts.has(draftKey) || (visible() ? $("prompt").value : state.drafts.has(draftKey));
+        const occupied = state.contextDrafts.has(draftKey) || (visible() ? $<HTMLTextAreaElement>("prompt").value : state.drafts.has(draftKey));
         if (!stopped || (occupied && draft.context.length)) {
           failedSend(draftKey, requestId, prompt, attachments, view.error || "Delivery could not be confirmed. Check the chat before retrying.", draft);
         }
@@ -1790,7 +2410,7 @@ export function mountRunCockpit(deps) {
           deps.reasoningBlock(partialReasoning, { interrupted: true })));
       }
       state.busy = false;
-      $("stop").disabled = false;
+      $<HTMLButtonElement>("stop").disabled = false;
       syncControls();
       deps.workbench.refreshReview();
       deps.setEmpty(!$("messages").childElementCount);
@@ -1807,7 +2427,7 @@ export function mountRunCockpit(deps) {
     }
   }
 
-  function runFollowUp(view, next = deps.queuedFor(view.sessionId)[0]) {
+  function runFollowUp(view: CockpitView, next = deps.queuedFor(view.sessionId)[0]) {
     if (!next || next.starting || next.session !== state.session?.id || next.status !== "queued") return;
     next.starting = true;
     deps.refreshQueueRail();
@@ -1822,7 +2442,7 @@ export function mountRunCockpit(deps) {
   }
 
   $("stop").onclick = () => stopRun(deps.currentView);
-  async function stopRun(view) {
+  async function stopRun(view: Pick<CockpitView, "id" | "stopping">) {
     view.stopping = true;
     renderCockpit();
     if (deps.currentView === view) syncControls();
@@ -1830,7 +2450,7 @@ export function mountRunCockpit(deps) {
     catch (error) {
       view.stopping = false;
       renderCockpit();
-      notice(error.message);
+      notice((error as RunApiError).message);
       if (deps.currentView === view) syncControls();
     }
     void restoreRuns();

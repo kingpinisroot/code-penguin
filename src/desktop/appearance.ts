@@ -1,32 +1,129 @@
 import { convertThemeInput, THEME_INPUT_BYTES } from "./theme-convert.js";
-import { auditTheme, contrastRatio, hexToHsb, hsbToHex, normalizePalette, parseTheme, themeColors } from "./theme.js";
+import type { ThemeSummary } from "./catalog.js";
+import { auditTheme, contrastRatio, hexToHsb, hsbToHex, normalizePalette, parseTheme, themeColors, type ThemeDefinition, type ThemePalette } from "./theme.js";
 
-const fields = ["theme", "accent", "systemColor", "density"];
-const roles = { background: "canvas", surface: "surface", text: "text", accent: "accent" };
+type ThemeColors = ReturnType<typeof themeColors>;
+/** The resolved CSS colors, without the `scheme` keyword. */
+type PaintedColors = Omit<ThemeColors, "scheme">;
+type ColorRole = keyof PaintedColors;
+type PaletteRole = keyof ThemePalette;
+type Mode = "system" | "light" | "dark";
+type Slot = ThemeDefinition["appearance"];
+type Slots = Record<Slot, string>;
+
+/** The saved look of the window. */
+interface Look {
+  theme: Mode;
+  accent: Parameters<typeof themeColors>[1];
+  systemColor: Parameters<typeof themeColors>[0];
+  density: "normal" | "compact";
+  palette: ThemePalette;
+}
+/** `appearance` of the bootstrap payload. Normal density and an empty palette are left out. */
+type StoredLook = Omit<Look, "density" | "palette"> & Partial<Pick<Look, "density" | "palette">> & {
+  activeThemeId?: string;
+  activeTheme?: ThemeDefinition;
+};
+
+interface RequestFailure extends Error { status?: number }
+type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
+type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
+type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
+type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown) => Promise<T>;
+/** A label that wraps one control. The caller names the control its options produce. */
+type CreateField = <T extends HTMLElement = HTMLInputElement>(label: string, name: string, value?: string,
+  options?: { multiline?: boolean; rows?: number; required?: boolean; placeholder?: string }) => HTMLLabelElement & { readonly lastElementChild: T };
+type SaveState = "dirty" | "pending" | "saving" | "saved";
+type Retry = () => unknown;
+
+interface AppearanceState { boot?: { native: boolean; appearance: StoredLook } | null }
+interface AppearanceUi {
+  el: CreateElement;
+  button: CreateButton;
+  icon: (name: string) => SVGSVGElement;
+  statePanel: (state: "loading" | "empty" | "error", title: string, text: string, actionLabel?: string, onAction?: () => void) => HTMLElement;
+  modal: (title: string, action: string, submit: (form: FormData, submitter: HTMLElement | null) => unknown, fields?: Node[],
+    description?: string) => void;
+  field: CreateField;
+  notice: (message: string, severity?: "error" | "warning" | "info" | "success") => void;
+  copy: (text: string) => Promise<unknown>;
+  menu: (owner: HTMLElement, title: string, children: Node[]) => void;
+  action: (text: string, symbol: string, run: () => unknown) => HTMLButtonElement;
+  linkActions: (settingId: string) => HTMLElement[];
+}
+interface AppearanceDeps {
+  $: ById;
+  state: AppearanceState;
+  request: SendRequest;
+  ui: AppearanceUi;
+  /** `id` names the form that changed, "appearance" when it is left out. */
+  onState?: (value: SaveState, id?: string, retry?: Retry) => void;
+}
+
+interface ThemeShelfDeps extends Omit<AppearanceDeps, "onState"> {
+  onState: (value: SaveState, retry?: Retry) => void;
+  /** Undefined until the first settings arrive. */
+  saved: () => Look | undefined;
+  repaint: () => void;
+  setMode: (mode: Mode) => Promise<boolean>;
+}
+interface ThemeShelf {
+  themeFor: (appearance: Look) => ThemeDefinition | null;
+  render: () => void;
+  sync: () => void;
+  load: () => Promise<void>;
+  start: (theme?: ThemeDefinition) => void;
+  applied: (id: string) => Promise<void>;
+  reset: () => Promise<void>;
+  choose: (id: string, options?: { useNow?: boolean }) => void;
+  currentName: () => string | undefined;
+  reveal: (anchor: string) => void;
+  entities: (open: (id: string) => unknown) => { title: string; section: string; terms: string; tags: string[]; run: () => unknown }[];
+}
+
+/** `theme` is a radio group, the others are selects. */
+interface AppearanceForm extends HTMLFormElement {
+  readonly elements: HTMLFormControlsCollection & Record<Exclude<LookField, "theme">, HTMLSelectElement> & { readonly theme: RadioNodeList };
+}
+type LookField = typeof fields[number];
+type Meter = ((ratio: number, required?: number) => void) & { node: HTMLElement };
+interface ReportRow {
+  color: ColorRole;
+  role?: PaletteRole;
+  row: HTMLElement;
+  name: HTMLElement;
+  swatch: HTMLElement;
+  hex: HTMLElement;
+  note: HTMLElement;
+  meters: [other: ColorRole, update: Meter][];
+}
+
+const fields = ["theme", "accent", "systemColor", "density"] as const;
+const roles: Record<PaletteRole, ColorRole> = { background: "canvas", surface: "surface", text: "text", accent: "accent" };
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 
-const slotOf = appearance =>
+const slotOf = (appearance: Look): Slot =>
   (appearance.theme === "system" ? systemDark.matches : appearance.theme === "dark") ? "dark" : "light";
-const resolve = (appearance, theme) =>
+const resolve = (appearance: Look, theme: ThemeDefinition | null): ThemeColors =>
   themeColors(appearance.systemColor, appearance.accent, slotOf(appearance) === "dark", appearance.palette, theme);
 
-function paint(node, { scheme, ...colors }) {
+function paint(node: HTMLElement, { scheme, ...colors }: ThemeColors): PaintedColors {
   node.style.colorScheme = scheme;
   for (const [role, color] of Object.entries(colors)) node.style.setProperty("--" + role, color);
   return colors;
 }
 
-function apply(node, appearance, theme) {
+function apply(node: HTMLElement, appearance: Look, theme: ThemeDefinition | null): PaintedColors {
   for (const key of fields) node.dataset[key] = appearance[key];
   return paint(node, resolve(appearance, theme));
 }
 
-const level = ratio => ratio >= 7 ? "AAA" : ratio >= 4.5 ? "AA" : ratio >= 3 ? "AA large" : "Low";
+const level = (ratio: number) => ratio >= 7 ? "AAA" : ratio >= 4.5 ? "AA" : ratio >= 3 ? "AA large" : "Low";
 // Round down, so a pair never looks like it passes when it does not.
-const ratioText = ratio => (Math.floor(ratio * 100) / 100).toFixed(ratio >= 10 ? 1 : 2) + ":1";
+const ratioText = (ratio: number) => (Math.floor(ratio * 100) / 100).toFixed(ratio >= 10 ? 1 : 2) + ":1";
 
 /** Every role the contrast report covers: [group, label, color, measured against, editable palette role]. */
-const reportRoles = [
+const reportRoles: [group: string, label: string, color: ColorRole, against: ColorRole[], role?: PaletteRole][] = [
   ["Core", "Background", "canvas", ["text"], "background"],
   ["Core", "Surface", "surface", ["text"], "surface"],
   ["Core", "Text", "text", ["canvas", "surface"], "text"],
@@ -41,15 +138,15 @@ const reportRoles = [
   ["Syntax", "Function", "syntax-function", ["canvas", "surface"]],
   ["Syntax", "Identifier", "syntax-identifier", ["canvas", "surface"]],
 ];
-const roleNames = { canvas: "background", surface: "surface", text: "text", accent: "accent" };
+const roleNames: Partial<Record<ColorRole, string>> = { canvas: "background", surface: "surface", text: "text", accent: "accent" };
 
-function meter(el, caption) {
+function meter(el: CreateElement, caption: string): Meter {
   const node = el("span", undefined, "contrast-meter");
   const bar = el("i");
   bar.ariaHidden = "true";
   const value = el("span");
   node.append(el("small", caption), bar, value);
-  const update = (ratio, required = 4.5) => {
+  const update = (ratio: number, required = 4.5) => {
     // Logarithmic, because perceived contrast is: 21:1 fills the bar, 1:1 empties it.
     bar.style.setProperty("--fill", Math.round(Math.log(ratio) / Math.log(21) * 100) + "%");
     node.dataset.pass = String(ratio >= required);
@@ -59,9 +156,9 @@ function meter(el, caption) {
 }
 
 /** The contrast of each resolved role, updated in place while colors change. */
-function mountReport(host, { el, button }, edit) {
-  const rows = [];
-  const groups = new Map();
+function mountReport(host: HTMLElement, { el, button }: Pick<AppearanceUi, "el" | "button">, edit: (role: PaletteRole) => void) {
+  const rows: ReportRow[] = [];
+  const groups = new Map<string, HTMLElement>();
   for (const [group, label, color, against, role] of reportRoles) {
     if (!groups.has(group)) {
       const section = el("div", undefined, "role-group");
@@ -80,17 +177,17 @@ function mountReport(host, { el, button }, edit) {
     name.prepend(swatch);
     const hex = el("code");
     const note = el("small", "", "role-note");
-    const meters = against.map(other => [other, meter(el, color === "canvas" || color === "surface" ? "Text on it" : "On " + (roleNames[other] ?? other))]);
+    const meters = against.map((other): [ColorRole, Meter] => [other, meter(el, color === "canvas" || color === "surface" ? "Text on it" : "On " + (roleNames[other] ?? other))]);
     row.append(name, hex, ...meters.map(([, update]) => update.node), note);
-    groups.get(group).append(row);
+    groups.get(group)!.append(row);
     rows.push({ color, role, row, name, swatch, hex, note, meters });
   }
-  return (colors, { palette, theme, selected }) => {
+  return (colors: PaintedColors, { palette, theme, selected }: { palette: ThemePalette; theme: ThemeDefinition | null; selected: string }) => {
     for (const { color, role, row, name, swatch, hex, note, meters } of rows) {
       swatch.style.backgroundColor = colors[color];
       hex.textContent = colors[color];
       for (const [other, update] of meters) update(contrastRatio(colors[color], colors[other]), color === "border-control" ? 3 : 4.5);
-      const wanted = role ? palette[role] ?? theme?.seeds[role] : theme?.overrides?.[color];
+      const wanted = role ? palette[role] ?? theme?.seeds[role] : (theme?.overrides as Partial<Record<ColorRole, string>> | undefined)?.[color];
       note.textContent = [role && palette[role] ? "Custom" : "", wanted && wanted !== colors[color] ? "Adjusted from " + wanted : ""].filter(Boolean).join(" · ");
       if (role) {
         name.setAttribute("aria-pressed", String(role === selected));
@@ -100,26 +197,26 @@ function mountReport(host, { el, button }, edit) {
   };
 }
 
-export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
-  const form = $("appearance");
+export function mountAppearance({ $, state, request, ui, onState = () => {} }: AppearanceDeps) {
+  const form = $<AppearanceForm>("appearance");
   const status = $("appearance-status");
-  const hex = $("palette-hex");
-  const role = $("palette-role");
-  const picker = $("palette-color");
-  const hsb = ["palette-hue", "palette-saturation", "palette-brightness"].map($);
+  const hex = $<HTMLInputElement>("palette-hex");
+  const role = $<HTMLSelectElement & { value: PaletteRole }>("palette-role");
+  const picker = $<HTMLInputElement>("palette-color");
+  const hsb = ["palette-hue", "palette-saturation", "palette-brightness"].map($<HTMLInputElement>);
   // Keep incomplete edits out of the saved overrides, including across role and project changes.
-  const partialHex = new Map();
+  const partialHex = new Map<PaletteRole, string>();
   const hexError = "Enter a six-digit HEX color, e.g. #71e1f7.";
-  let palette = {};
-  let saved, pending, timer, saving = false, writing = Promise.resolve();
+  let palette: ThemePalette = {};
+  let saved: Look | undefined, pending: Look | null | undefined, timer: ReturnType<typeof setTimeout> | undefined, saving = false, writing = Promise.resolve();
   const report = mountReport($("role-meters"), ui, key => {
     role.value = key;
     preview();
     hex.focus();
   });
   // The saved look of the whole window: presets, then the theme in use, then custom colors.
-  const paintApp = () => apply(document.documentElement, saved, shelf.themeFor(saved));
-  const shelf = mountThemeShelf({ $, state, request, ui, onState: (value, retry) => onState(value, "theme-shelf", retry),
+  const paintApp = () => apply(document.documentElement, saved!, shelf.themeFor(saved!));
+  const shelf: ThemeShelf = mountThemeShelf({ $, state, request, ui, onState: (value, retry) => onState(value, "theme-shelf", retry),
     saved: () => saved,
     repaint() { paintApp(); preview(); },
     /** Saved through the form, like a click on the mode itself. */
@@ -127,15 +224,15 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
       form.elements.theme.value = mode;
       changed();
       await flush();
-      return saved.theme === mode;
+      return saved!.theme === mode;
     },
   });
 
-  function draft() {
-    return { ...Object.fromEntries(new FormData(form)), palette: { ...palette } };
+  function draft(): Look {
+    return { ...(Object.fromEntries(new FormData(form)) as Omit<Look, "palette">), palette: { ...palette } };
   }
 
-  function preview(source) {
+  function preview(source?: EventTarget | null) {
     const look = draft();
     const theme = shelf.themeFor(look);
     const colors = apply($("appearance-preview"), look, theme);
@@ -149,15 +246,16 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
       else option.removeAttribute("aria-describedby");
     }
     picker.value = color;
-    if (!hsb.includes(source)) hexToHsb(color).forEach((value, i) => { hsb[i].value = value; });
+    // The input turns the number into its text.
+    if (!hsb.includes(source as HTMLInputElement)) hexToHsb(color).forEach((value, i) => { hsb[i].value = value as unknown as string; });
     showError();
     const text = contrastRatio(colors.text, colors.canvas).toFixed(2);
     const action = contrastRatio(colors.ink, colors.accent).toFixed(2);
-    const adjusted = Object.keys(palette).some(key => colors[roles[key]] !== palette[key]);
+    const adjusted = (Object.keys(palette) as PaletteRole[]).some(key => colors[roles[key]] !== palette[key]);
     $("palette-contrast").textContent = "Text " + text + ":1 · Button " + action + ":1" +
       (adjusted ? " · Colors adjusted for readability" : "");
     report(colors, { palette, theme, selected: role.value });
-    $("palette-reset-all").disabled = !Object.keys(palette).length && !partialHex.size;
+    $<HTMLButtonElement>("palette-reset-all").disabled = !Object.keys(palette).length && !partialHex.size;
     $("preset-note").hidden = !theme;
     if (theme) $("preset-note").textContent = theme.name + " sets the accent and neutral colors. These presets apply while no theme is selected.";
   }
@@ -167,14 +265,14 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
     if ($("palette-error").textContent !== message) $("palette-error").textContent = message;
   }
 
-  function announce(message) {
+  function announce(message: string) {
     status.textContent = message;
     $("appearance-announcement").textContent = message;
   }
 
   function restore() {
-    for (const key of fields) form.elements[key].value = saved[key];
-    palette = { ...saved.palette };
+    for (const key of fields) form.elements[key].value = saved![key];
+    palette = { ...saved!.palette };
     paintApp();
     preview();
     shelf.render();
@@ -190,12 +288,12 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
     return writing;
   }
   async function write() {
-    const next = pending;
+    const next = pending!;
     pending = null;
     saving = true;
     try {
       await request("/api/preferences", "PUT", { ...next, kind: "appearance" });
-      saved = state.boot.appearance = next;
+      saved = state.boot!.appearance = next;
       paintApp();
       // A new mode can call for the theme in the other slot.
       shelf.render();
@@ -207,7 +305,7 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
     } catch (error) {
       if (!pending) {
         restore();
-        announce("Not saved. " + error.message);
+        announce("Not saved. " + (error as Error).message);
         // The last saved appearance is active again, so nothing is left to retry.
         settle();
       }
@@ -217,7 +315,7 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
     }
   }
 
-  function changed(source) {
+  function changed(source?: EventTarget | null) {
     preview(source);
     if (!state.boot?.native) return;
     pending = draft();
@@ -244,10 +342,10 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
     } else if (target === picker) {
       partialHex.delete(key);
       palette[key] = picker.value;
-    } else if (hsb.includes(target)) {
+    } else if (hsb.includes(target as HTMLInputElement)) {
       if (hsb.some(input => !input.validity.valid)) return showError();
       partialHex.delete(key);
-      palette[key] = hsbToHex(...hsb.map(input => input.valueAsNumber));
+      palette[key] = hsbToHex(...(hsb.map(input => input.valueAsNumber) as [number, number, number]));
     }
     changed(target);
   };
@@ -266,13 +364,13 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
   };
   // Closing the window must not lose the edit the timer still holds.
   addEventListener("beforeunload", () => void flush());
-  function render(appearance) {
+  function render(appearance: StoredLook) {
     if (pending || saving) return;
     const { activeTheme, activeThemeId, ...look } = appearance;
     saved = { density: "normal", ...look, palette: normalizePalette(look.palette) };
     shelf.start(activeTheme);
     restore();
-    if (!state.boot.native) status.textContent = "Preview only · Save in the desktop app";
+    if (!state.boot!.native) status.textContent = "Preview only · Save in the desktop app";
   }
   /** Drop edits that were not sent yet and wait for a write that was. The next render shows the stored values. */
   render.cancel = async () => {
@@ -294,27 +392,27 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }) {
 }
 
 // ---- Theme shelf -------------------------------------------------------------
-const slotNames = ["light", "dark"];
+const slotNames = ["light", "dark"] as const;
 const slotKey = "penguin.themeSlots";
 const presetName = "Preset colors";
-const shelfFilters = [["all", "All"], ["light", "Light"], ["dark", "Dark"], ["contrast", "High contrast"], ["installed", "Installed"]];
-const title = text => text.charAt(0).toUpperCase() + text.slice(1);
-const asTheme = input => parseTheme(Object.fromEntries(["id", "name", "appearance", "author", "seeds", "overrides"]
+const shelfFilters = [["all", "All"], ["light", "Light"], ["dark", "Dark"], ["contrast", "High contrast"], ["installed", "Installed"]] as const;
+const title = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+const asTheme = (input: ThemeDefinition) => parseTheme(Object.fromEntries((["id", "name", "appearance", "author", "seeds", "overrides"] as const)
   .filter(key => input?.[key] !== undefined).map(key => [key, input[key]])));
-const themeJson = theme => JSON.stringify(theme, null, 2) + "\n";
+const themeJson = (theme: ThemeDefinition) => JSON.stringify(theme, null, 2) + "\n";
 
 /** A small app drawn with a theme's own colors: sidebar, message, code, diff, status and composer. */
-function themeScene(el, colors, large = false) {
+function themeScene(el: CreateElement, colors: ThemeColors, large = false) {
   const scene = el("div", undefined, "theme-scene");
   scene.ariaHidden = "true";
   if (large) scene.dataset.size = "large";
   else scene.classList.add("theme-mini");
-  const part = (cls, ...children) => {
+  const part = (cls: string, ...children: (Node | string)[]) => {
     const node = el("div", undefined, cls);
     node.append(...children);
     return node;
   };
-  const word = (text, cls) => el("span", text, cls);
+  const word = (text: string, cls?: string) => el("span", text, cls);
   const rail = part("scene-rail", el("b", "Chats"), el("i", "Parser cleanup", "scene-active"), el("i", "Release notes"), el("i", "Flaky test"));
   const code = part("scene-code",
     part("", word("const", "scene-keyword"), " cache = ", word("build", "scene-function"), "(", word("\"tokens\"", "scene-string"), ");"),
@@ -332,34 +430,36 @@ function themeScene(el, colors, large = false) {
  * appearance, so the mode picks the slot and the slot picks the theme. The
  * server stores the theme in use; an empty slot shows the preset colors.
  */
-function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMode }) {
+function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMode }: ThemeShelfDeps): ThemeShelf {
   const { el, button, icon, statePanel, modal, field, copy, notice, menu, action, linkActions } = ui;
   const shelf = $("theme-shelf");
   const grid = $("theme-grid");
-  const search = $("theme-search");
+  const search = $<HTMLInputElement>("theme-search");
   const status = $("theme-status");
-  const hint = shelf.querySelector("[data-save-status]");
-  const selects = { light: $("light-theme"), dark: $("dark-theme") };
-  const definitions = new Map();
-  let entries = [], phase = "idle", failure = "", filter = "all", hovered = null, undo = null, wantedCard = "";
-  let slots = { light: "", dark: "" }, confirmed = slots, active = null;
-  let generation = 0, writing = null, restored = false;
+  const hint = shelf.querySelector<HTMLElement>("[data-save-status]")!;
+  const selects = { light: $<HTMLSelectElement>("light-theme"), dark: $<HTMLSelectElement>("dark-theme") };
+  // Never holds a null key, but the ID to look up can be null.
+  const definitions = new Map<string | null, ThemeDefinition>();
+  let entries: ThemeSummary[] = [], phase: "idle" | "loading" | "ready" | "missing" | "failed" = "idle", failure = "",
+    filter: typeof shelfFilters[number][0] = "all", hovered: string | null = null, undo: { slots: Slots; mode: Mode } | null = null, wantedCard = "";
+  let slots: Slots = { light: "", dark: "" }, confirmed = slots, active: string | null = null;
+  let generation = 0, writing: Promise<void> | null = null, restored = false;
 
-  const themeFor = appearance => definitions.get(slots[slotOf(appearance)]) ?? null;
-  const current = () => saved() ? themeFor(saved()) : null;
+  const themeFor = (appearance: Look) => definitions.get(slots[slotOf(appearance)]) ?? null;
+  const current = () => saved() ? themeFor(saved()!) : null;
   const native = () => Boolean(state.boot?.native);
-  const colorsOf = theme => themeColors("penguin", "green", theme.appearance === "dark", {}, theme);
+  const colorsOf = (theme: ThemeDefinition) => themeColors("penguin", "green", theme.appearance === "dark", {}, theme);
 
-  function say(message, stateName = "") {
+  function say(message: string, stateName = "") {
     status.textContent = message;
     status.dataset.state = stateName;
   }
 
   // The slot that is not in use is remembered here; the server knows only the theme in use.
-  function remembered() {
+  function remembered(): Slots {
     try {
-      const stored = JSON.parse(localStorage.getItem(slotKey) ?? "{}");
-      return Object.fromEntries(slotNames.map(slot => [slot, typeof stored?.[slot] === "string" ? stored[slot] : ""]));
+      const stored: Partial<Record<Slot, unknown>> | null = JSON.parse(localStorage.getItem(slotKey) ?? "{}");
+      return Object.fromEntries(slotNames.map(slot => [slot, typeof stored?.[slot] === "string" ? stored[slot] : ""])) as Slots;
     } catch { return { light: "", dark: "" }; }
   }
   function remember() {
@@ -372,9 +472,9 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     const own = ++generation;
     if (!entries.length) { phase = "loading"; render(); }
     try {
-      const data = await request("/api/themes");
+      const data = await request<{ themes: ThemeSummary[]; activeThemeId: string | null }>("/api/themes");
       if (own !== generation) return;
-      const parsed = data.themes.map(entry => [entry.id, asTheme(entry)]);
+      const parsed = data.themes.map((entry): [string, ThemeDefinition] => [entry.id, asTheme(entry)]);
       definitions.clear();
       for (const [id, theme] of parsed) definitions.set(id, theme);
       entries = data.themes;
@@ -383,8 +483,8 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       if (!writing) adopt(data.activeThemeId);
     } catch (error) {
       if (own !== generation) return;
-      phase = error.status === 404 ? "missing" : "failed";
-      failure = error.message;
+      phase = (error as RequestFailure).status === 404 ? "missing" : "failed";
+      failure = (error as Error).message;
     }
     repaint();
     render();
@@ -392,12 +492,12 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
   }
 
   /** Take over the theme the server names. It belongs to the slot of its own appearance. */
-  function adopt(id) {
+  function adopt(id: string | null) {
     const next = restored ? { ...slots } : remembered();
     restored = true;
     active = id;
-    if (definitions.has(id)) next[definitions.get(id).appearance] = id;
-    else next[slotOf(saved())] = "";
+    if (definitions.has(id)) next[definitions.get(id)!.appearance] = id!;
+    else next[slotOf(saved()!)] = "";
     // The first paint knows only the theme in use, so the other slot is checked once the list is here.
     if (phase === "ready") for (const slot of slotNames) if (definitions.get(next[slot])?.appearance !== slot) next[slot] = "";
     slots = next;
@@ -432,21 +532,21 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       repaint();
       hint.textContent = "Not saved";
       hint.dataset.state = "failed";
-      say("The theme was not applied. " + error.message, "failed");
+      say("The theme was not applied. " + (error as Error).message, "failed");
     }
     onState("saved");
     render();
   }
 
   // ---- Choosing ------------------------------------------------------------------
-  function crossfade(update) {
+  function crossfade(update: () => void) {
     if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches ||
         document.documentElement.dataset.motion === "reduced") return update();
     const transition = document.startViewTransition(update);
     // Both reject when the window is hidden or a newer transition starts. The update ran either way.
     for (const step of [transition.ready, transition.finished]) step.catch(() => {});
   }
-  function commit(next, message) {
+  function commit(next: Slots, message: string) {
     const before = current()?.id;
     slots = next;
     hovered = null;
@@ -462,16 +562,16 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     return true;
   };
 
-  function choose(id, { useNow = false } = {}) {
+  function choose(id: string, { useNow = false }: { useNow?: boolean } = {}) {
     const theme = definitions.get(id);
     if (!theme || readOnly()) return;
-    const slot = slotOf(saved());
-    const custom = Object.keys(saved().palette).length ? " Your custom colors still override parts of it." : "";
+    const slot = slotOf(saved()!);
+    const custom = Object.keys(saved()!.palette).length ? " Your custom colors still override parts of it." : "";
     if (slots[theme.appearance] === id && slot === theme.appearance) return say(theme.name + " is already in use." + custom);
-    undo = { slots, mode: saved().theme };
+    undo = { slots, mode: saved()!.theme };
     const next = { ...slots, [theme.appearance]: id };
     if (slot === theme.appearance) return commit(next, theme.name + " is now your " + slot + " theme." + custom);
-    if (!useNow && saved().theme === "system") return commit(next, theme.name + " is set for " + theme.appearance + " mode. Your system uses " + slot + " mode right now.");
+    if (!useNow && saved()!.theme === "system") return commit(next, theme.name + " is set for " + theme.appearance + " mode. Your system uses " + slot + " mode right now.");
     commit(next, "Switching to " + theme.appearance + " mode…");
     void setMode(theme.appearance).then(done => {
       if (done) say("Switched to " + theme.appearance + " mode with " + theme.name + "." + custom);
@@ -486,19 +586,19 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     // The button disappears with the last choice.
     if (document.activeElement === $("theme-revert")) search.focus({ preventScroll: true });
     commit(previous, "Reverted to the previous theme.");
-    if (mode !== saved().theme) void setMode(mode);
+    if (mode !== saved()!.theme) void setMode(mode);
   }
 
   for (const slot of slotNames) selects[slot].onchange = () => {
     if (readOnly()) return render();
     const id = selects[slot].value;
-    undo = { slots, mode: saved().theme };
-    commit({ ...slots, [slot]: id }, (definitions.get(id)?.name ?? presetName) + (slotOf(saved()) === slot ? " is in use." : " is set for " + slot + " mode."));
+    undo = { slots, mode: saved()!.theme };
+    commit({ ...slots, [slot]: id }, (definitions.get(id)?.name ?? presetName) + (slotOf(saved()!) === slot ? " is in use." : " is set for " + slot + " mode."));
   };
 
   // ---- Import, export and removal ------------------------------------------------
   function importTheme() {
-    const source = field("Theme JSON", "theme", "", { multiline: true, rows: 5, required: true, placeholder: "Paste a theme here" });
+    const source = field<HTMLTextAreaElement>("Theme JSON", "theme", "", { multiline: true, rows: 5, required: true, placeholder: "Paste a theme here" });
     const input = source.lastElementChild;
     input.spellcheck = false;
     const picker = el("div");
@@ -509,12 +609,12 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     picker.append(button("Choose JSON file…", () => file.click()), file);
     const result = el("div", undefined, "theme-import-result");
     result.setAttribute("role", "status");
-    const dialog = $("dialog");
+    const dialog = $<HTMLDialogElement>("dialog");
     const add = el("button", "Add");
     add.type = "submit";
-    const use = $("confirm");
+    const use = $<HTMLButtonElement>("confirm");
     let revision = 0;
-    const reset = (message) => {
+    const reset = (message?: string) => {
       revision++;
       add.disabled = use.disabled = true;
       $("dialog-error").hidden = true;
@@ -526,7 +626,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       if (!input.value.trim()) return reset();
       let converted;
       try { converted = convertThemeInput(input.value); }
-      catch (error) { return reset(error.message); }
+      catch (error) { return reset((error as Error).message); }
       revision++;
       $("dialog-error").hidden = true;
       const { themes, format, notes } = converted;
@@ -538,13 +638,13 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       details.append(el("span", format === "t3" ? "T3 Code theme" : "Penguin theme", "theme-import-format"), name, contrast);
       facts.append(sample, details);
       result.replaceChildren(facts);
-      function preview(theme) {
-        apply(document.documentElement, { ...saved(), theme: theme.appearance }, theme);
+      function preview(theme: ThemeDefinition) {
+        apply(document.documentElement, { ...saved()!, theme: theme.appearance }, theme);
         sample.replaceChildren(themeScene(el, colorsOf(theme)));
         name.textContent = theme.name;
         contrast.textContent = title(theme.appearance) + " · " + badgeText(theme);
       }
-      const initial = themes.find(theme => theme.appearance === slotOf(saved())) ?? themes[0];
+      const initial = themes.find(theme => theme.appearance === slotOf(saved()!)) ?? themes[0];
       preview(initial);
       if (themes.length > 1) {
         const variant = el("select");
@@ -572,7 +672,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       add.disabled = use.disabled = Boolean(duplicate);
     }
     input.oninput = check;
-    async function readFile(chosen) {
+    async function readFile(chosen: File | undefined) {
       if (!chosen || input.disabled) return;
       input.value = "";
       if (chosen.size > THEME_INPUT_BYTES) return reset("This file is too large. The limit is 256 KiB.");
@@ -588,7 +688,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       }
     }
     file.onchange = () => {
-      void readFile(file.files[0]);
+      void readFile(file.files![0]);
       file.value = "";
     };
     const events = new AbortController();
@@ -596,8 +696,8 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     dialog.addEventListener("drop", event => {
       event.preventDefault();
       if (input.disabled) return;
-      if (event.dataTransfer.files.length) return readFile(event.dataTransfer.files[0]);
-      input.value = event.dataTransfer.getData("text/plain");
+      if (event.dataTransfer!.files.length) return readFile(event.dataTransfer!.files[0]);
+      input.value = event.dataTransfer!.getData("text/plain");
       check();
     }, { signal: events.signal });
     dialog.addEventListener("close", () => {
@@ -610,8 +710,8 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     modal("Import theme", "Add and use", async (_, submitter) => {
       add.disabled = input.disabled = file.disabled = true;
       try {
-        const { themes } = await request("/api/themes/import", "POST", { data: input.value });
-        const primary = themes.find(theme => theme.appearance === slotOf(saved())) ?? themes[0];
+        const { themes } = await request<{ themes: ThemeSummary[] }>("/api/themes/import", "POST", { data: input.value });
+        const primary = themes.find(theme => theme.appearance === slotOf(saved()!)) ?? themes[0];
         filter = "all";
         search.value = "";
         wantedCard = primary.id;
@@ -620,8 +720,8 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
         if (submitter !== use) say(themes.map(theme => theme.name).join(" and ") + " imported.");
         else if (themes.length === 1) choose(primary.id, { useNow: true });
         else {
-          undo = { slots, mode: saved().theme };
-          commit(Object.fromEntries(themes.map(theme => [theme.appearance, theme.id])), "Light and dark themes set. " + primary.name + " is in use.");
+          undo = { slots, mode: saved()!.theme };
+          commit(Object.fromEntries(themes.map(theme => [theme.appearance, theme.id])) as Slots, "Light and dark themes set. " + primary.name + " is in use.");
         }
       } finally {
         add.disabled = input.disabled = file.disabled = false;
@@ -632,11 +732,11 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     input.focus();
   }
 
-  async function copyTheme(theme) {
+  async function copyTheme(theme: ThemeDefinition) {
     try { await copy(themeJson(theme)); notice(theme.name + " copied as JSON.", "success"); }
     catch { notice("Could not copy the theme. Download the file instead.", "warning"); }
   }
-  function downloadTheme(theme) {
+  function downloadTheme(theme: ThemeDefinition) {
     const url = URL.createObjectURL(new Blob([themeJson(theme)], { type: "application/json" }));
     const link = el("a");
     link.href = url;
@@ -647,17 +747,17 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
   /** What the window shows now as a theme of its own, with custom colors baked in. */
   function currentLook() {
     const theme = current();
-    if (theme && !Object.keys(saved().palette).length) return theme;
-    const { scheme, canvas, surface, text, accent } = resolve(saved(), theme);
+    if (theme && !Object.keys(saved()!.palette).length) return theme;
+    const { scheme, canvas, surface, text, accent } = resolve(saved()!, theme);
     return parseTheme({ id: "my-" + scheme + "-theme", name: "My " + scheme + " theme", appearance: scheme,
       seeds: { background: canvas, surface, text, accent } });
   }
-  const exportActions = theme => [
+  const exportActions = (theme: () => ThemeDefinition) => [
     action("Copy as JSON", "copy", () => void copyTheme(theme())),
     action("Download file", "download", () => downloadTheme(theme())),
   ];
 
-  function remove(entry) {
+  function remove(entry: ThemeSummary) {
     const inUse = entry.id === active;
     modal("Remove " + entry.name + "?", "Remove theme", async () => {
       // The theme in use cannot be deleted: return to the preset colors first.
@@ -667,7 +767,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
         active = null;
       }
       await request("/api/themes/" + encodeURIComponent(entry.id), "DELETE");
-      slots = Object.fromEntries(slotNames.map(slot => [slot, slots[slot] === entry.id ? "" : slots[slot]]));
+      slots = Object.fromEntries(slotNames.map(slot => [slot, slots[slot] === entry.id ? "" : slots[slot]])) as Slots;
       undo = null;
       remember();
       await load();
@@ -675,9 +775,9 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     }, [], (inUse ? "Code Penguin switches back to its preset colors first. " : "")
       + "This deletes the theme file. Export it first if you want to keep it. A catalog theme can be added again from the catalog.");
   }
-  function cardMenu(entry, owner) {
-    const theme = definitions.get(entry.id);
-    const children = [el("strong", entry.name), ...exportActions(() => theme)];
+  function cardMenu(entry: ThemeSummary, owner: HTMLElement) {
+    const theme = definitions.get(entry.id)!;
+    const children: HTMLElement[] = [el("strong", entry.name), ...exportActions(() => theme)];
     if (!entry.builtin) {
       const item = action("Remove theme", "trash", () => remove(entry));
       item.disabled = !native();
@@ -688,13 +788,13 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
   }
 
   // ---- Drawing ---------------------------------------------------------------------
-  function badgeText(theme) {
+  function badgeText(theme: ThemeDefinition) {
     const { aa, adjusted } = auditTheme(theme);
     return !aa ? "Low contrast" : adjusted.length ? "AA, adjusted" : "AA";
   }
-  const lowestText = theme => {
+  const lowestText = (theme: ThemeDefinition) => {
     const colors = colorsOf(theme);
-    return Math.min(...["canvas", "surface"].flatMap(layer => ["text", "text-muted"].map(role => contrastRatio(colors[role], colors[layer]))));
+    return Math.min(...(["canvas", "surface"] as const).flatMap(layer => (["text", "text-muted"] as const).map(role => contrastRatio(colors[role], colors[layer]))));
   };
 
   function renderStage() {
@@ -702,12 +802,12 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     const inUse = current();
     const theme = definitions.get(hovered) ?? inUse;
     const previewing = Boolean(hovered && theme && theme !== inUse);
-    const custom = !previewing && Object.keys(saved().palette).length;
-    const colors = previewing ? colorsOf(theme) : resolve(saved(), inUse);
+    const custom = !previewing && Object.keys(saved()!.palette).length;
+    const colors = previewing ? colorsOf(theme!) : resolve(saved()!, inUse);
     $("theme-stage").dataset.state = previewing ? "preview" : "current";
     $("theme-stage-scene").replaceChildren(themeScene(el, colors, true));
     const author = theme?.author ? "by " + theme.author : "";
-    const meters = [["Text", "text", "canvas"], ["Muted text", "text-muted", "canvas"], ["Accent", "accent", "canvas"], ["Button", "accent-ink", "accent"]]
+    const meters = ([["Text", "text", "canvas"], ["Muted text", "text-muted", "canvas"], ["Accent", "accent", "canvas"], ["Button", "accent-ink", "accent"]] as const)
       .map(([caption, role, layer]) => {
         const update = meter(el, caption);
         update(contrastRatio(colors[role], colors[layer]));
@@ -720,14 +820,14 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       ...meters);
   }
 
-  function preview(id) {
+  function preview(id: string | null) {
     if (hovered === id) return;
     hovered = id;
     renderStage();
   }
 
-  function card(entry) {
-    const theme = definitions.get(entry.id);
+  function card(entry: ThemeSummary) {
+    const theme = definitions.get(entry.id)!;
     const node = el("article", undefined, "theme-card");
     node.dataset.themeId = entry.id;
     node.dataset.settingId = "interface.themes." + entry.id;
@@ -747,7 +847,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     if (!entry.builtin) marks.append(el("span", "Installed", "theme-badge"));
     use.append(themeScene(el, colorsOf(theme)));
     use.append(copyNode, marks);
-    const options = button("", () => cardMenu(entry, options), "icon theme-card-menu");
+    const options: HTMLButtonElement = button("", () => cardMenu(entry, options), "icon theme-card-menu");
     options.append(icon("kebab"));
     options.ariaLabel = options.title = "Options for " + entry.name;
     options.setAttribute("aria-haspopup", "dialog");
@@ -758,7 +858,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
   function visible() {
     const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
     return entries.filter(entry => {
-      const theme = definitions.get(entry.id);
+      const theme = definitions.get(entry.id)!;
       if (filter === "installed" ? entry.builtin : filter === "contrast" ? lowestText(theme) < 7 : filter !== "all" && entry.appearance !== filter) return false;
       const text = [entry.name, entry.id, entry.appearance, theme.author].filter(Boolean).join(" ").toLowerCase();
       return words.every(word => text.includes(word));
@@ -773,8 +873,8 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
   }
 
   function renderGrid() {
-    const focusedCard = document.activeElement?.closest?.("#theme-grid .theme-card");
-    const focusedPart = focusedCard && (document.activeElement.matches(".theme-card-menu") ? ".theme-card-menu" : ".theme-card-use");
+    const focusedCard = document.activeElement?.closest?.<HTMLElement>("#theme-grid .theme-card");
+    const focusedPart = focusedCard && (document.activeElement!.matches(".theme-card-menu") ? ".theme-card-menu" : ".theme-card-use");
     const shown = visible();
     grid.ariaBusy = String(phase === "loading");
     grid.replaceChildren(...(phase === "idle" || phase === "loading" ? [statePanel("loading", "Loading themes…", "")]
@@ -783,12 +883,12 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       : shown.length ? shown.map(card)
       : filter === "installed" && !search.value.trim() ? [statePanel("empty", "No installed themes", "Import a theme file to add your own.", "Import theme…", importTheme)]
       : [statePanel("empty", "No matching themes", "Try another name or filter.", "Show all themes", clearFilters)]));
-    if (focusedCard) grid.querySelector('[data-theme-id="' + focusedCard.dataset.themeId + '"] ' + focusedPart)?.focus({ preventScroll: true });
+    if (focusedCard) grid.querySelector<HTMLElement>('[data-theme-id="' + focusedCard.dataset.themeId + '"] ' + focusedPart)?.focus({ preventScroll: true });
   }
 
   function renderFilters() {
     const host = $("theme-filters");
-    const focused = host.contains(document.activeElement) && document.activeElement.dataset.themeFilter;
+    const focused = host.contains(document.activeElement) && (document.activeElement as HTMLElement).dataset.themeFilter;
     host.replaceChildren(...shelfFilters.map(([value, label]) => {
       const chip = button(label, () => { filter = value; renderFilters(); renderGrid(); }, "filter-chip");
       chip.dataset.themeFilter = value;
@@ -796,7 +896,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       chip.setAttribute("aria-pressed", String(value === filter));
       return chip;
     }));
-    if (focused) host.querySelector('[data-theme-filter="' + focused + '"]')?.focus();
+    if (focused) host.querySelector<HTMLElement>('[data-theme-filter="' + focused + '"]')?.focus();
   }
 
   function render() {
@@ -807,10 +907,10 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
       selects[slot].replaceChildren(new Option(presetName, ""), ...options.map(entry => new Option(entry.name, entry.id)));
       selects[slot].value = slots[slot];
       selects[slot].disabled = !ready || !native();
-      selects[slot].closest(".setting").toggleAttribute("data-in-use", slotOf(saved()) === slot);
+      selects[slot].closest(".setting")!.toggleAttribute("data-in-use", slotOf(saved()!) === slot);
     }
     search.disabled = !ready;
-    $("theme-import").disabled = !ready || !native();
+    $<HTMLButtonElement>("theme-import").disabled = !ready || !native();
     $("theme-import").title = native() ? "" : "Available in the desktop app.";
     $("theme-revert").hidden = !undo;
     renderFilters();
@@ -818,8 +918,8 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     renderGrid();
   }
 
-  function focusCard(id) {
-    const target = grid.querySelector('[data-theme-id="' + CSS.escape(id) + '"] .theme-card-use');
+  function focusCard(id: string) {
+    const target = grid.querySelector<HTMLElement>('[data-theme-id="' + CSS.escape(id) + '"] .theme-card-use');
     if (!target) return;
     wantedCard = "";
     // A theme dialog closes after this and returns the focus to the button that opened it.
@@ -830,13 +930,13 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
   }
 
   grid.addEventListener("pointerover", event => {
-    if (event.pointerType !== "touch") preview(event.target.closest(".theme-card")?.dataset.themeId ?? null);
+    if (event.pointerType !== "touch") preview((event.target as Element).closest<HTMLElement>(".theme-card")?.dataset.themeId ?? null);
   });
   grid.addEventListener("pointerleave", () => preview(null));
-  grid.addEventListener("focusin", event => preview(event.target.closest(".theme-card")?.dataset.themeId ?? null));
-  grid.addEventListener("focusout", event => { if (!grid.contains(event.relatedTarget)) preview(null); });
+  grid.addEventListener("focusin", event => preview((event.target as Element).closest<HTMLElement>(".theme-card")?.dataset.themeId ?? null));
+  grid.addEventListener("focusout", event => { if (!grid.contains(event.relatedTarget as Node | null)) preview(null); });
   shelf.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || !undo || !event.target.closest("#theme-grid, #theme-revert") || document.querySelector(":popover-open")) return;
+    if (event.key !== "Escape" || !undo || !(event.target as Element).closest("#theme-grid, #theme-revert") || document.querySelector(":popover-open")) return;
     event.preventDefault();
     revert();
   });
@@ -845,7 +945,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
   $("theme-import").onclick = importTheme;
   $("theme-export").onclick = event => {
     const look = currentLook();
-    menu(event.currentTarget, "Export " + look.name, [el("strong", look.name), ...exportActions(() => look)]);
+    menu(event.currentTarget as HTMLElement, "Export " + look.name, [el("strong", look.name), ...exportActions(() => look)]);
   };
 
   return {
@@ -860,7 +960,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     async applied(id) {
       await load();
       const theme = definitions.get(id);
-      if (theme && slotOf(saved()) !== theme.appearance && saved().theme !== "system") await setMode(theme.appearance);
+      if (theme && slotOf(saved()!) !== theme.appearance && saved()!.theme !== "system") await setMode(theme.appearance);
     },
     /** Back to the preset colors in both slots. */
     async reset() {

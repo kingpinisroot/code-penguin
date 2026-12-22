@@ -1,4 +1,492 @@
-export function mountChatRenderer(deps) {
+/// <reference lib="es2023.array" />
+// The chat transcript: messages, tool rows, response variants and the follow-up queue.
+// Interfaces below describe only what this module uses of its (still untyped) dependencies.
+import type { marked as Marked } from "marked";
+import type { BackgroundMarker } from "../core/guidance.js";
+import type { SubagentDisplay, ToolDisplay, ToolDisplayOutput, ToolDisplayStatus } from "../core/tool-display.js";
+import type { CheckpointRestoreRecord, SessionEvent } from "../sessions/index.js";
+import type { responseVariants as ResponseVariants } from "../sessions/variants.js";
+import type { SourceReference } from "../sources.js";
+import type { ChatCommand } from "./chat.js";
+import type { SubagentState } from "./run-subagents.js";
+
+type Severity = "error" | "success" | "info" | "warning";
+type Notice = (message: string, severity?: Severity) => void;
+type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, cls?: string) => HTMLElementTagNameMap[K];
+type CreateButton = (label: string | undefined, action: (event: MouseEvent) => unknown, cls?: string) => HTMLButtonElement;
+type CreateIcon = (name: string) => SVGSVGElement;
+type Request = <T>(path: string, method?: string, data?: unknown) => Promise<T>;
+
+/** Controls whose element type matters here. Any other ID yields a plain element. */
+interface ControlIds {
+  prompt: HTMLTextAreaElement;
+  provider: HTMLSelectElement;
+  model: HTMLSelectElement;
+  "run-auto": HTMLInputElement;
+  stop: HTMLButtonElement;
+}
+interface ElementLookup {
+  <K extends keyof ControlIds>(id: K): ControlIds[K];
+  (id: string): HTMLElement;
+}
+
+/** `dataset` turns numbers into strings when they are written. */
+type WritableDataset = Record<string, string | number | undefined>;
+
+// Saved chat data
+
+/** Model metadata as `latestModel` and saved events report it. */
+interface ResponseModel {
+  providerId?: string;
+  providerName?: string;
+  providerProfileId?: string;
+  requestedModel?: string;
+  actualModel?: string;
+}
+
+interface ToolCall {
+  id?: string;
+  name?: string;
+  args?: Record<string, unknown>;
+  display?: ToolDisplay;
+}
+
+interface ChatEvent extends SessionEvent {
+  id?: string;
+  injected?: boolean;
+  runtimeState?: string;
+  stopReason?: string;
+  turns?: number;
+  responseModel?: string | ResponseModel;
+  toolCalls?: ToolCall[];
+  toolCallId?: string;
+}
+
+interface VariantState { selected: number; count: number }
+interface SavedActivity { id: string; display: ToolDisplay }
+type TimelineAction = "copy" | "edit" | "fork" | "regenerate";
+type MessageAction = TimelineAction | "quote" | "revert";
+
+interface TimelineItem {
+  id: string;
+  sessionId?: string;
+  eventIndex: number;
+  role: "user" | "assistant" | "tool" | "system";
+  content?: string;
+  timestamp: string;
+  turnId?: string;
+  runtime?: string;
+  runtimeHandoff?: boolean;
+  runtimeInterrupted?: boolean;
+  reasoning?: string;
+  responseModel?: string | ResponseModel;
+  actions?: TimelineAction[];
+  variants?: VariantState;
+  command?: { name: string; skillId?: string };
+  guidance?: { id: string };
+  background?: BackgroundMarker;
+  attachments?: SourceReference[];
+  toolCalls?: ToolCall[];
+  toolCallId?: string;
+  name?: string;
+  display?: ToolDisplay;
+  activities?: SavedActivity[];
+  changes?: unknown;
+}
+type VariantItem = TimelineItem & { variants: VariantState };
+type SavedActivitiesItem = TimelineItem & { activities: SavedActivity[] };
+
+interface ModelChoice { model?: string; effort?: string }
+interface DividerSettings {
+  runtimeSelection?: ModelChoice | null;
+  runtimeConfiguration?: ModelChoice;
+  model?: ModelChoice | null;
+  reasoning?: string;
+}
+
+interface ChatSession {
+  id: string;
+  branchType?: "fork" | "edit" | "regenerate";
+  events: ChatEvent[];
+  timeline?: TimelineItem[];
+  activity?: SavedConversationActivity;
+  runtimeSegments: Array<{ startEventIndex: number; label: string; settings: DividerSettings }>;
+}
+
+interface PluginSummary {
+  id: string;
+  kind: string;
+  name?: string;
+  displayName?: string;
+  iconUrl?: string;
+  commands?: Array<{ name: string; skillId: string }>;
+  skills?: Array<{ id: string }>;
+  agents?: Array<{ name: string }>;
+  mcpServers?: Array<{ name: string }>;
+}
+
+interface RendererState {
+  boot?: { plugins: PluginSummary[] } | null;
+  session?: ChatSession | null;
+  commands: ChatCommand[];
+  view: string;
+  busy: boolean;
+  steer: boolean;
+  picking?: unknown;
+  operation?: unknown;
+  run?: string | null;
+  liveModel?: ResponseModel | null;
+  tracking: number;
+}
+
+// Activity
+
+interface HelperEntry {
+  kind: "task" | "assistant" | "tool";
+  text?: string;
+  name?: string;
+  display?: ToolDisplay;
+}
+
+/** A helper from the live stream or a saved row. `state` refines the status "running". */
+interface HelperAgent extends Omit<SubagentDisplay, "id"> {
+  id: string;
+  state?: SubagentState;
+  activity?: string;
+  startedAt?: string | number;
+  finishedAt?: string;
+  canStop?: boolean;
+  entries?: HelperEntry[];
+}
+
+interface ActivityLink { id?: string; title?: string; host?: string; url: string }
+interface SavedConversationActivity {
+  sources?: ActivityLink[];
+  subagents?: Array<Pick<HelperAgent, "id" | "name" | "status">>;
+}
+
+interface ConversationActivity {
+  sources: Map<string, ActivityLink>;
+  agents: Map<string, HelperAgent>;
+  turns?: TurnReview[];
+  restores?: CheckpointRestoreRecord[];
+}
+
+type ToolStream = string | ToolDisplayOutput;
+interface ToolStreams { stdout?: ToolStream; stderr?: ToolStream; output?: ToolStream }
+
+/** What the document and pull request tools return. */
+interface DocumentResult {
+  artifactId?: string;
+  draftId?: string;
+  title?: string;
+  action?: "created" | "updated" | "unchanged";
+  url?: string;
+  compareUrl?: string;
+}
+
+/** One tool row. The run cockpit and the replay keep their own notes on it. */
+interface ToolRow {
+  row: HTMLDetailsElement;
+  bash: boolean;
+  describe(input?: Record<string, unknown>): void;
+  set(text: string, content?: unknown, failed?: boolean, detail?: string | false, durationMs?: number): void;
+  update(display: ToolDisplay, content?: unknown): void;
+  showHelper(agent: HelperAgent): void;
+  showStreams(streams: ToolStreams): void;
+  documentResult(content: unknown): void;
+  showCapture: false | ((content: unknown, outcome?: string) => void);
+  call?: ToolCall;
+  finished?: boolean;
+  proposedAt?: number;
+}
+
+/** Evidence that a turn used a plugin: a command, a tool call or an attached skill. */
+interface PluginEvent {
+  /** The call ID, or the row of a live call without one. */
+  id?: string | Element;
+  command?: { name: string; skillId?: string };
+  name?: string;
+  args?: Record<string, unknown>;
+  display?: ToolDisplay;
+}
+interface PluginUse {
+  chip: HTMLButtonElement;
+  count: HTMLElement;
+  inMessage: boolean;
+  capabilities: Set<string>;
+  calls: Set<string | Element | PluginEvent>;
+}
+
+// Transcript
+
+interface Turn {
+  section: HTMLElement;
+  block?: HTMLElement;
+  header?: HTMLElement;
+  label?: string;
+  plugins?: Map<string, PluginUse>;
+  pluginList?: HTMLDetailsElement;
+}
+
+interface TurnReview {
+  start?: number;
+  end?: number;
+  eventIndex?: number;
+  prompt?: string;
+  section?: HTMLElement;
+  changes: unknown[];
+}
+
+/** A finished turn that a later render can keep as it is. */
+interface SealedTurn {
+  turn: Turn;
+  review: TurnReview;
+  runtime: string;
+  entries: TimelineItem[];
+  end: number;
+  models: Array<string | undefined>;
+}
+
+type UserItem = Pick<TimelineItem, "id" | "turnId">;
+interface ConversationTurns {
+  reset(retained?: readonly SealedTurn[]): void;
+  resolve(id?: string): Turn;
+  user(item: UserItem, node: Node | null): void;
+  assistant(turn: Turn, runtime?: string, label?: string): HTMLElement;
+  divider(node: Node): void;
+}
+
+interface MessageBody { key: string; text: string; nodes: Element[] }
+type MessageBodies = ReadonlyMap<number, MessageBody>;
+interface MessageNodeOptions {
+  completed?: boolean | "";
+  final?: boolean;
+  previous?: MessageBodies;
+}
+
+interface ReasoningState { open: boolean; visible?: boolean; top: number; focused: boolean }
+/** The streamed placeholder that a committed response replaces. */
+interface PendingResponse { node: Element; details?: HTMLElement | null }
+interface VariantUndo { sessionId: string | undefined; eventIndex: number; variant: number; original: number }
+
+// Composer and queue
+
+interface PromptDraft { text: string; context?: unknown[] }
+interface QueueControls { controls: HTMLElement; up: HTMLButtonElement; down: HTMLButtonElement; send: HTMLButtonElement }
+interface GuidanceCard {
+  id: string;
+  node: HTMLElement;
+  action: HTMLButtonElement;
+  text: string;
+  session?: string;
+  status?: string;
+  draft?: PromptDraft;
+  afterRun?: boolean;
+  starting?: boolean;
+  order?: number;
+  queue?: QueueControls;
+}
+type GuidanceCards = Map<string, GuidanceCard>;
+
+interface GuidanceQueue {
+  show(): void;
+  reconcile(timeline?: readonly TimelineItem[]): void;
+}
+type GuidanceDeps = Pick<ChatRendererDeps, "$" | "el" | "button" | "state" | "request" | "syncDraft" | "snapshotPrompt" |
+  "restorePrompt" | "contextFiles" | "discardUnusedPastes"> & {
+    cards: GuidanceCards;
+    notice: Notice;
+    announce(text: string): void;
+  };
+
+/** How a run ended when it did not simply finish. Shown by the run note. */
+interface RunLimits {
+  limit?: object | null;
+  paused?: { turns?: number; skippedToolCalls: number } | null;
+  loopGuard?: boolean;
+  error?: string;
+  info?: string;
+}
+interface RunOutcome extends RunLimits { status: string; timing: string }
+
+interface ConversationView extends RunLimits {
+  messages: HTMLElement;
+  status: HTMLElement;
+  timing: HTMLElement;
+  approval: HTMLElement;
+  activity: ConversationActivity;
+  approvals: Map<string, unknown>;
+  turns: ConversationTurns;
+  guidance: GuidanceQueue;
+  steer: boolean;
+  sealed?: SealedTurn[];
+  sessionId?: string;
+  pendingApprovals?: number;
+  running?: boolean;
+  finished?: boolean;
+  completed?: boolean;
+  restored?: boolean;
+  stopping?: boolean;
+  preview?: HTMLElement | null;
+  id?: string | null;
+  options?: { provider?: string; model?: string };
+  liveModel?: ResponseModel | null;
+}
+
+// Markdown
+
+interface ChatMarkdown {
+  rawCardIndexes(root: Element): number[];
+  restoreRawCards(root: Element, indexes?: readonly number[]): void;
+  renderChatContent(container: Element, text: string, assistant: boolean, streaming?: boolean, messageKey?: string | null): void;
+  markdown(text: string): HTMLElement;
+  codeLines(text: string, language?: string, kind?: string): HTMLElement;
+  codeLabel(language?: string): HTMLElement;
+  codeWindow(raw: string, info?: string, streaming?: boolean, output?: Element): HTMLElement;
+  standaloneCode(tokens: ReturnType<typeof Marked.lexer>): HTMLElement;
+}
+type ChatMarkdownDeps = Pick<ChatRendererDeps, "$" | "el" | "button" | "icon" | "state" | "hljs" | "notice" | "modal" |
+  "activeProject" | "activePermissionPreset" | "composerKey" | "safeFenceFor" | "syncDraft" | "focusComposer" |
+  "openCodeComposer" | "insertCodeBlock" | "workbench" | "codeComposer"> & {
+    copyIcon(source: () => string, label: string): HTMLButtonElement;
+  };
+
+type Keyed<T> = [key: string | undefined, value: T];
+type WorkerState = [label: string, icon: string];
+type DiffLine = [sign: " " | "+" | "-", text: string];
+type Choice = [value: string, label: string];
+
+export interface ChatRendererDeps {
+  $: ElementLookup;
+  el: CreateElement;
+  button: CreateButton;
+  icon: CreateIcon;
+  state: RendererState;
+  request: Request;
+  notice: Notice;
+  modal(title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[], description?: string): void;
+  field(label: string, name: string, value?: string, options?: { choices?: Choice[] }): HTMLElement;
+  choices(select: HTMLSelectElement, values: Choice[], preferred?: string): void;
+  show(view: string): void;
+  pretty(value: unknown): string | undefined;
+  describeDisabled(control: HTMLElement, reason: string): void;
+  prependPluginIcon(parent: Element, url: string, cls: string): void;
+
+  marked: Pick<typeof Marked, "lexer">;
+  hljs: {
+    getLanguage(name: string): unknown;
+    highlight(code: string, options: { language: string; ignoreIllegals?: boolean }): { value: string };
+  };
+  createChatMarkdown(deps: ChatMarkdownDeps): ChatMarkdown;
+  codeOnly(tokens: ReturnType<typeof Marked.lexer>): boolean;
+  displayText(value: unknown): string;
+
+  mountTurnRail(options: { el: CreateElement; chat: HTMLElement; scroll: HTMLElement; inner: HTMLElement }):
+    { sync(): void; layout(): void };
+  conversationTurns(root: HTMLElement, el: CreateElement, heading: (model?: string, runtime?: string) => HTMLElement): ConversationTurns;
+  retainedTurns(saved: readonly SealedTurn[] | undefined, root: HTMLElement, timeline: readonly TimelineItem[],
+    models: ReadonlyMap<number, string>, runtime: string): SealedTurn[];
+  toolOutcome(value: unknown, bash: boolean): { label: string; detail?: string; output?: string };
+  screenshotInfo(content: unknown, outcome?: string): string | undefined;
+
+  activityIcons: Record<string, string>;
+  activityDisclosures(root: HTMLElement): () => void;
+  addActivityTime(group: HTMLElement, ms: number): void;
+  ansiOutput(source: string, el: CreateElement): HTMLPreElement;
+  appendActivity(block: HTMLElement, row: HTMLDetailsElement, el: CreateElement, icon: CreateIcon): HTMLDetailsElement;
+  appendReasoning(group: HTMLDetailsElement, details: HTMLDetailsElement): void;
+  backgroundDelivery(marker: BackgroundMarker, agents: ReadonlyMap<string, HelperAgent>):
+    { label: string; results: Array<{ name: string; status: string; text: string }> };
+  conversationActivity(saved?: SavedConversationActivity): ConversationActivity;
+  elapsedTime(timer: HTMLElement): number | undefined;
+  formatDuration(ms?: number): string;
+  helperDetail(el: CreateElement, agent: HelperAgent, formatDuration: (ms?: number) => string): HTMLElement;
+  openActivity(block: HTMLElement, el: CreateElement, icon: CreateIcon, before?: Element): HTMLDetailsElement;
+  placeDocument(row: HTMLElement, id: string, card: HTMLElement): void;
+  presentTense(label: string): string;
+  refreshActivity(row: HTMLElement, el: CreateElement, icon: CreateIcon): void;
+  responseDiff(before: string, after: string): DiffLine[];
+  sourceLink(el: CreateElement, source: ActivityLink): HTMLAnchorElement;
+  startActivity(group: HTMLElement, action: string, startedAt?: number): void;
+  testSummary(output: string): { passed: number; failed: number; skipped?: number; durationMs?: number } | undefined;
+  toolLifecycle(state: string): string;
+  responseVariants: typeof ResponseVariants;
+  guidanceQueue(deps: GuidanceDeps): GuidanceQueue;
+
+  formatModelName(name: string): string;
+  latestModel(events: readonly ChatEvent[]): ResponseModel | null;
+  displayResponseIdentity(model: ResponseModel): string;
+  modelOptions(provider: string): Choice[];
+  renderModel(): void;
+  chatFind: { close(): void };
+  activeProject(): { id: string } | undefined;
+  runtimeNames: Record<string, string>;
+  activeRuntime(): string;
+  runtimeInfo(): { features: { regenerate?: boolean; commands?: boolean } } | undefined;
+  segmentStart(): number;
+  runtimeLogo(runtime?: string): SVGSVGElement;
+  modelFamilyLogo(model: string | undefined, name: string, fallback: string): string;
+  syncControls(): void;
+  syncDraft(): void;
+
+  outcomes: Map<string | undefined, RunOutcome>;
+  autoDrafts: Map<string | undefined, string>;
+  guidanceCards: GuidanceCards;
+  runFor(sessionId?: string): ConversationView | undefined;
+  renderHelperStrip(helpers: readonly HelperAgent[]): void;
+  stopHelper(id?: string): Promise<void>;
+  restoredStatus(view: ConversationView): void;
+  resultLimit(result: ChatEvent, runtime: string): object | null;
+  runCommand(text: string): void;
+  renderRunNote(): void;
+  renderBranchOrigin(): void;
+  revertMessage(sessionId: string | undefined, eventIndex: number): void;
+  editMessage(sessionId: string | undefined, eventIndex: number, content?: string): void;
+  runChat(prompt: string, continueSession?: boolean, regenerateAt?: number): Promise<void>;
+  runFollowUp(view: ConversationView, card?: GuidanceCard): unknown;
+
+  composerKey(): string;
+  contextFiles(context: readonly unknown[]): SourceReference[];
+  snapshotPrompt(): Required<PromptDraft>;
+  discardUnusedPastes(): void;
+  restorePrompt(draft: PromptDraft, focus?: boolean): void;
+  focusComposer(options?: FocusOptions): void;
+  attachmentItem(file: SourceReference, context: { session?: string }): HTMLElement;
+  activePermissionPreset(): string;
+  openCodeComposer(options?: { start?: number; end?: number; initialCode?: string; lang?: string }): void;
+  safeFenceFor(code: string): string;
+  insertCodeBlock(): void;
+  clearRecall(): void;
+  stashPrompt(draft: PromptDraft): void;
+
+  // Owned by app.js, read or replaced after mounting.
+  readonly transcriptDetail: string;
+  currentView: ConversationView;
+  turns: ConversationTurns;
+  guidance: GuidanceQueue;
+  readonly followUps: { commitFollowUp(id: string): void };
+  helpersOf(view: ConversationView): readonly HelperAgent[];
+  readonly clockOffset: number;
+  viewInstalledPlugin(id: string): void;
+  readonly failedSends: ReadonlyMap<string, { key: string; node: HTMLElement }>;
+  readonly codeComposer: { open: boolean };
+  readonly threads: { manage(id: string | undefined, action: string, eventIndex?: number): void };
+  readonly workbench: {
+    activity: {
+      openAgent(id?: string): boolean;
+      sync(sessionId: string | undefined, activity: ConversationActivity): void;
+    };
+    docs: {
+      navigate(artifactId?: string, draftId?: string): unknown;
+      saveMenu(sessionId: string, messageId: string): HTMLElement;
+    };
+    artifact(row: HTMLElement, changes: unknown): void;
+    exitBrowserFullscreen(): void;
+  };
+}
+
+export function mountChatRenderer(deps: ChatRendererDeps) {
   const {
     $, el, button, icon, state, request, notice, mountTurnRail, conversationTurns, retainedTurns,
     toolOutcome, screenshotInfo, activityDisclosures, activityIcons, addActivityTime, ansiOutput,
@@ -15,8 +503,8 @@ export function mountChatRenderer(deps) {
     runFollowUp, openCodeComposer, safeFenceFor, insertCodeBlock, clearRecall, stashPrompt,
   } = deps;
 
-  function copyButton(text, label = "Copy") {
-    const copy = button(label, async () => {
+  function copyButton(text: string | (() => string), label = "Copy") {
+    const copy: HTMLButtonElement = button(label, async () => {
       const value = typeof text === "function" ? text() : text;
       try {
         if (window.penguinDesktop) await window.penguinDesktop.copyCode(value);
@@ -37,7 +525,7 @@ export function mountChatRenderer(deps) {
     get codeComposer() { return deps.codeComposer; },
   });
 
-  function activity(label, value, error = false) {
+  function activity(label: string, value: unknown, error = false) {
     const item = el("details", undefined, "activity");
     if (error) item.dataset.error = "";
     item.append(el("summary", label), el("pre", pretty(value) ?? ""));
@@ -45,7 +533,7 @@ export function mountChatRenderer(deps) {
   }
 
   // Only use a known grammar. Preserve the literal command for selection and copying.
-  function toolText(tag, text, language, cls) {
+  function toolText(tag: "pre" | "code", text?: string, language?: string, cls?: string) {
     const node = el(tag, text, cls);
     if (typeof text !== "string" || text.length > 24000) return node;
     if (!language && /^\s*[[{]/.test(text)) {
@@ -70,7 +558,7 @@ export function mountChatRenderer(deps) {
 
   // Tool streams are untrusted output. Only format standalone fenced code,
   // never interpret arbitrary stdout as a document or a collection of links.
-  function toolResult(text) {
+  function toolResult(text?: string) {
     if (typeof text === "string" && /[\x1b\x9b\x9d]|\r(?!\n)/.test(text)) {
       const pre = ansiOutput(text, el);
       return codeWindow(pre.textContent, "output", false, pre);
@@ -87,20 +575,20 @@ export function mountChatRenderer(deps) {
     return codeWindow(pre.textContent, "output", false, pre);
   }
 
-  function activityStatus(display) {
+  function activityStatus(display: Pick<ToolDisplay, "status" | "subagent">): ToolDisplayStatus {
     const status = display.subagent?.status;
     return status === "failed" || status === "stopped" ? status : display.status;
   }
 
-  const workerStates = {
+  const workerStates: { running: WorkerState; [phase: string]: WorkerState | undefined } = {
     queued: ["Queued", "details"], running: ["Running", "regenerate"],
     waiting_approval: ["Waiting for approval", "shield"], stopping: ["Stopping", "hand"],
     completed: ["Completed", "check"], failed: ["Failed", "warning"], stopped: ["Stopped", "stop"],
   };
 
-  function helperWorker(row, elapsed, output) {
+  function helperWorker(row: HTMLDetailsElement, elapsed: HTMLElement, output: HTMLElement) {
     row.className = "helper-worker";
-    const heading = row.firstElementChild;
+    const heading = row.firstElementChild!;
     const title = el("strong");
     const target = el("span", "", "worker-target");
     const background = el("small", "Background", "worker-background");
@@ -114,7 +602,7 @@ export function mountChatRenderer(deps) {
     const identity = el("span", "", "worker-identity");
     identity.append(title, background, target);
     heading.replaceChildren(icon("reason"), identity, state, elapsed, open, stop, preview);
-    return agent => {
+    return (agent: HelperAgent) => {
       row.dataset.helperId = agent.id;
       const live = agent.status === "running";
       const phase = live ? agent.state ?? "running" : agent.status;
@@ -123,7 +611,7 @@ export function mountChatRenderer(deps) {
       row.dataset.state = phase;
       row.dataset.lifecycle = toolLifecycle(phase);
       const logo = modelFamilyLogo(agent.model, agent.name, agent.runtime || "penguin");
-      if (heading.firstElementChild.dataset.runtimeId !== logo) heading.firstElementChild.replaceWith(runtimeLogo(logo));
+      if ((heading.firstElementChild as SVGElement).dataset.runtimeId !== logo) heading.firstElementChild!.replaceWith(runtimeLogo(logo));
       if (title.textContent !== agent.name) title.textContent = title.title = agent.name;
       const model = [agent.model || agent.runtimeLabel || agent.runtime, agent.effort].filter(Boolean).join(" · ");
       if (target.textContent !== model) target.textContent = target.title = model;
@@ -135,12 +623,12 @@ export function mountChatRenderer(deps) {
       stop.disabled = phase === "stopping";
       const latest = agent.entries?.at(-1);
       const progress = agent.activity === "writing" ? latest?.text?.slice(-500)
-        : latest?.kind === "tool" && agent.activity === latest.name ? latest.display.summary : undefined;
+        : latest?.kind === "tool" && agent.activity === latest.name ? latest.display!.summary : undefined;
       preview.textContent = (live ? progress || (agent.activity !== "starting" && agent.activity) || agent.task || label
         : agent.error || agent.summary || agent.task || label).replace(/\s+/g, " ").trim();
-      const start = typeof agent.startedAt === "number" ? agent.startedAt : Date.parse(agent.startedAt);
+      const start = typeof agent.startedAt === "number" ? agent.startedAt : Date.parse(agent.startedAt!);
       if (live) elapsed.dataset.startedAt = String(Number.isFinite(start) ? start - deps.clockOffset : elapsed.dataset.startedAt ?? Date.now());
-      const duration = agent.durationMs ?? elapsedTime(elapsed) ?? (Date.parse(agent.finishedAt) - start);
+      const duration = agent.durationMs ?? elapsedTime(elapsed) ?? (Date.parse(agent.finishedAt!) - start);
       elapsed.textContent = formatDuration(Math.max(0, duration)) || elapsed.textContent;
       if (!live) delete elapsed.dataset.startedAt;
       if (!live || !output.childElementCount) output.replaceChildren(helperDetail(el, agent, formatDuration));
@@ -148,7 +636,7 @@ export function mountChatRenderer(deps) {
     };
   }
 
-  function toolActivity(call = {}, activity = deps.currentView.activity) {
+  function toolActivity(call: ToolCall = {}, activity = deps.currentView.activity): ToolRow {
     const row = el("details", undefined, "tool-status");
     if (call.id) row.dataset.callId = call.id;
     const name = call.name ?? call.display?.title ?? "Tool";
@@ -165,7 +653,7 @@ export function mountChatRenderer(deps) {
     const badge = el("small", undefined, "tool-server");
     // Draft results carry no title, so a saved call supplies it.
     let documentTitle = documentTool && typeof call.args?.title === "string" ? call.args.title : undefined;
-    let summary;
+    let summary: string | undefined;
     let args = call.args;
     const fallback = bash ? "command" : /^browser/.test(name) ? "browser" : /mcp/i.test(name) ? "mcp"
       : /grep|glob/.test(name) ? "search" : /read|list/i.test(name) ? "read" : /file|edit|patch|artifact/i.test(name) ? "edit"
@@ -173,14 +661,14 @@ export function mountChatRenderer(deps) {
     row.dataset.state = "queued";
     row.dataset.category = row.dataset.repeat = fallback;
     row.append(el("summary"), output);
-    row.firstElementChild.append(icon(activityIcons[fallback]), label, badge, tests, status, elapsed, icon("right"));
+    row.firstElementChild!.append(icon(activityIcons[fallback]), label, badge, tests, status, elapsed, icon("right"));
 
     // The assistant proposes calls before tool_start. Wait for the safe display
     // before showing arguments. Legacy events without one still have a fallback.
     function describe(input = args) {
       args = input;
       if (documentTool) {
-        documentTitle ??= input?.title;
+        documentTitle ??= input?.title as string | undefined;
         return;
       }
       output.replaceChildren();
@@ -193,17 +681,17 @@ export function mountChatRenderer(deps) {
         output.append(el("h3", "Arguments"), toolText("pre", pretty(safe), "json"));
       }
     }
-    function showStreams(streams) {
-      const texts = [];
-      for (const key of ["stdout", "stderr", "output"]) {
+    function showStreams(streams: ToolStreams) {
+      const texts: string[] = [];
+      for (const key of ["stdout", "stderr", "output"] as const) {
         const stream = streams[key];
         const text = typeof stream === "string" ? stream : stream?.text;
         if (!text) continue;
         texts.push(text);
         const result = toolResult(text);
-        (result.querySelector(".tool-result") ?? result).dataset.stream = key;
+        (result.querySelector<HTMLElement>(".tool-result") ?? result).dataset.stream = key;
         output.append(el("h3", key), result);
-        if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
+        if ((stream as ToolDisplayOutput).truncated) output.append(el("small", "Output shortened · " + (stream as ToolDisplayOutput).bytes + " bytes reported"));
       }
       tests.replaceChildren();
       tests.title = "";
@@ -223,16 +711,16 @@ export function mountChatRenderer(deps) {
       if (Number.isFinite(counts.durationMs)) card.append(el("small", formatDuration(counts.durationMs)));
       output.prepend(card);
     }
-    let worker, helper;
-    function showHelper(agent) {
+    let worker: ((agent: HelperAgent) => void) | undefined, helper: HelperAgent | undefined;
+    function showHelper(agent: HelperAgent) {
       helper = agent;
       worker ??= helperWorker(row, elapsed, output);
       worker(agent);
     }
-    function set(text, content, failed = false, detail, durationMs) {
+    function set(text: string, content?: unknown, failed = false, detail?: string | false, durationMs?: number) {
       if (worker) {
-        if (helper.status === "running" && ["Stopped", "Interrupted"].includes(text)) {
-          showHelper({ ...helper, status: "stopped", error: text });
+        if (helper!.status === "running" && ["Stopped", "Interrupted"].includes(text)) {
+          showHelper({ ...helper!, status: "stopped", error: text });
         }
         return;
       }
@@ -243,8 +731,8 @@ export function mountChatRenderer(deps) {
       const spent = elapsedTime(elapsed);
       const { lifecycle } = row.dataset;
       // "Ran npm test" only once it has. A label changes with the state, not on every update.
-      const active = ["pending", "running"].includes(lifecycle);
-      if (summary && (active || ["pending", "running"].includes(before))) {
+      const active = ["pending", "running"].includes(lifecycle!);
+      if (summary && (active || ["pending", "running"].includes(before!))) {
         label.textContent = label.title = active ? presentTense(summary) : summary;
       }
       delete elapsed.dataset.elapsedMs;
@@ -260,11 +748,11 @@ export function mountChatRenderer(deps) {
       }
       refreshActivity(row, el, icon);
     }
-    function update(display, content) {
+    function update(display: ToolDisplay, content?: unknown) {
       args = undefined;
       const agent = display.subagent;
       if (agent) {
-        const id = agent.id || helper?.id || call.id;
+        const id = (agent.id || helper?.id || call.id)!;
         const saved = activity.agents.get(id);
         showHelper({ id, durationMs: display.durationMs, error: display.error, ...agent, status: activityStatus(display), ...saved });
         for (const source of display.sources ?? []) output.append(sourceLink(el, source));
@@ -273,7 +761,7 @@ export function mountChatRenderer(deps) {
       if (worker) return;
       row.dataset.category = display.category ?? fallback;
       row.dataset.repeat = display.mcp ? "mcp" : row.dataset.category;
-      row.firstElementChild.firstElementChild.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
+      row.firstElementChild!.firstElementChild!.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
       summary = display.summary;
       if (display.command && !display.summary) label.replaceChildren(toolText("code", display.command, "bash"));
       else label.textContent = display.summary || display.title;
@@ -281,7 +769,7 @@ export function mountChatRenderer(deps) {
       badge.textContent = display.mcp?.server ?? "";
       badge.title = display.mcp ? display.mcp.server + " / " + display.mcp.tool : "";
       output.replaceChildren();
-      function field(title, text, shortened) {
+      function field(title: string, text: string, shortened?: boolean) {
         output.append(el("h3", title), toolText("pre", text, title === "Command" ? "bash" : undefined));
         if (shortened) output.append(el("small", title + " shortened"));
       }
@@ -305,28 +793,28 @@ export function mountChatRenderer(deps) {
       if (screenshot) showCapture(content, display.outcome);
       if (!output.childElementCount) output.append(el("small", display.title + " · " + text));
     }
-    function showCapture(content, outcome) {
+    function showCapture(content: unknown, outcome?: string) {
       const note = screenshotInfo(content, outcome);
       if (note) label.replaceChildren("Browser screenshot", el("small", note));
     }
-    function documentResult(content) {
+    function documentResult(content: unknown) {
       if (!documentTool && name !== "git_pull_request") return;
-      let result = content;
+      let result = content as string | DocumentResult | null | undefined;
       if (typeof result === "string") {
-        try { result = JSON.parse(result); } catch { return; }
+        try { result = JSON.parse(result) as DocumentResult | null; } catch { return; }
       }
       if (name === "git_pull_request") {
         const url = result?.compareUrl ?? result?.url;
-        if (/^https:\/\//i.test(url) && !output.querySelector(".activity-source")) {
-          output.append(sourceLink(el, { title: "Open pull request in browser", url }));
+        if (/^https:\/\//i.test(url!) && !output.querySelector(".activity-source")) {
+          output.append(sourceLink(el, { title: "Open pull request in browser", url: url! }));
         }
         return;
       }
       if (!result?.artifactId && !result?.draftId) return;
       documentTitle = result.title || documentTitle;
-      const change = result.draftId ? undefined : ["updated", "unchanged"].includes(result.action) ? result.action : "created";
-      const title = result.draftId ? "Suggested a memory note: " : { updated: "Updated artifact ", unchanged: "Kept artifact ", created: "Created artifact " }[change];
-      const documentName = documentTitle || result.draftId || result.artifactId;
+      const change = result.draftId ? undefined : ["updated", "unchanged"].includes(result.action!) ? result.action : "created";
+      const title = result.draftId ? "Suggested a memory note: " : { updated: "Updated artifact ", unchanged: "Kept artifact ", created: "Created artifact " }[change!];
+      const documentName = (documentTitle || result.draftId || result.artifactId)!;
       label.textContent = label.title || title + documentName;
       const card = el("div", undefined, "document-card");
       const text = el("div");
@@ -334,19 +822,19 @@ export function mountChatRenderer(deps) {
       const go = button(result.draftId ? "Review" : "Open", () => deps.workbench.docs.navigate(result.artifactId, result.draftId));
       go.ariaLabel = go.textContent + " " + documentName;
       card.append(icon(result.draftId ? "memory" : "artifacts"), text, go);
-      placeDocument(row, result.draftId || result.artifactId, card);
+      placeDocument(row, (result.draftId || result.artifactId)!, card);
     }
     return { row, describe, bash, set, update, showHelper, showStreams, documentResult, showCapture: screenshot && showCapture };
   }
 
-  function finishTool(tool, content, changes, display) {
+  function finishTool(tool: ToolRow, content: unknown, changes?: unknown, display?: ToolDisplay) {
     if (display) tool.update(display, content);
     else {
       tool.describe();
       const { label, detail, output } = toolOutcome(content, tool.bash);
       const streams = tool.bash && output !== undefined;
       tool.set(label, streams ? undefined : content, label === "Failed", tool.showCapture ? undefined : detail);
-      if (streams) tool.showStreams(typeof content === "string" ? JSON.parse(content) : content);
+      if (streams) tool.showStreams((typeof content === "string" ? JSON.parse(content) : content) as ToolStreams);
       if (tool.showCapture) tool.showCapture(content, detail);
     }
     tool.documentResult(content);
@@ -354,14 +842,14 @@ export function mountChatRenderer(deps) {
     if (tool.row.dataset.state === "completed" && !tool.row.querySelector(".wb-artifact")) deps.workbench.artifact(tool.row, changes);
   }
 
-  function assistantHeading(model, runtime = activeRuntime()) {
+  function assistantHeading(model?: string, runtime = activeRuntime()) {
     const heading = el("header");
     heading.append(runtimeLogo(runtime), el("span", runtime === "penguin" ? "Code Penguin" : runtimeNames[runtime], "author"));
     if (model) heading.append(el("small", model, "response-model"));
     return heading;
   }
 
-  function modelIdentity(item, fallback) {
+  function modelIdentity(item?: Pick<TimelineItem, "responseModel">, fallback?: string | ResponseModel | null) {
     const raw = item?.responseModel ?? fallback;
     if (!raw) return "";
     return typeof raw === "string" ? raw : displayResponseIdentity(raw);
@@ -369,44 +857,44 @@ export function mountChatRenderer(deps) {
 
   // A command or a started tool is evidence of use. Mentions, availability and
   // assistant proposals alone are not. Rebuild the same index on timeline replay.
-  function pluginOwner({ command, name, args, display }) {
+  function pluginOwner({ command, name, args, display }: PluginEvent): string | undefined {
     const plugins = (state.boot?.plugins ?? []).filter(plugin => plugin.kind === "penguin");
-    const namespace = value => /^([a-z0-9][a-z0-9-]*):[^:]+$/.exec(value)?.[1];
+    const namespace = (value?: string) => /^([a-z0-9][a-z0-9-]*):[^:]+$/.exec(value!)?.[1];
     if (command) {
       const id = namespace(command.name) ?? namespace(command.skillId);
       if (id) return id;
       return plugins.find(plugin => plugin.commands?.some(alias =>
         alias.name === command.name && alias.skillId === command.skillId))?.id;
     }
-    const skill = name === "loadSkill" && args?.id;
-    const agent = ["task", "delegate_task"].includes(name) && args?.agent;
-    const server = display?.mcp?.server ?? /^mcp__(.+?)__/.exec(name)?.[1];
+    const skill = name === "loadSkill" && args?.id as string | undefined;
+    const agent = ["task", "delegate_task"].includes(name!) && args?.agent as string | undefined;
+    const server = display?.mcp?.server ?? /^mcp__(.+?)__/.exec(name!)?.[1];
     if (!skill && !agent && !server) return;
     const matches = plugins.filter(plugin =>
       (skill && plugin.skills?.some(item => item.id === skill)) ||
       (agent && plugin.agents?.some(item => item.name === agent)) ||
       (server && plugin.mcpServers?.some(item => item.name === server)));
     if (matches.length === 1) return matches[0].id;
-    if (!matches.length) return namespace(skill || agent);
+    if (!matches.length) return namespace((skill || agent) as string | undefined);
   }
 
-  function pluginCapability({ command, name, args, display }) {
+  function pluginCapability({ command, name, args, display }: PluginEvent) {
     if (command) return "command /" + command.name;
-    if (name === "loadSkill") return "skill " + args.id;
+    if (name === "loadSkill") return "skill " + args!.id;
     if (args?.agent) return "agent " + args.agent;
     return display?.mcp ? "tool " + display.mcp.server + " / " + display.mcp.tool : "tool " + name;
   }
 
   // Finished vendor runs reuse their live rows, which carry no arguments.
-  const pluginUses = new WeakMap();
+  const pluginUses = new WeakMap<Element, PluginEvent>();
 
   // One marker per plugin and turn, at the first use. Further uses raise its count.
-  function includePlugin(turn, event, anchor, id = pluginOwner(event)) {
+  function includePlugin(turn: Turn, event: PluginEvent, anchor: Element, id = pluginOwner(event)) {
     if (!id) return;
     turn.plugins ??= new Map();
     let use = turn.plugins.get(id);
     if (!use) {
-      const plugin = state.boot.plugins.find(item => item.kind === "penguin" && item.id === id);
+      const plugin = state.boot!.plugins.find(item => item.kind === "penguin" && item.id === id);
       const label = plugin?.displayName || plugin?.name || id;
       const chip = button("", () => {
         show("plugins");
@@ -431,14 +919,14 @@ export function mountChatRenderer(deps) {
     use.count.textContent = use.calls.size > 1 ? "×" + use.calls.size : "";
   }
 
-  function placeInclusion(turn, chip, anchor) {
+  function placeInclusion(turn: Turn, chip: HTMLElement, anchor: Element) {
     let row = turn.pluginList ?? anchor.nextElementSibling;
     if (!row?.classList.contains("plugin-inclusions")) {
       row = el("div", undefined, "plugin-inclusions");
       anchor.after(row);
     }
     row.append(chip);
-    const chips = [...turn.plugins.values()].filter(use => !use.inMessage).map(use => use.chip);
+    const chips = [...turn.plugins!.values()].filter(use => !use.inMessage).map(use => use.chip);
     if (!turn.pluginList && chips.length >= 4) {
       // Four or more would outgrow the answer. Share one line at the first use.
       const list = turn.pluginList = el("details", undefined, "plugin-inclusions");
@@ -446,21 +934,22 @@ export function mountChatRenderer(deps) {
       const summary = el("summary");
       summary.append(icon("plugin"), el("span"), icon("right"));
       list.append(summary);
-      const rows = new Set(chips.map(item => item.parentElement));
-      rows.values().next().value.before(list);
+      const rows = new Set(chips.map(item => item.parentElement!));
+      rows.values().next().value!.before(list);
       list.append(...chips);
       for (const old of rows) old.remove();
     }
-    if (turn.pluginList) turn.pluginList.querySelector("summary span").textContent = chips.length + " plugins loaded";
+    if (turn.pluginList) turn.pluginList.querySelector("summary span")!.textContent = chips.length + " plugins loaded";
   }
 
   // Attached skills travel as text behind the message. See the send path in runChat.
-  function splitAttachedSkills(content) {
+  function splitAttachedSkills(content?: string) {
     const [text, ...parts] = (content ?? "").split(/\n\n\[Skill: ([a-z0-9][a-z0-9:-]*)\]\n/);
     return { text, skills: parts.flatMap((id, index) => index % 2 ? [] : [{ id, instructions: parts[index + 1] }]) };
   }
 
-  function appendUser(turns, item, session, activity, previous) {
+  function appendUser(turns: ConversationTurns, item: TimelineItem, session: ChatSession | null | undefined, activity: ConversationActivity,
+    previous?: MessageBodies) {
     if (item.background) {
       const { label, results } = backgroundDelivery(item.background, activity.agents);
       const details = el("details", undefined, "helper-delivery");
@@ -489,7 +978,7 @@ export function mountChatRenderer(deps) {
     }
   }
 
-  function commandChip(command) {
+  function commandChip(command: { name: string }) {
     const chip = el("span", undefined, "command-chip");
     const name = typeof command.name === "string" ? command.name : "";
     if (name) chip.append(el("code", `/${name}`));
@@ -498,7 +987,7 @@ export function mountChatRenderer(deps) {
     return chip;
   }
 
-  function reasoningBlock(text, { interrupted = false, streaming = false } = {}) {
+  function reasoningBlock(text: string, { interrupted = false, streaming = false }: { interrupted?: boolean; streaming?: boolean } = {}) {
     const details = el("details", undefined, "reasoning");
     details.open = deps.transcriptDetail !== "Normal";
     details.dataset.state = interrupted ? "interrupted" : streaming ? "streaming" : "completed";
@@ -511,8 +1000,8 @@ export function mountChatRenderer(deps) {
     return details;
   }
 
-  function copyIcon(source, label) {
-    const control = button(undefined, async () => {
+  function copyIcon(source: () => string, label: string) {
+    const control: HTMLButtonElement = button(undefined, async () => {
       try {
         if (window.penguinDesktop) await window.penguinDesktop.copyCode(source());
         else await navigator.clipboard.writeText(source());
@@ -538,8 +1027,8 @@ export function mountChatRenderer(deps) {
     regenerate: { icon: "regenerate", title: "Regenerate this response" },
   };
 
-  function actionButton(action, sessionId, item) {
-    if (action === "copy") return copyIcon(() => item.content, "Copy message");
+  function actionButton(action: MessageAction, sessionId: string | undefined, item: TimelineItem): HTMLElement {
+    if (action === "copy") return copyIcon(() => item.content!, "Copy message");
     const def = actionDefs[action];
     if (!def) return el("span");
     const control = el("button", undefined, "msg-action");
@@ -556,7 +1045,7 @@ export function mountChatRenderer(deps) {
     if (action === "quote") {
       control.onclick = () => {
         const input = $("prompt");
-        const quote = item.content.replace(/^/gm, "> ") + "\n\n";
+        const quote = item.content!.replace(/^/gm, "> ") + "\n\n";
         if (quote.length + input.value.length > input.maxLength) return notice("This quote would exceed the message limit.", "warning");
         input.setRangeText(quote, 0, 0, "end");
         input.dispatchEvent(new Event("input"));
@@ -574,11 +1063,11 @@ export function mountChatRenderer(deps) {
     return control;
   }
 
-  const responseNode = (eventIndex) => $("messages").querySelector(`[data-event-index="${eventIndex}"]`);
-  const followingChat = (scroll) => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
+  const responseNode = (eventIndex?: number | string) => $("messages").querySelector<HTMLElement>(`[data-event-index="${eventIndex}"]`);
+  const followingChat = (scroll: HTMLElement) => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
 
-  const turnRail = mountTurnRail({ el, chat: $("chat"), scroll: $("scroll"), inner: $("scroll").querySelector(".chat-inner") });
-  function setEmpty(empty) {
+  const turnRail = mountTurnRail({ el, chat: $("chat"), scroll: $("scroll"), inner: $("scroll").querySelector<HTMLElement>(".chat-inner")! });
+  function setEmpty(empty: boolean) {
     $("empty").hidden = !empty;
     $("chat").classList.toggle("is-empty", empty);
   }
@@ -591,22 +1080,22 @@ export function mountChatRenderer(deps) {
     turnRail.layout();
   });
   chatSize.observe($("scroll"));
-  chatSize.observe($("scroll").querySelector(".chat-inner"));
+  chatSize.observe($("scroll").querySelector(".chat-inner")!);
   $("jump-latest").onclick = () => {
     $("scroll").scrollTop = $("scroll").scrollHeight;
     syncJump();
     focusComposer({ preventScroll: true });
   };
 
-  let variantUndo;
-  function compareVariants(sessionId, item) {
+  let variantUndo: VariantUndo | null | undefined;
+  function compareVariants(sessionId: string | undefined, item: VariantItem) {
     if (state.busy || state.operation || sessionId !== state.session?.id) return;
     const { eventIndex, variants: { selected, count } } = item;
-    const events = state.session.events;
+    const events = state.session!.events;
     const alternatives = responseVariants(events).get(eventIndex)?.alternatives;
     if (!alternatives || alternatives.size + 1 !== count) return notice("Reopen the chat to refresh the response list.", "warning");
-    const texts = [events[eventIndex].content ?? "", ...[...alternatives.values()].map(group => group.at(-1).event.content ?? "")];
-    const choices = texts.map((_, i) => [String(i + 1), "A" + (i + 1) + (i + 1 === selected ? " · current" : "")]);
+    const texts = [events[eventIndex].content ?? "", ...[...alternatives.values()].map(group => group.at(-1)!.event.content ?? "")];
+    const choices = texts.map((_, i): Choice => [String(i + 1), "A" + (i + 1) + (i + 1 === selected ? " · current" : "")]);
     const from = field("Compare from", "from", String(selected), { choices });
     const to = field("Compare to", "to", String(selected === 1 ? 2 : selected - 1), { choices });
     const controls = el("div", undefined, "fields");
@@ -618,8 +1107,8 @@ export function mountChatRenderer(deps) {
     const summary = el("small", "", "muted");
     summary.setAttribute("role", "status");
     function refresh() {
-      const a = Number(from.querySelector("select").value);
-      const b = Number(to.querySelector("select").value);
+      const a = Number(from.querySelector("select")!.value);
+      const b = Number(to.querySelector("select")!.value);
       const lines = responseDiff(texts[a - 1], texts[b - 1]);
       const added = lines.filter(([sign]) => sign === "+").length;
       const removed = lines.filter(([sign]) => sign === "-").length;
@@ -628,7 +1117,7 @@ export function mountChatRenderer(deps) {
       // Batch consecutive lines so a large pasted response stays cheap to display.
       for (let i = 0; i < lines.length;) {
         const sign = lines[i][0];
-        const group = [];
+        const group: string[] = [];
         while (i < lines.length && lines[i][0] === sign) group.push(sign + " " + lines[i++][1]);
         diff.append(el("span", group.join("\n"), sign === "+" ? "added" : sign === "-" ? "removed" : ""));
       }
@@ -644,18 +1133,18 @@ export function mountChatRenderer(deps) {
     refresh();
   }
 
-  function responseNavigation(sessionId, item) {
+  function responseNavigation(sessionId: string | undefined, item: VariantItem) {
     const { selected, count } = item.variants;
     const nav = el("div", undefined, "response-variants");
     nav.setAttribute("role", "group");
     nav.setAttribute("aria-label", "Response variants");
-    const arrow = (step, glyph, label) => {
+    const arrow = (step: number, glyph: string, label: string) => {
       const target = selected + step;
       const control = button("", () => showVariant(sessionId, item.eventIndex, target, step), "msg-action");
       control.setAttribute("aria-label", label);
       control.title = label;
       control.append(icon(glyph));
-      control.dataset.variantStep = step;
+      (control.dataset as WritableDataset).variantStep = step;
       control.toggleAttribute("data-variant-boundary", target < 1 || target > count);
       control.disabled = state.busy || target < 1 || target > count;
       return control;
@@ -670,8 +1159,8 @@ export function mountChatRenderer(deps) {
     compare.dataset.branchAction = "";
     compare.disabled = state.busy;
     nav.append(compare);
-    if (variantUndo?.sessionId === sessionId && variantUndo.eventIndex === item.eventIndex && variantUndo.variant === selected) {
-      const original = variantUndo.original;
+    if (variantUndo?.sessionId === sessionId && variantUndo!.eventIndex === item.eventIndex && variantUndo!.variant === selected) {
+      const original = variantUndo!.original;
       const undo = button("Undo", () => showVariant(sessionId, item.eventIndex, original, Math.sign(original - selected)), "msg-action variant-action");
       undo.title = "Return to A" + original;
       undo.ariaLabel = `Undo selection of A${selected} and return to A${original}`;
@@ -683,13 +1172,13 @@ export function mountChatRenderer(deps) {
     return nav;
   }
 
-  async function showVariant(sessionId, eventIndex, variant, step, original) {
+  async function showVariant(sessionId: string | undefined, eventIndex: number, variant: number, step: number, original?: number) {
     if (state.busy || state.session?.id !== sessionId) return;
     state.busy = true;
     state.tracking++;
     syncControls();
     try {
-      const session = await request(`/api/sessions/${sessionId}/variants`, "PATCH", { eventIndex, variant });
+      const session = await request<ChatSession>(`/api/sessions/${sessionId}/variants`, "PATCH", { eventIndex, variant });
       variantUndo = original ? { sessionId, eventIndex, variant, original } : null;
       state.session = session;
       renderMessages(eventIndex);
@@ -697,68 +1186,68 @@ export function mountChatRenderer(deps) {
       if (selected && state.view === "chat") $("action-announcement").textContent = selected.ariaLabel;
       renderModel();
       renderBranchOrigin();
-      if (original) $("dialog").addEventListener("close", () => responseNode(eventIndex)?.querySelector("[data-variant-undo]")?.focus({ preventScroll: true }), { once: true });
+      if (original) $("dialog").addEventListener("close", () => responseNode(eventIndex)?.querySelector<HTMLElement>("[data-variant-undo]")?.focus({ preventScroll: true }), { once: true });
     } catch (error) {
       if (original) throw error;
-      notice(error.message);
+      notice((error as Error).message);
     } finally {
       state.busy = false;
       syncControls();
       const node = responseNode(eventIndex);
-      const control = node?.querySelector(`[data-variant-step="${step}"]:enabled`) ??
-        node?.querySelector("[data-variant-step]:enabled") ?? node;
+      const control = node?.querySelector<HTMLElement>(`[data-variant-step="${step}"]:enabled`) ??
+        node?.querySelector<HTMLElement>("[data-variant-step]:enabled") ?? node;
       control?.focus({ preventScroll: true });
     }
   }
 
-  function reasoningState(details) {
+  function reasoningState(details?: HTMLDetailsElement | null): ReasoningState | null | undefined {
     return details && {
-      open: details.open, visible: details.open && details.closest(".tool-group")?.open, top: details.lastElementChild.scrollTop,
+      open: details.open, visible: details.open && details.closest<HTMLDetailsElement>(".tool-group")?.open, top: details.lastElementChild!.scrollTop,
       focused: details.firstElementChild === document.activeElement,
     };
   }
 
-  function restoreReasoning(details, state) {
+  function restoreReasoning(details?: HTMLDetailsElement | null, state?: ReasoningState | null) {
     if (details && state) {
       details.open = state.open;
-      const group = details.closest(".tool-group");
+      const group = details.closest<HTMLDetailsElement>(".tool-group");
       if (state.visible && group) group.open = true;
-      details.lastElementChild.scrollTop = state.top;
-      if (state.focused) details.firstElementChild.focus({ preventScroll: true });
+      details.lastElementChild!.scrollTop = state.top;
+      if (state.focused) (details.firstElementChild as HTMLElement).focus({ preventScroll: true });
     }
   }
 
   // Reasoning joins the activity above its response, so steps that only think and
   // call tools share one disclosure. Returns that activity, if the response has reasoning.
-  function placeResponse(block, node, pending) {
-    const details = node?.querySelector(":scope > .reasoning");
-    let group;
+  function placeResponse(block: HTMLElement, node: HTMLElement | null, pending?: PendingResponse) {
+    const details = node?.querySelector<HTMLDetailsElement>(":scope > .reasoning");
+    let group: HTMLDetailsElement | null | undefined;
     if (details) {
-      if (node.dataset.reasoningKey) details.dataset.responseKey = node.dataset.reasoningKey;
+      if (node!.dataset.reasoningKey) details.dataset.responseKey = node!.dataset.reasoningKey;
       if (pending?.details?.isConnected) {
         pending.details.replaceWith(details);
-        group = details.closest(".tool-group");
+        group = details.closest<HTMLDetailsElement>(".tool-group");
       } else appendReasoning(group = openActivity(block, el, icon, pending?.node), details);
     } else pending?.details?.remove();
     const visible = node?.childElementCount;
     if (pending) {
-      if (visible) pending.node.replaceWith(node);
+      if (visible) pending.node.replaceWith(node!);
       else pending.node.remove();
-    } else if (visible) block.append(node);
+    } else if (visible) block.append(node!);
     return group;
   }
 
-  function turnNotice(state, message) {
+  function turnNotice(state: string, message: string) {
     const node = el("p", undefined, "turn-notice");
     node.dataset.state = state;
     node.append(icon("warning"), message);
     return node;
   }
 
-  function recoveryNotice(status, message, error) {
+  function recoveryNotice(status: string, message: string, error?: string) {
     const node = turnNotice(status, message);
     const sessionId = state.session?.id;
-    function action(label, callback) {
+    function action(label: string, callback: () => void) {
       const control = button(label, () => {
         if (!state.busy && state.session?.id === sessionId) callback();
       }, "quiet-button");
@@ -777,36 +1266,36 @@ export function mountChatRenderer(deps) {
     return node;
   }
 
-  function storageNotice(item) {
+  function storageNotice(item: Pick<TimelineItem, "content" | "reasoning">) {
     const limited = [item.content, item.reasoning].some((value) =>
-      /\[(?:(?:response|reasoning|tool output) truncated to fit the session event limit|reasoning omitted: session size limit)\]$/.test(value));
+      /\[(?:(?:response|reasoning|tool output) truncated to fit the session event limit|reasoning omitted: session size limit)\]$/.test(value!));
     return limited ? turnNotice("truncated", "The saved copy is incomplete because it reached the session size limit.") : null;
   }
 
   // Vendor transcripts store one text summary per run. Keep the richer rows
   // already on screen when that same saved event is rendered after a run.
-  function activityKey(item) {
+  function activityKey(item: Pick<TimelineItem, "id" | "timestamp">) {
     return JSON.stringify([item.id, item.timestamp]);
   }
 
-  function runtimeActivity(item, activity) {
+  function runtimeActivity(item: TimelineItem, activity?: ConversationActivity) {
     const tool = toolActivity({ id: item.id, name: runtimeNames[item.runtime ?? activeRuntime()] + " activity" }, activity);
     if (!item.display) tool.row.dataset.recorded = "";
     if (item.display) tool.update(item.display, item.content);
     else tool.set(item.runtimeInterrupted ? "Interrupted" : "Recorded", item.content);
     const warning = storageNotice(item);
-    if (warning) tool.row.firstElementChild.append(warning);
+    if (warning) tool.row.firstElementChild!.append(warning);
     return tool.row;
   }
 
-  function appendSavedActivities(item, block, turn, activity) {
+  function appendSavedActivities(item: SavedActivitiesItem, block: HTMLElement, turn: Turn, activity?: ConversationActivity) {
     // Saved runtime output has no per-output IDs or unambiguous delimiters.
     // Share one log across the rows, without guessing which lines belong to whom.
     const log = el("details", undefined, "tool-log");
     const pre = ansiOutput(item.content ?? "", el);
     log.append(el("summary", "Saved run output"), codeWindow(pre.textContent, "log", false, pre));
-    let group;
-    const helpers = new Set();
+    let group: HTMLDetailsElement | undefined;
+    const helpers = new Set<string>();
     for (const { id, display } of item.activities) {
       if (display.subagent) {
         const helperId = display.subagent.id || id;
@@ -817,17 +1306,17 @@ export function mountChatRenderer(deps) {
       tool.update(display);
       if (activityStatus(display) === "running") tool.set("Interrupted");
       if (item.content) {
-        const output = tool.row.querySelector(".tool-output");
-        if (item.activities.length === 1) output.append(log.lastElementChild);
+        const output = tool.row.querySelector(".tool-output")!;
+        if (item.activities.length === 1) output.append(log.lastElementChild!);
         else output.append(button("View saved run output", () => {
           log.open = true;
-          log.firstElementChild.focus();
+          (log.firstElementChild as HTMLElement).focus();
         }, "quiet-button"));
       }
       group = appendActivity(block, tool.row, el, icon);
       includePlugin(turn, { id, display }, group);
     }
-    if (item.content && item.activities.length > 1) group.append(log);
+    if (item.content && item.activities.length > 1) group!.append(log);
     const warning = storageNotice(item);
     if (warning) block.append(warning);
     return group;
@@ -835,10 +1324,10 @@ export function mountChatRenderer(deps) {
 
   // Cache only the rendered message body. Surrounding controls, permissions,
   // attachment links and activity groups are derived from the latest session.
-  const messageBodies = new WeakMap();
+  const messageBodies = new WeakMap<Element, MessageBody>();
   // `final` marks the answer that ends a run. Only that one gets a footer: text
   // followed by tool calls, and text of a run that still works, stays plain.
-  function messageNode(item, session = state.session, { completed = false, final = false, previous } = {}) {
+  function messageNode(item: TimelineItem, session = state.session, { completed = false, final = false, previous }: MessageNodeOptions = {}) {
     const isAssistant = item.role === "assistant";
     // Some models send only line breaks before a tool call.
     const hasBody = Boolean(isAssistant ? item.content?.trim() : item.content);
@@ -852,7 +1341,7 @@ export function mountChatRenderer(deps) {
     const item0 = el("article", undefined, isAssistant ? "assistant-response" : isHandoff ? "message handoff" : "message user");
     if (isHandoff) {
       const details = el("details");
-      details.append(el("summary", "Conversation hand-off"), markdown(item.content));
+      details.append(el("summary", "Conversation hand-off"), markdown(item.content!));
       item0.append(details);
     } else {
       if (item.guidance?.id) {
@@ -868,7 +1357,7 @@ export function mountChatRenderer(deps) {
       }
       if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
       if (hasBody) {
-        const { text, skills } = isAssistant ? { text: item.content, skills: [] } : splitAttachedSkills(item.content);
+        const { text, skills } = isAssistant ? { text: item.content!, skills: [] } : splitAttachedSkills(item.content);
         const key = Number.isInteger(item.eventIndex)
           ? [session?.id, item.eventIndex, item.role, item.variants?.selected ?? 1].join(":") : null;
         const cached = previous?.get(item.eventIndex);
@@ -894,7 +1383,7 @@ export function mountChatRenderer(deps) {
     const warning = storageNotice(item);
     if (warning) item0.append(warning);
     if (Number.isInteger(item.eventIndex)) {
-      item0.dataset.eventIndex = item.eventIndex;
+      (item0.dataset as WritableDataset).eventIndex = item.eventIndex;
       item0.dataset.reasoningKey = `${item.id ?? item.eventIndex}:${item.variants?.selected ?? 1}`;
       item0.tabIndex = -1;
       const actions = el("footer", undefined, "message-actions");
@@ -905,7 +1394,7 @@ export function mountChatRenderer(deps) {
         if (action === "copy" && (isAssistant || item0.querySelector(":scope > .standalone-code"))) continue;
         actions.append(actionButton(action, sessionId, item));
       }
-      if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
+      if ((item.variants?.count as number) > 1) actions.append(responseNavigation(sessionId, item as VariantItem));
       if (hasBody) {
         actions.append(actionButton("quote", sessionId, item));
         // Panel controls copy a fragment. The footer always copies the original response.
@@ -913,8 +1402,8 @@ export function mountChatRenderer(deps) {
       }
       if (item.role === "user" && item.actions?.includes("edit")) actions.append(actionButton("revert", sessionId, item));
       if (!item.toolCalls?.length) {
-        for (const action of ["regenerate", "fork"]) {
-          if (!item.actions?.includes(action) || (action === "regenerate" && !runtimeInfo().features.regenerate)) continue;
+        for (const action of ["regenerate", "fork"] as const) {
+          if (!item.actions?.includes(action) || (action === "regenerate" && !runtimeInfo()!.features.regenerate)) continue;
           const control = actionButton(action, sessionId, item);
           if (completed) {
             actions.classList.add("run-actions");
@@ -931,29 +1420,29 @@ export function mountChatRenderer(deps) {
     return item0;
   }
 
-  function transcript(events = []) {
-    return events.filter((event) => ["assistant", "user", "tool"].includes(event.role));
+  function transcript(events: readonly ChatEvent[] = []) {
+    return events.filter((event) => ["assistant", "user", "tool"].includes(event.role!));
   }
 
-  function timelineFallback(events = []) {
-    const items = [];
+  function timelineFallback(events: readonly ChatEvent[] = []) {
+    const items: TimelineItem[] = [];
     let hasUser = false;
     for (const [eventIndex, event] of events.entries()) {
-      if (event.reverted || !["user", "assistant", "tool"].includes(event.role)) continue;
-      const actions = [];
+      if (event.reverted || !["user", "assistant", "tool"].includes(event.role!)) continue;
+      const actions: TimelineAction[] = [];
       if (event.content) actions.push("copy");
       if (event.role === "user") { actions.push("edit"); hasUser = true; }
       actions.push("fork");
       if (event.role === "assistant" && hasUser) actions.push("regenerate");
       items.push({ ...event, eventIndex, actions, toolCalls: event.toolCalls ?? event.tool_calls,
-        toolCallId: event.toolCallId ?? event.tool_call_id });
+        toolCallId: event.toolCallId ?? event.tool_call_id } as TimelineItem);
     }
     return items;
   }
 
-  function savedModels(events = []) {
-    const models = new Map();
-    let last;
+  function savedModels(events: readonly ChatEvent[] = []) {
+    const models = new Map<number, string>();
+    let last: number | undefined;
     for (const [index, event] of events.entries()) {
       if (event.responseVariant || event.variantSelection) continue;
       if (event.role === "user") last = undefined;
@@ -974,8 +1463,8 @@ export function mountChatRenderer(deps) {
     return models;
   }
 
-  function chatView(messages, status, timing, approval) {
-    const view = { messages, status, timing, approval, activity: conversationActivity(), approvals: new Map(), steer: false };
+  function chatView(messages: HTMLElement, status: HTMLElement, timing: HTMLElement, approval: HTMLElement) {
+    const view = { messages, status, timing, approval, activity: conversationActivity(), approvals: new Map(), steer: false } as ConversationView;
     view.turns = conversationTurns(messages, el, assistantHeading);
     view.guidance = guidanceQueue({ $, el, button, state, request, syncDraft, cards: guidanceCards,
       snapshotPrompt, restorePrompt, contextFiles, discardUnusedPastes,
@@ -989,13 +1478,13 @@ export function mountChatRenderer(deps) {
     return view;
   }
 
-  function queuedFor(session) {
+  function queuedFor(session?: string) {
     return [...guidanceCards.values()].filter(card => card.afterRun && card.session === session && card.status === "queued")
       .sort((left, right) => (left.order ?? Infinity) - (right.order ?? Infinity));
   }
 
-  let draggedCard;
-  function reorderQueue(card, other, after) {
+  let draggedCard: GuidanceCard | undefined;
+  function reorderQueue(card: GuidanceCard, other: GuidanceCard, after: boolean) {
     const queue = queuedFor(card.session).filter(item => item !== card);
     queue.splice(queue.indexOf(other) + (after ? 1 : 0), 0, card);
     queue.forEach((item, index) => { item.order = index; });
@@ -1004,9 +1493,9 @@ export function mountChatRenderer(deps) {
     refreshQueueRail();
   }
 
-  function queueControls(card) {
+  function queueControls(card: GuidanceCard): QueueControls {
     const controls = el("span", undefined, "queue-controls");
-    function move(delta, control, opposite) {
+    function move(delta: number, control: HTMLButtonElement, opposite: HTMLButtonElement) {
       const queue = queuedFor(card.session);
       const other = queue[queue.indexOf(card) + delta];
       if (!other) return;
@@ -1021,9 +1510,9 @@ export function mountChatRenderer(deps) {
     grip.draggable = true;
     grip.ondragstart = event => {
       draggedCard = card;
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", card.text);
-      event.dataTransfer.setDragImage(card.node, 0, 0);
+      event.dataTransfer!.effectAllowed = "move";
+      event.dataTransfer!.setData("text/plain", card.text);
+      event.dataTransfer!.setDragImage(card.node, 0, 0);
     };
     grip.ondragend = () => { draggedCard = undefined; };
     card.node.ondragover = event => {
@@ -1044,7 +1533,7 @@ export function mountChatRenderer(deps) {
         notice("Draft stashed · Open History to restore it.", "info");
       }
       deps.followUps.commitFollowUp(card.id);
-      restorePrompt(card.draft);
+      restorePrompt(card.draft!);
     });
     const up = button("↑", () => move(-1, up, down));
     up.ariaLabel = "Move up";
@@ -1078,9 +1567,9 @@ export function mountChatRenderer(deps) {
 
   // Announce milestones only. Timers, token deltas and background conversations
   // must never turn the transcript into a stream of screen-reader announcements.
-  let announcementTimer;
+  let announcementTimer: ReturnType<typeof setTimeout> | undefined;
   let lastAnnouncement = -Infinity;
-  function announceResponse(view, message, approval = false) {
+  function announceResponse(view: ConversationView, message: string, approval = false) {
     if (view !== deps.currentView || state.view !== "chat") return;
     clearTimeout(announcementTimer);
     const publish = () => {
@@ -1094,27 +1583,27 @@ export function mountChatRenderer(deps) {
     else publish();
   }
 
-  function runNotice(view, text) {
+  function runNotice(view: ConversationView, text: string) {
     view.error = text;
     if (view === deps.currentView) notice(text);
   }
 
   function newConversationView() {
     const { messages, status, timing, approval } = deps.currentView;
-    return chatView(messages.cloneNode(false), status.cloneNode(false), timing.cloneNode(false), approval.cloneNode(false));
+    return chatView(messages.cloneNode(false) as HTMLElement, status.cloneNode(false) as HTMLElement, timing.cloneNode(false) as HTMLElement, approval.cloneNode(false) as HTMLElement);
   }
 
-  function restoreTerminalState(view, session) {
+  function restoreTerminalState(view: ConversationView, session?: ChatSession | null) {
     const last = session?.events?.slice(segmentStart()).findLast(event => event.runtimeState);
     if (last?.stopReason === "paused") view.paused = { turns: last.turns, skippedToolCalls: 0 };
     view.loopGuard = last?.stopReason === "loop-guard";
     if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, activeRuntime());
   }
 
-  function mountConversation(session) {
+  function mountConversation(session?: ChatSession | null) {
     const live = runFor(session?.id);
     const old = deps.currentView;
-    const focusedAction = old.messages.querySelector(".send-failure button:focus");
+    const focusedAction = old.messages.querySelector<HTMLElement>(".send-failure button:focus");
     if (old.sessionId) {
       const auto = $("run-auto").value;
       if (auto) autoDrafts.set(old.sessionId, auto);
@@ -1180,7 +1669,7 @@ export function mountChatRenderer(deps) {
     syncJump();
   }
 
-  function runtimeDivider(item, label, settings) {
+  function runtimeDivider(item: Pick<TimelineItem, "runtime" | "content">, label: string, settings: DividerSettings) {
     const model = settings.runtimeSelection ?? settings.runtimeConfiguration ?? settings.model;
     const divider = el("details", undefined, "runtime-divider");
     const summary = el("summary");
@@ -1190,35 +1679,35 @@ export function mountChatRenderer(deps) {
     return divider;
   }
 
-  function renderMessages(anchorIndex, activeReasoning, stopped = false) {
+  function renderMessages(anchorIndex?: number, activeReasoning?: ReasoningState | null, stopped = false) {
     const scroll = $("scroll");
     const scrollTop = scroll.scrollTop;
     const anchor = anchorIndex === undefined ? undefined : responseNode(anchorIndex);
     const position = anchor?.getBoundingClientRect().top;
-    const open = new Map(Array.from($("messages").querySelectorAll("[data-response-key]"), details =>
+    const open = new Map(Array.from($("messages").querySelectorAll<HTMLDetailsElement>("[data-response-key]"), (details): Keyed<ReasoningState | null | undefined> =>
       [details.dataset.responseKey, reasoningState(details)]));
-    const rawMessages = new Map(Array.from($("messages").querySelectorAll("[data-reasoning-key]"),
-      node => [node.dataset.reasoningKey, rawCardIndexes(node)]));
+    const rawMessages = new Map(Array.from($("messages").querySelectorAll<HTMLElement>("[data-reasoning-key]"),
+      (node): Keyed<number[]> => [node.dataset.reasoningKey, rawCardIndexes(node)]));
     const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
     const models = savedModels(state.session?.events ?? []);
     deps.currentView.activity = conversationActivity(state.session?.activity);
-    const reviews = new Map();
+    const reviews = new Map<Turn, TurnReview>();
     const restoreActivity = activityDisclosures($("messages"));
-    const activities = new Map();
-    for (const row of $("messages").querySelectorAll("[data-activity-key]")) {
-      const key = row.dataset.activityKey;
+    const activities = new Map<string, HTMLDetailsElement[]>();
+    for (const row of $("messages").querySelectorAll<HTMLDetailsElement>("[data-activity-key]")) {
+      const key = row.dataset.activityKey!;
       if (!activities.has(key)) activities.set(key, []);
-      activities.get(key).push(row);
+      activities.get(key)!.push(row);
     }
     const optimistic = deps.currentView.messages.querySelector(":scope > .optimistic");
-    const previous = new Map();
-    for (const article of deps.currentView.messages.querySelectorAll("article[data-event-index]")) {
+    const previous = new Map<number, MessageBody>();
+    for (const article of deps.currentView.messages.querySelectorAll<HTMLElement>("article[data-event-index]")) {
       const body = messageBodies.get(article);
       if (body) previous.set(Number(article.dataset.eventIndex), body);
     }
-    const focusedAction = deps.currentView.messages.contains(document.activeElement) ? document.activeElement : null;
-    const owner = focusedAction?.closest("[data-event-index]");
-    const focusIndex = owner && [...owner.querySelectorAll("button, a, summary, [tabindex]")].indexOf(focusedAction);
+    const focusedAction = deps.currentView.messages.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+    const owner = focusedAction?.closest<HTMLElement>("[data-event-index]");
+    const focusIndex = owner && [...owner.querySelectorAll("button, a, summary, [tabindex]")].indexOf(focusedAction!);
     const runtime = activeRuntime();
     const kept = retainedTurns(deps.currentView.sealed, deps.currentView.messages, timeline, models, runtime);
     deps.turns.reset(kept);
@@ -1229,14 +1718,14 @@ export function mountChatRenderer(deps) {
     let first = resume;
     deps.guidance.reconcile(timeline);
     deps.guidance.show();
-    const openTools = new Map();
-    let previousTimestamp;
+    const openTools = new Map<string | undefined, ToolRow>();
+    let previousTimestamp: string | undefined;
     let previousIndex = 0;
     // The end of a run between two messages means idle time, not work.
-    const spent = item => state.session.events?.slice(previousIndex + 1, item.eventIndex)
+    const spent = (item: TimelineItem) => state.session!.events?.slice(previousIndex + 1, item.eventIndex)
       .some(event => event.runtimeState && event.runtimeState !== "running") ? NaN
-      : Date.parse(item.timestamp) - Date.parse(previousTimestamp);
-    const startsRun = item => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id && !item.background);
+      : Date.parse(item.timestamp) - Date.parse(previousTimestamp!);
+    const startsRun = (item: TimelineItem) => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id && !item.background);
     let runStart = 0;
     for (let index = resume; index < timeline.length; index++) {
       const item = timeline[index];
@@ -1251,7 +1740,7 @@ export function mountChatRenderer(deps) {
         for (const tool of openTools.values()) tool.set("Interrupted");
         openTools.clear();
         previousTimestamp = undefined;
-        const segment = state.session.runtimeSegments.find(({ startEventIndex }) => startEventIndex === item.eventIndex);
+        const segment = state.session!.runtimeSegments.find(({ startEventIndex }) => startEventIndex === item.eventIndex)!;
         deps.turns.divider(runtimeDivider(item, segment.label, segment.settings));
         continue;
       }
@@ -1264,26 +1753,26 @@ export function mountChatRenderer(deps) {
       }
       const turn = deps.turns.resolve(item.turnId);
       const block = deps.turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
-      const review = reviews.get(turn) ?? { changes: [], eventIndex: item.eventIndex };
+      const review: TurnReview = reviews.get(turn) ?? { changes: [], eventIndex: item.eventIndex };
       reviews.set(turn, review);
       review.section = turn.section;
       review.end = Date.parse(item.timestamp);
       if (item.changes) review.changes.push(item.changes);
       const step = spent(item);
       if (item.role === "tool") {
-        const tracked = group => { addActivityTime(group, step); return group; };
+        const tracked = (group: HTMLDetailsElement) => { addActivityTime(group, step); return group; };
         if (item.activities?.length || (item.runtime ?? activeRuntime()) !== "penguin") {
           const rows = activities.get(activityKey(item));
           if (rows && !item.display) {
             for (const row of rows) {
               const group = appendActivity(block, row, el, icon);
-              if (pluginUses.has(row)) includePlugin(turn, pluginUses.get(row), group);
+              if (pluginUses.has(row)) includePlugin(turn, pluginUses.get(row)!, group);
             }
             tracked(openActivity(block, el, icon));
             const warning = storageNotice(item);
             if (warning) block.append(warning);
           } else if (item.activities?.length) {
-            tracked(appendSavedActivities(item, block, turn));
+            tracked(appendSavedActivities(item as SavedActivitiesItem, block, turn)!);
           } else includePlugin(turn, { id: item.id, display: item.display }, tracked(appendActivity(block, runtimeActivity(item), el, icon)));
           if (item.timestamp) previousTimestamp = item.timestamp;
           previousIndex = item.eventIndex;
@@ -1294,8 +1783,8 @@ export function mountChatRenderer(deps) {
           tool = toolActivity({ id: item.toolCallId, name: item.name ?? item.display?.title });
           appendActivity(block, tool.row, el, icon);
         }
-        includePlugin(turn, { ...tool.call, id: item.toolCallId, display: item.display }, tool.row.closest(".tool-group"));
-        const group = tool.row.closest(".tool-group");
+        includePlugin(turn, { ...tool.call, id: item.toolCallId, display: item.display }, tool.row.closest(".tool-group")!);
+        const group = tool.row.closest<HTMLDetailsElement>(".tool-group");
         finishTool(tool, item.content, item.changes, item.display);
         if (group) tracked(group);
         const warning = storageNotice(item);
@@ -1309,7 +1798,7 @@ export function mountChatRenderer(deps) {
         const next = timeline[nextIndex];
         const boundary = next ? startsRun(next)
           : !stopped && !deps.currentView.limit && (!deps.currentView.running || deps.currentView.completed);
-        const terminal = boundary && state.session.events?.slice(runStart, next?.eventIndex)
+        const terminal = boundary && state.session!.events?.slice(runStart, next?.eventIndex)
           .findLast(event => event.runtimeState)?.runtimeState;
         const completed = boundary && item.content?.trim() && !item.toolCalls?.length && !item.runtimeInterrupted &&
           (!terminal || terminal === "completed");
@@ -1326,12 +1815,12 @@ export function mountChatRenderer(deps) {
         const group = placeResponse(block, node);
         // A response with text also spent its step writing. That share is unknown.
         if (group && !item.content?.trim()) addActivityTime(group, step);
-        if (item.timestamp && previousTimestamp && !turn.header.querySelector(".response-duration")) {
+        if (item.timestamp && previousTimestamp && !turn.header!.querySelector(".response-duration")) {
           const elapsed = Date.parse(item.timestamp) - Date.parse(previousTimestamp);
           if (Number.isFinite(elapsed) && elapsed >= 0) {
             const label = el("small", formatDuration(elapsed), "response-duration");
             label.title = "Time since the previous message in this chat";
-            turn.header.append(label);
+            turn.header!.append(label);
           }
         }
         for (const call of item.toolCalls ?? []) {
@@ -1360,13 +1849,13 @@ export function mountChatRenderer(deps) {
     const reattached = deps.currentView.restored && deps.currentView.running && !deps.currentView.finished;
     for (const tool of openTools.values()) {
       tool.set(reattached ? "Running" : stopped ? "Stopped" : "Interrupted");
-      const elapsed = tool.row.querySelector(".tool-elapsed");
-      if (reattached && Number.isFinite(tool.proposedAt)) elapsed.dataset.startedAt = tool.proposedAt - deps.clockOffset;
+      const elapsed = tool.row.querySelector<HTMLElement>(".tool-elapsed")!;
+      if (reattached && Number.isFinite(tool.proposedAt)) (elapsed.dataset as WritableDataset).startedAt = tool.proposedAt! - deps.clockOffset;
     }
-    const latestBlock = $("messages").querySelector(":scope > .chat-turn:last-of-type > .message.assistant");
-    if (reattached && latestBlock?.lastElementChild.matches(".tool-group, .plugin-inclusions, .document-cards")) {
+    const latestBlock = $("messages").querySelector<HTMLElement>(":scope > .chat-turn:last-of-type > .message.assistant");
+    if (reattached && latestBlock?.lastElementChild!.matches(".tool-group, .plugin-inclusions, .document-cards")) {
       const group = openActivity(latestBlock, el, icon);
-      const since = Date.parse(previousTimestamp) - deps.clockOffset;
+      const since = Date.parse(previousTimestamp!) - deps.clockOffset;
       startActivity(group, "", Number.isFinite(since) ? since - (elapsedTime(group) ?? 0) : undefined);
     }
     const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
@@ -1380,23 +1869,23 @@ export function mountChatRenderer(deps) {
       : terminal === "running" ? "Interrupted" : formatModelName(terminal);
     setEmpty(!$("messages").childElementCount);
     turnRail.sync();
-    for (const details of $("messages").querySelectorAll("[data-response-key]")) {
+    for (const details of $("messages").querySelectorAll<HTMLDetailsElement>("[data-response-key]")) {
       restoreReasoning(details, open.get(details.dataset.responseKey));
     }
-    for (const node of $("messages").querySelectorAll("[data-reasoning-key]")) {
+    for (const node of $("messages").querySelectorAll<HTMLElement>("[data-reasoning-key]")) {
       restoreRawCards(node, rawMessages.get(node.dataset.reasoningKey));
     }
     if (anchorIndex !== undefined) {
       const current = responseNode(anchorIndex);
       if (current) {
-        restoreReasoning($("messages").querySelector(`[data-response-key="${CSS.escape(current.dataset.reasoningKey)}"]`), activeReasoning);
+        restoreReasoning($("messages").querySelector<HTMLDetailsElement>(`[data-response-key="${CSS.escape(current.dataset.reasoningKey!)}"]`), activeReasoning);
       }
       if (current && position !== undefined) scroll.scrollTop += current.getBoundingClientRect().top - position;
       else scroll.scrollTop = scrollTop;
     }
     if (focusedAction && document.activeElement === document.body) {
       const replacement = owner && responseNode(owner.dataset.eventIndex);
-      const candidate = replacement?.querySelectorAll("button, a, summary, [tabindex]")[focusIndex];
+      const candidate = replacement?.querySelectorAll<HTMLElement>("button, a, summary, [tabindex]")[focusIndex!];
       const same = candidate && candidate.tagName === focusedAction.tagName &&
         candidate.getAttribute("aria-label") === focusedAction.getAttribute("aria-label") &&
         candidate.dataset.messageAction === focusedAction.dataset.messageAction &&
