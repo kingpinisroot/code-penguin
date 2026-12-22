@@ -5,9 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  createRunOrchestrator, handleOrchestratorMcpRequest, insideDelegate, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
+  createRunOrchestrator, handleOrchestratorMcpRequest, insideDelegate, ORCHESTRATOR_LIMITS, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_TOOL_NAMES, parseDelegateArgs, policySecurity,
 } from "../../src/desktop/orchestrator.ts";
+import { OPENCODE_MODEL_PROBE } from "../../src/runtime/opencode.ts";
+import { CLAUDE_MODEL_PROBE } from "../../src/runtime/claude.ts";
+import { ANTIGRAVITY_MODEL_PROBE } from "../../src/runtime/antigravity.ts";
 import { DEFAULT_AGENT } from "../../src/runtime/settings.ts";
 import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
 import { ORCHESTRATOR_HINT, SHELL_TOOL_SPEC } from "../../src/runtime/orchestrator-tools.ts";
@@ -844,4 +847,15 @@ test("the loopback MCP endpoint serves the run's desktop tools beside delegation
   const refused = await plainRpc("tools/call", { name: "proposeMemory", arguments: {} });
   assert.equal(refused.body.error.code, -32602);
   assert.match(refused.body.error.message, /Unknown tool/);
+});
+
+test("orchestrator catalog timeout covers external runtime model probe limits", () => {
+  assert.ok(
+    ORCHESTRATOR_LIMITS.catalogTimeoutMs >= Math.max(
+      OPENCODE_MODEL_PROBE.timeoutMs,
+      CLAUDE_MODEL_PROBE.timeoutMs,
+      ANTIGRAVITY_MODEL_PROBE.timeoutMs,
+    ),
+    `catalogTimeoutMs (${ORCHESTRATOR_LIMITS.catalogTimeoutMs}) is shorter than a runtime model probe`,
+  );
 });
