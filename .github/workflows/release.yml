@@ -24,6 +24,13 @@ jobs:
           version=$(node -p "require('./package.json').version")
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$GITHUB_REF_NAME" = "v$version"
+      - name: Enable the Bubblewrap sandbox for the tests
+        # Ubuntu 24.04 blocks unprivileged user namespaces, which Bubblewrap needs.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / true
       - run: npm ci
       - run: npm run typecheck
       - run: npm test -- --test-reporter=dot
