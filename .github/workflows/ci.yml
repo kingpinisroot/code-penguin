@@ -110,6 +110,15 @@ jobs:
           fi
           "$browser" --version
           echo "PENGUIN_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
+      - name: Enable the Bubblewrap sandbox for the tests
+        # Ubuntu 24.04 blocks unprivileged user namespaces, which Bubblewrap needs.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --ro-bind / / true
       - run: npm ci
       - run: npm run build
       - name: Run the browser tests one file at a time

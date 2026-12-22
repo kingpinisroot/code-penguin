@@ -598,7 +598,7 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   await until('q("#draft-count").textContent==="3" && card("Old")');
   assert.ok(await evaluate('!q("#draft-body details")'), "Accepted and Dismissed stay hidden until they hold a draft");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.id)'),
-    ["tab-files", "tab-diffs", "tab-review", "tab-details", "tab-drafts", "tab-artifacts", "tab-browser", "tab-sidechat"]);
+    ["tab-files", "tab-terminal", "tab-diffs", "tab-review", "tab-details", "tab-drafts", "tab-artifacts", "tab-browser", "tab-sidechat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]:not([hidden])")].map(tab=>tab.id)'),
     ["tab-details", "tab-drafts", "tab-artifacts"]);
   assert.ok(await evaluate('card("Old").querySelector(".primary").disabled && card("Old").innerText.includes("previous folder")'));
