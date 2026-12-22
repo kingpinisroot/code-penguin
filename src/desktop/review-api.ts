@@ -37,7 +37,8 @@ export interface ReviewRouteContext {
   /** Effective project of a chat (saved or historical). */
   projectOf(session: Session): string;
   /** Workspace, deny list and reviewer sandbox for a project (404 for unknown projects). */
-  reviewScope(projectId: string | null): Promise<ReviewScope>;
+  /** The project's scope, or the chat's worktree when `sessionId` names a worktree chat. */
+  reviewScope(projectId: string | null, sessionId?: string): Promise<ReviewScope>;
   /**
    * The chat's own model: its saved selection, or the runtime it uses. A
    * RequestError reaches the client as it is (409 chat_model_required).
@@ -157,7 +158,7 @@ async function listReviews(request: IncomingMessage, response: ServerResponse, u
   if (session && projectParam !== null && sessionProject !== projectParam) {
     throw new RequestError(409, "This chat belongs to another project.", "project_mismatch");
   }
-  const review = await ctx.reviewScope(projectParam ?? sessionProject ?? null);
+  const review = await ctx.reviewScope(projectParam ?? sessionProject ?? null, session?.id);
   const { reviewers, invalid: invalidReviewers } = await discoverReviewers(await reviewerOptions(ctx, review));
   const records = session ? savedReviews(session.events) : [];
   const current = records.length ? await changesetSignature(review.scope).catch(() => null) : null;
@@ -204,7 +205,7 @@ async function runReview(request: IncomingMessage, response: ServerResponse, ctx
   let release: (() => Promise<void>) | undefined;
   try {
     release = await ctx.claimSession(session.id, run.id);
-    const review = await ctx.reviewScope(projectId);
+    const review = await ctx.reviewScope(projectId, session.id);
     const { reviewers, invalid: invalidReviewers } = await discoverReviewers(await reviewerOptions(ctx, review));
     const reviewerId = (input.reviewer as string | undefined) ?? "default";
     const reviewer = reviewers.find(({ id }) => id === reviewerId);

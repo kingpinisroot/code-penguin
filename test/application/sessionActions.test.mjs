@@ -52,7 +52,12 @@ test("undo and redo persist complete conversation turns and keep later settings"
   const markdown = await fs.readFile(exportResult.file, "utf8");
   assert.match(markdown, /Replacement/);
   assert.doesNotMatch(markdown, /Second/);
-  await assert.rejects(execute("sessionExport", "transcript.md"), /EEXIST/);
+  await assert.rejects(execute("sessionExport", "transcript.md"), /already exists/);
+  // A new folder is created, and repeated exports without a name never collide.
+  assert.match((await execute("sessionExport", "exports/chat.md")).file, /exports\/chat\.md$/);
+  const first = await execute("sessionExport", "");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.notEqual((await execute("sessionExport", "")).file, first.file);
   assert.match((await execute("sessionUsage")).message, /3 messages/);
 
   const competingRun = await claimSessionRun(penguinHome, id, "competing");

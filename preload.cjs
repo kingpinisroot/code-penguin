@@ -6,6 +6,8 @@ const plainBounds = (bounds) => bounds === undefined ? undefined
 const fileRequest = (request) => ({
   projectId: typeof request?.projectId === "string" ? request.projectId : "",
   path: typeof request?.path === "string" ? request.path : "",
+  // A worktree chat's files live in its worktree; the server resolves the folder from the chat ID.
+  ...(typeof request?.session === "string" && /^[a-z0-9][a-z0-9-]{0,127}$/i.test(request.session) ? { session: request.session } : {}),
 });
 contextBridge.exposeInMainWorld("penguinDesktop", {
   chooseWorkspace: () => ipcRenderer.invoke("choose-workspace"),

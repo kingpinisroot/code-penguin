@@ -269,3 +269,9 @@ test("allowing one file write or MCP call for the run never allows another file 
   assert.equal(lazy({ Arguments: { title: "a" } }), lazy({ Arguments: { title: "a" } }));
   assert.notEqual(lazy({ Arguments: { title: "a" } }), lazy({ Arguments: { title: "b" } }));
 });
+
+test("push and pull request approvals are never remembered, also as a delegate's request", () => {
+  for (const tool of ["git_push", "git_pull_request", "Codex (delegate): git_push"]) {
+    assert.equal(approvalCacheKey({ tool, args: { remote: "origin" } }), undefined, tool);
+  }
+});

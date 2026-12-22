@@ -31,6 +31,11 @@ export function mountSidechat({ $, el, button, request, markdown, chat, presence
   // can paint the panel. Idle history is reloaded from the server on open.
   const sessions = new Map();
   let current, shown, poll;
+  history.addEventListener("scroll", () => {
+    if (shown && current && history.clientHeight) {
+      current.scroll = history.scrollHeight - history.scrollTop - history.clientHeight < 48 ? undefined : history.scrollTop;
+    }
+  });
   function selected(record) { return shown && current === record; }
   function controls() {
     const record = current;
@@ -100,7 +105,7 @@ export function mountSidechat({ $, el, button, request, markdown, chat, presence
       history.append(empty);
     }
     for (const item of record?.messages ?? []) history.append(message(item));
-    history.scrollTop = history.scrollHeight;
+    history.scrollTop = record?.scroll ?? history.scrollHeight;
     controls();
   }
   function failure(record, cause) {

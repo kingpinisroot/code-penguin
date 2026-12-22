@@ -86,8 +86,15 @@ export function createSessionActions(options: {
       }
       case "sessionExport": {
         const session = await getSession();
-        const file = path.resolve(await workspaceFor(session), args || `penguin-${session.id}.md`);
-        await fs.writeFile(file, exportSessionMarkdown(session), { mode: 0o600, flag: "wx" });
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const file = path.resolve(await workspaceFor(session), args || `penguin-${session.id}-${stamp}.md`);
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        try {
+          await fs.writeFile(file, exportSessionMarkdown(session), { mode: 0o600, flag: "wx" });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`${file} already exists. Choose another file name.`);
+          throw error;
+        }
         return { file, message: `Exported conversation to ${file}` };
       }
       case "agents": {

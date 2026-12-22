@@ -1,6 +1,18 @@
 # Desktop workbench contract
 
-This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions and an embedded browser. There is no terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `electron.mjs` and `preload.cjs`.
+This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions, an embedded browser and an integrated terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts` (facade over `workbench-fs.ts`, `git-read.ts` and `turn-checkpoints.ts`), `src/desktop/workbench-api.ts`, `src/desktop/terminals.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `electron.mjs` (plus `electron/browser-view.mjs`, `electron/ipc.mjs`, `electron/keyring.mjs`, `electron/window.mjs`) and `preload.cjs`.
+
+## Renderer layout
+
+While a chat is open, the renderer sends its ID as `session` on workspace, preview, Git, review, search and event requests (GET query or POST body) and in reveal/open messages. The new-worktree dialog reads the project branch without a session because it always starts from the project checkout. Chat changes restart the watcher. A folder change clears file previews and Git state. A stream closed with `workspace_changed` reconnects and refreshes the selected chat’s folder and branch badge.
+
+Git and Tools occupy one right-hand slot. The header controls share `aria-controls="workbench"`. Only the visible destination is expanded. Git owns `diffs` and `review`. Tools owns `browser`, `sidechat`, `files`, `terminal` and the Context leaves `details`, `drafts` and `artifacts`. The command registry in `commands.js` maps each stable `workbenchTab` route to its destination. Files opened from Git can return to the mounted Git view. Browser activity belongs to Tools.
+
+The version 2 record under `penguin-tabs:<project>` partitions the old pins and recents by destination and remembers each last leaf. A former Details split seeds Context with Chat Details. Widths use `penguin-panel-v2:<project>:Git` and `penguin-panel-v2:<project>:Tools`, falling back to the old project width and then the original global width. Defaults are 480 and 440 px respectively. Only explicit resize edits persist. The dock reserves 480 px for chat and uses a 360–720 px range. At 1024 px and below it becomes a modal drawer, then a sheet at 700 px and below.
+
+Settings temporarily hides the slot, exits browser fullscreen and clears the modal background. The route retains the requested leaf and file. A workspace change discards the suspended selection. On return, restore the requested destination at its normal width. A drawer or sheet traps focus again. Hide the native browser before switching away, cancel pending frames and ignore late visibility responses. Only show it after measuring the visible viewport.
+
+Mod+B outside editing controls toggles the main sidebar on wide screens and operates the temporary navigation below 1280 px. The global `penguin-sidebar-hidden` preference leaves the existing rail choice and sidebar width intact.
 
 Everything here is read-only except the five `POST /api/git/*` write routes under "Git writes". Those change only the index, HEAD, the current branch and its remote branch, and only when the user starts them. No endpoint or bridge method resets, checks out, merges, rebases, force-pushes or writes workspace files. "Viewed" markers in the changeset review are renderer state; the server does not store them.
 
@@ -133,11 +145,41 @@ interface FileResponse {
   eol: "lf" | "crlf" | "mixed" | "none";
   lineCount: number;           // 0 for an empty file; a final newline does not add a line
   content: string;             // full text, never partial
+  hash: string;                // sha256 of the file bytes: a save names the version it was edited from
   limits: { maxBytes: 1048576 };
 }
 ```
 
 The endpoint returns only regular UTF-8 text files of 1 MiB or less. A leading byte-order mark is removed. Use `modifiedAt` and `size` to tell whether a reopened file changed.
+
+### `PUT /api/workspace/file`
+
+The editor's save. The body is `{ projectId?, session?, path, content, baseHash }` and the answer is `{ projectId, path, size, modifiedAt, hash }`.
+- `baseHash` is the `hash` of the version the edit started from. When the file has changed since, the route returns 409 `file_changed` with `details.hash`, the current hash. Send that hash to overwrite on purpose.
+- The file must already exist. It goes through the same checks as reading: inside the workspace, a regular file, not a link, not hard-linked, not protected, at most 1 MiB, UTF-8 text without NUL bytes.
+- The content replaces the file in place, so the file keeps its mode and owner. A byte-order mark that reading removed is not written back. When writing fails, the old content is put back and the route returns 500 `save_failed`. A file that another program replaces during the save also returns `file_changed`.
+- Errors: `invalid_parameter`, `not_found`, `denied`, `outside_workspace`, `not_a_file`, `file_too_large`, `binary_file`, `file_changed`, `save_failed`.
+
+### Terminals: `/api/terminals`
+
+The user's own shell, running in the chat's run folder: its worktree, or the project folder. It is not the agent's shell and not sandboxed, like a terminal in an editor. Code: `src/desktop/terminals.ts`.
+
+| Route | Body | Success |
+| --- | --- | --- |
+| `POST /api/terminals` | `{ projectId?, session?, cols, rows }` | 201 `{ terminal: { id, projectId, sessionId, cwd, shell, title, createdAt, exited } }` |
+| `GET /api/terminals?projectId=` | | `{ terminals }` |
+| `GET /api/terminals/:id/stream` | | NDJSON: `{ type: "replay", data }`, then `output`; it ends with `exit` (`exitCode`, `signal`), `replaced` or `closed` |
+| `POST /api/terminals/:id/input` | `{ data }` (up to 64 KiB) | `{ ok: true }` |
+| `POST /api/terminals/:id/resize` | `{ cols: 2–500, rows: 1–200 }` | `{ ok: true }` |
+| `DELETE /api/terminals/:id` | | `{ closed: true }` |
+
+- **Lifetime.** Up to 8 terminals live as long as the server, so a reload re-attaches. A stream first replays the last 256 KiB. A newer stream replaces the older one, which then receives `replaced`. Closing a terminal sends `closed` to its stream and SIGHUP to the shell's process group, then SIGKILL after 2 s. The hang-up also ends the shell's jobs; one started with `nohup` survives, as in any terminal.
+- **Shell.** The shell is `$SHELL -l`, falling back to `/bin/bash`. `ELECTRON_*`, `PENGUIN_DESKTOP_*` and `NODE_OPTIONS` are removed from its environment, and `TERM=xterm-256color`, `COLORTERM=truecolor` and `TERM_PROGRAM=CodePenguin` are set.
+- **Errors.** `terminal_unavailable` (503) when the native module `node-pty` is missing, `too_many_terminals` (409), `workspace_changed` (409) and `not_found` (404).
+
+### Runtime styles
+
+The CSP allows `<style>` elements only with the nonce that the server creates at each start. `index.html` is served with `<meta name="penguin-style-nonce" content="…">`. CodeMirror receives it through `EditorView.cspNonce`. The renderer sets it on the style elements that xterm creates. There is no `'unsafe-inline'`.
 
 ### `GET /api/workspace/preview?path=<relative-file>`
 
@@ -253,6 +295,7 @@ interface GitDiffResponse {
   additions: number | null;       // null when binary or truncated
   deletions: number | null;
   patch: string;                  // unified diff with "diff --git" headers; "" when nothing differs
+  hash: string;                   // sha256 of patch: hunk staging names the diff it was chosen from
   limits: { maxBytes: 524288 };
 }
 ```
@@ -425,17 +468,28 @@ Additional flags include `-c core.fsmonitor=false`, `core.untrackedCache=false`,
 
 ## Git writes
 
-These routes change the repository. The user starts each one in the workbench; agents keep using their sandboxed shell and cannot call them. Each is a `POST` with a JSON body, the usual `X-Penguin-Token` header and a matching `Origin`. `projectId` in the body picks the project like the query parameter of the read routes, and every success response includes it. Writes to one workspace folder (resolved through symlinks) run one at a time, in order. Closing the request cancels a write that has not finished.
+These routes change the repository. The user starts each one in the workbench; agents cannot call them. Penguin's own agent has the `git_commit`, `git_push` and `git_pull_request` tools instead (see "Agent Git tools" below), and every agent can still use its sandboxed shell. Each is a `POST` with a JSON body, the usual `X-Penguin-Token` header and a matching `Origin`. `projectId` in the body picks the project like the query parameter of the read routes, and every success response includes it. Writes to one workspace folder (resolved through symlinks) run one at a time, in order. Closing the request cancels a write that has not finished.
 
 | Route | Body | Success |
 | --- | --- | --- |
 | `/api/git/stage` | `{ paths: string[] }` | `{ staged: string[] }` |
 | `/api/git/unstage` | `{ paths: string[] }` | `{ unstaged: string[] }` |
+| `/api/git/stage-hunks` | `{ path, staged: boolean, diffHash, hunks: [{ index, lines? }] }` | `{ path, staged, diff }` |
 | `/api/git/commit` | `{ message: string }` | `{ commit: { sha, shortSha, subject, branch } }` |
-| `/api/git/push` | `{ confirm?: true, sha? }` | `{ preview }`, or with `confirm`: `{ pushed: boolean, preview }` |
-| `/api/git/pull-request` | `{ title?, body?, base?, confirm?: true, sha? }` | `{ preview }`, or with `confirm`: `{ created, via, url, existing?, preview }` |
+| `/api/git/push` | `{ confirm?: true, sha?, remote?, remoteBranch? }` | `{ preview }`, or with `confirm`: `{ pushed: boolean, preview }` |
+| `/api/git/pull-request` | `{ title?, body?, base?, confirm?: true, sha?, via? }` | `{ preview }`, or with `confirm`: `{ created, via, url, existing?, preview }` |
 
 **Paths.** Workspace-relative, deduplicated, at most 500. They go through the same validation as the read routes: `.git` internals and protected paths return `denied`, `..` returns `outside_workspace`. Stage runs `git add -A`, so it also records deletions. A folder stages everything below it; if that includes a protected file, the protected files are unstaged again and the call returns `denied` with `details.paths`. Unstage runs `git restore --staged`, or removes the index entry before the first commit.
+
+**Hunks.** `staged: false` stages the chosen parts of the unstaged diff. `staged: true` unstages them from the staged diff.
+- `diffHash` is the `hash` of the `/api/git/diff` answer they were chosen from. When the diff has changed since, the route returns `diff_changed`.
+- `index` is the 0-based hunk number in that patch.
+- `lines` optionally chooses single lines. They are numbered from 0 within the hunk, counting only `+` and `-` lines. An unchosen line keeps its current state.
+- The server builds the patch from Git's own diff of the file; requests never carry patch text. It applies the patch to the index only, with `git apply --cached --recount` after `--check`, so the working tree never changes.
+- The answer's `diff` is the fresh `/api/git/diff` answer of the same side.
+- Binary files (`binary_file`), cut-off diffs (`truncated_diff`) and renamed files (`patch_failed`) are staged as a whole.
+- Choosing single lines is refused with `patch_failed` for a deleted file, for a new file when unstaging, and for a hunk at a file end without a final newline. Stage those as a whole.
+- A partial patch leaves out mode changes (`old mode`/`new mode`), so the file's mode changes only when it is staged as a whole.
 
 **Commit.** Commits what is staged with the message as written, minus leading and trailing whitespace (up to 10,000 characters; `#` lines are kept). Hooks run.
 
@@ -469,6 +523,10 @@ Same body as the read routes. `details.output` is a redacted tail of Git's or `g
 | `push_first` | 409 | The branch has unpushed commits or no upstream |
 | `pr_failed` | 502 | `gh pr create` failed |
 | `gh_unavailable` | 503 | `gh` disappeared while creating the pull request |
+| `diff_changed` | 409 | Hunk staging: the file's diff changed since it was shown; reload it |
+| `truncated_diff` | 409 | Hunk staging: the diff was cut off; stage the whole file |
+| `patch_failed` | 409 | Hunk staging: Git could not apply the chosen lines, or the file must be staged as a whole |
+| `hidden_staged_files` | 409 | Agent commit: protected files or files outside the project are staged |
 
 `invalid_parameter` (`paths`, `message`, `title`, `body`, `base`), `denied`, `outside_workspace`, `not_a_git_repository`, `git_unavailable`, `git_timeout` and `git_failed` keep their meanings. Stage, unstage, commit, push and `gh pr create` time out after 120 s; the checks around them after 15 to 30 s.
 
@@ -482,6 +540,52 @@ Same body as the read routes. `details.output` is a redacted tail of Git's or `g
 - `GH_REPO` and `GH_HOST` are removed for `gh`.
 - Global configuration and credential helpers stay in effect, so the user's normal sign-in works.
 - Each command is spawned without a shell in its own process group, which is killed on timeout or cancel. Output is capped at 256 KiB.
+
+### Agent Git tools
+
+Penguin's own agent gets `git_commit { message, paths? }`, `git_push {}` and `git_pull_request { title?, body?, base? }` in chat runs. Code: `GIT_*_TOOL_SPEC` in `agent-tools.ts`, `agentGit` in `runs-api.ts`, `confirmHostStep` in `core/tool-runner.ts`. External runtimes, delegates and helpers do not get them in 0.6.0.
+
+- The tools use the same functions as the routes above, in the chat's run folder (its worktree or the project folder). They require a trusted project, and their writes queue with the user's.
+- Each tool computes what it will do, then asks through the approval card:
+  - `git_commit`: `{ message, branch, files, stat }`. `paths` are staged only after approval, and the files must not have changed while the card was open (`preview_changed`). When the index holds protected files or files outside a subfolder project, the card could not show them, so the tool refuses with `hidden_staged_files` before asking.
+  - `git_push`: the push preview without `sha`.
+  - `git_pull_request`: the pull request preview without `sha`. Push the branch first (`push_first`).
+- **Approval rules.**
+  - A commit asks like an edit. An allow rule, Full Access or a preset that does not prompt answers it, but it is never remembered.
+  - A push or pull request asks every time (`always: true`), also in Full Access and with an allow rule. It is never remembered.
+  - A deny rule refuses all three without asking.
+  - Plan mode and Read Only do not offer them.
+- The pushed commit is the one shown on the card: the push sends `sha` back, and also the `remote` and `remoteBranch` shown. A pull request sends back its `via`. When any of them changed, the write returns `preview_changed`.
+
+## Worktree chats
+
+A chat can work in its own Git worktree (opt-in when it is created). Code: `src/desktop/worktrees.ts`, `chatContext` and
+`workbenchContext` in `server.ts`, `SessionWorktree` in `src/sessions/index.ts`.
+
+- **Location and branch.** `$XDG_DATA_HOME/code-penguin/worktrees/<projectId>/<chatId>` (default `~/.local/share`), branch
+  `penguin/<chatId>`. Both derive from IDs; no route accepts a path. At most 8 worktree chats per project; folders of deleted chats stay on disk and do not count. A project in a
+  subfolder of its repository works in the same subfolder of the worktree.
+- **Create.** `POST /api/sessions` with `worktree: true` (optional `worktreeBase`: a branch, tag or commit; default the
+  project's current branch). Requires a trusted project whose own Git config passes the Git write checks. The checkout runs
+  no hooks; the worktree is locked. The chat is created first and deleted again if Git fails. Errors: 403 `not_trusted`,
+  409 `not_a_git_repository`, `unsafe_repository_config`, `worktree_limit`, `worktree_unsupported` (submodule, no project
+  folder), `worktree_failed` (no commit yet, unknown base, branch exists). The 201 answer and the session payload carry
+  `worktree: { branch, base, path, createdAt, missing? }`; `workspaceFolder` is the chat's run folder.
+- **Scope.** Every workbench, Git read and write, preview, search, review, context, file action and event stream request
+  takes `session=<chatId>` (query, or the JSON body for POST). With a worktree chat the scope is its folder, otherwise the
+  project folder. File requests include the active chat ID, including `revealFile` and `openFile` bridge calls with
+  `{ projectId, path, session }`. Runs, mentions and checkpoints of the chat use the same folder. Trust, preferences and configuration
+  choices always come from the project folder. A chat whose folder is gone falls back to the project folder and reports
+  `missing: true`. Event streams of a worktree chat end with `workspace_changed` when the folder goes away.
+- **Remove.** `POST /api/sessions/:id/worktree/remove` with optional `force`. A clean worktree is removed and the branch
+  stays; the chat continues in the project folder (`{ removed, branch, session }`). Uncommitted changes or ignored entries give
+  409 `worktree_dirty` with `details: { changes, ignored }`. The renderer shows the server warning even for ignored files
+  alone and retries with `force: true` only after a second, destructive confirmation. The route refuses while the chat runs.
+- **Delete and fork.** The delete dialog explains that worktrees and branches stay. When present, the response lists
+  `keptWorktrees: [{ sessionId, path, branch }]`. A fork starts in the project folder.
+- **Merge back.** Commit in the chat, push its branch and open a pull request with the Git panel. There is no local merge.
+- **Sandbox.** See `docs/SANDBOX.md` (Linked worktrees): agents can commit in the worktree; config and hooks stay protected,
+  and refs are shared with the repository.
 
 ## Live refresh: `GET /api/workbench/events`
 
@@ -629,8 +733,8 @@ Two narrow Electron bridge methods for workspace files. Both are only in the des
 
 | Method | Effect |
 | --- | --- |
-| `revealFile({ projectId, path })` | Shows the file or folder in the system file manager (`shell.showItemInFolder`) |
-| `openFile({ projectId, path })` | Opens the file with the OS default application (`shell.openPath`) |
+| `revealFile({ projectId, path, session? })` | Shows the file or folder in the system file manager (`shell.showItemInFolder`) |
+| `openFile({ projectId, path, session? })` | Opens the file with the OS default application (`shell.openPath`) |
 
 Both resolve to a result and never reject:
 
@@ -638,7 +742,7 @@ Both resolve to a result and never reject:
 type FileActionResult = { ok: true } | { ok: false; code: string; error: string };
 ```
 
-The preload passes only `projectId` and `path` as strings; any other fields are dropped. The main process then checks everything again:
+The preload passes only `projectId`, `path` and optional `session` as strings; any other fields are dropped. The main process then checks everything again:
 
 - The request must come from the app's top frame and origin (`untrusted_sender`).
 - `projectId` must be a valid ID (`invalid_parameter`) and the **active** project (`not_active_project`).

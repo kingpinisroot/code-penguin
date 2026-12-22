@@ -1,5 +1,6 @@
 // Voice input: the composer's microphone and the Voice settings page. The
 // transcript only ever goes into the draft; nothing here can send a message.
+import { releasesKey } from "./commands.js";
 import { MAX_SECONDS, startCapture } from "./dictation-capture.js";
 
 const MIN_SAMPLES = 16_000 * .3;
@@ -350,7 +351,7 @@ export function mountDictation({ $, el, button, icon, request, token, notice, sh
   mic.addEventListener("lostpointercapture", release);
   // Keyboard and assistive technology: no pointer came first.
   mic.addEventListener("click", event => { if (event.detail === 0) toggle(); });
-  addEventListener("keyup", event => { if (["d", "shift", "control", "meta"].includes(event.key.toLowerCase())) release(); });
+  addEventListener("keyup", event => { if (releasesKey(event, "dictate")) release(); });
   addEventListener("pagehide", () => { capture?.cancel(); testing?.cancel(); });
 
   // ---- Settings ------------------------------------------------------------

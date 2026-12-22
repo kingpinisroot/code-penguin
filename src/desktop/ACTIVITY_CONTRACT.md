@@ -9,7 +9,7 @@ Backend data for two renderer features:
 
 Everything is additive. Existing fields keep their shape, and nothing stored is rewritten: per-call data is derived from the saved tool call and result on every load, exactly as the live event builds it.
 
-Implementation: `src/core/tool-display.ts`, `src/core/tool-sources.ts`, `src/desktop/activity.ts`, the helper lifecycle in `src/core/loop.ts` (`runSubagentTask`), Codex item details in `src/runtime/codex.ts` (`activityDetails`) and `src/desktop/runtime-chat.ts`. Helper transcripts: `src/subagents/transcript.ts` (capture bounds, redaction, store), `src/subagents/manager.ts` (capture), `src/desktop/server.ts` (route). Tests: `test/core/tool-display.test.mjs`, `test/core/tool-sources.test.mjs`, `test/core/subagent-tool.test.mjs`, `test/desktop/activity.test.mjs`, `test/desktop/activity-run.test.mjs`, `test/subagents/transcript.test.mjs`, `test/desktop/subagent-transcripts.test.mjs`, `test/desktop/workbench-stats.test.mjs`.
+Implementation: `src/core/tool-display.ts`, `src/core/tool-sources.ts`, `src/desktop/activity.ts`, the helper lifecycle in `src/core/tool-runner.ts` (`runSubagentTask`), Codex item details in `src/runtime/codex.ts` (`activityDetails`) and `src/desktop/runtime-chat.ts`. Helper transcripts: `src/subagents/transcript.ts` (capture bounds, redaction, store), `src/subagents/manager.ts` (capture), `src/desktop/sessions-api.ts` (route). Tests: `test/core/tool-display.test.mjs`, `test/core/tool-sources.test.mjs`, `test/core/subagent-tool.test.mjs`, `test/desktop/activity.test.mjs`, `test/desktop/activity-run.test.mjs`, `test/subagents/transcript.test.mjs`, `test/desktop/subagent-transcripts.test.mjs`, `test/desktop/workbench-stats.test.mjs`.
 
 ## 1. Tool rows and groups
 
@@ -220,6 +220,8 @@ interface ConversationActivity {
 Codex transcripts saved before this revision have no `activities`, so their sources are not recoverable; native transcripts of any age are derived from their saved results.
 
 ## 5. Side-panel sections and their APIs
+
+Tools remains available when the conversation has no activity. Its Context group contains Chat Details, Memory Drafts and Artifacts. Each has a separate count. Chat Details displays an empty message when all its sections are hidden. New activity marks Tools and Chat Details until the leaf is visible, including across Settings suspension. Changes opens Git → Diffs and Side Chat opens within Tools. The former Details split no longer creates a second column.
 
 | Section | Show when | Data |
 | --- | --- | --- |

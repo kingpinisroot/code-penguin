@@ -807,3 +807,27 @@ test("redactSecretsInString and redactPayload scrub credential patterns in comma
   assert.equal(redactSecretsInString("Password: Use a strong one"), "Password: Use a strong one");
   assert.equal(redactPayload({ note: "Password: Use a strong one" }).note, "Password: Use a strong one");
 });
+
+test("a worktree record survives a reload, shows in listings, moves the chat and never passes to a fork", async () => {
+  const { setSessionWorktree, sessionWorktree } = await import("../../src/sessions/index.ts");
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-worktree-session-"));
+  try {
+    const session = await createSession({ workspace: "/repo", model: "m", penguinHome: home, projectId: "p1" });
+    const worktree = { path: "/data/wt/p1/x", branch: `penguin/${session.id}`, base: "main", projectWorkspace: "/repo", createdAt: "2026-12-22T00:00:00.000Z" };
+    await setSessionWorktree(session, worktree);
+    const loaded = await loadSession({ id: session.id, penguinHome: home });
+    assert.deepEqual([loaded.workspace, loaded.worktree], ["/data/wt/p1/x", worktree]);
+    const listed = await listSessions({ penguinHome: home, workspace: "/repo" });
+    assert.deepEqual(listed.map(({ id, worktree: item }) => [id, item?.branch]), [[session.id, worktree.branch]], "the project folder still lists it");
+    const fork = await createSessionBranch({ source: loaded, eventCount: 0, branchType: "fork", penguinHome: home });
+    assert.deepEqual([fork.workspace, fork.worktree], ["/repo", undefined]);
+    await setSessionWorktree(loaded, undefined);
+    const back = await loadSession({ id: session.id, penguinHome: home });
+    assert.deepEqual([back.workspace, back.worktree], ["/repo", undefined]);
+    for (const bad of [null, { path: "rel", branch: "b", base: "m", projectWorkspace: "/r", createdAt: "t" }, { path: "/a" }]) {
+      assert.equal(sessionWorktree(bad), undefined);
+    }
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});

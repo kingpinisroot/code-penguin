@@ -18,6 +18,14 @@ const MAX_MCP_HTTP_BODY_BYTES = 8 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_RESOURCE_PAGES = 4;
 const MAX_RESOURCE_RESULTS = 100;
+const SECRET_ENV_NAME_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
+const TRIVIAL_SECRET_VALUES = new Set(["0", "1", "true", "false", "yes", "no", "on", "off"]);
+
+function isRedactedSecret(value: string | undefined, minLength = 4): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return trimmed.length >= minLength && !TRIVIAL_SECRET_VALUES.has(trimmed.toLowerCase());
+}
 
 export interface McpContentBlock {
   type: string;
@@ -118,9 +126,10 @@ abstract class BaseMcpClient implements McpClient {
       required: ["explicit sandbox context"], enforced: [], missing: ["explicit sandbox context"],
       limitations: ["MCP execution requires an explicit sandbox context."],
     };
-    this.secrets = Object.entries(options.env ?? process.env)
-      .filter(([name, value]) => value && /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i.test(name))
-      .map(([, value]) => value!);
+    this.secrets = [];
+    this.addSecrets(Object.entries(options.env ?? process.env)
+      .filter(([name, value]) => SECRET_ENV_NAME_RE.test(name) && isRedactedSecret(value, 6))
+      .map(([, value]) => value!));
   }
 
   protected abstract sendRequest(method: string, params: unknown): Promise<unknown>;
@@ -313,7 +322,14 @@ abstract class BaseMcpClient implements McpClient {
   }
 
   protected addSecrets(values: Array<string | undefined>): void {
-    for (const value of values) if (value) this.secrets.push(value);
+    let changed = false;
+    for (const value of values) {
+      if (isRedactedSecret(value, 4) && !this.secrets.includes(value)) {
+        this.secrets.push(value);
+        changed = true;
+      }
+    }
+    if (changed) this.secrets.sort((a, b) => b.length - a.length);
   }
 
   protected redactText(text: string): string {
@@ -385,7 +401,7 @@ export class StdioMcpClient extends BaseMcpClient {
       throw new McpProtocolError(`MCP stdio server "${server.name}" credential environment variable is unavailable`);
     }
     const envSecrets = Object.entries(server.env ?? {})
-      .filter(([name]) => /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i.test(name))
+      .filter(([name, value]) => SECRET_ENV_NAME_RE.test(name) && isRedactedSecret(value, 6))
       .map(([, value]) => value);
     this.addSecrets([...envSecrets, authCredential]);
     if (!server.command) throw new McpProtocolError(`MCP stdio server "${server.name}" requires a command`);

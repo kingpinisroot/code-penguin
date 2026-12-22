@@ -7,7 +7,7 @@
 // A top-level run also gets the delegation tools (orchestrator_capabilities,
 // delegate_task) when it has an orchestrator; see src/desktop/orchestrator.ts.
 import { randomUUID } from "node:crypto";
-import type { HostToolProvider, ToolApprovalRequest } from "../core/loop.js";
+import type { HostToolContext, HostToolProvider, ToolApprovalRequest } from "../core/loop.js";
 import type { PermissionEngine } from "../permissions/engine.js";
 import type { RuntimeToolset } from "../runtime/agent.js";
 import { REQUEST_SECRET_TOOL_SPEC, SHELL_TOOL_SPEC } from "../runtime/orchestrator-tools.js";
@@ -61,6 +61,93 @@ export const MEMORY_DRAFT_TOOL_SPEC: ToolSpec = Object.freeze({
   },
 });
 
+export const ASK_USER_LIMITS = Object.freeze({ questions: 4, options: 4, header: 12, question: 300, label: 60, description: 200, reason: 300 });
+
+export const ASK_USER_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "ask_user",
+  description: "Ask the user 1 to 4 multiple-choice questions and wait for the answers. Use it when a decision is genuinely the " +
+    "user's to make and you cannot resolve it from the request, the code or a sensible default, for example a choice between " +
+    "approaches. Give 2 to 4 options per question; the user can always type another answer instead. Do not use it for yes/no " +
+    "permission to run a tool (tools ask on their own), to ask for secrets (use request_secret) or to ask whether to continue.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      questions: {
+        type: "array", minItems: 1, maxItems: ASK_USER_LIMITS.questions,
+        items: {
+          type: "object",
+          properties: {
+            header: { type: "string", description: `A short label for the question, up to ${ASK_USER_LIMITS.header} characters.` },
+            question: { type: "string", description: "The complete question, ending with a question mark." },
+            options: {
+              type: "array", minItems: 2, maxItems: ASK_USER_LIMITS.options,
+              items: {
+                type: "object",
+                properties: {
+                  label: { type: "string", description: `The choice in 1 to 5 words, up to ${ASK_USER_LIMITS.label} characters.` },
+                  description: { type: "string", description: "What this choice means or what happens with it." },
+                },
+                required: ["label"],
+                additionalProperties: false,
+              },
+            },
+            multiSelect: { type: "boolean", description: "Allow more than one choice. Default false." },
+          },
+          required: ["header", "question", "options"],
+          additionalProperties: false,
+        },
+      },
+      reason: { type: "string", description: "Optional: one sentence on why you are asking." },
+    },
+    required: ["questions"],
+    additionalProperties: false,
+  },
+});
+
+export const GIT_COMMIT_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "git_commit",
+  description: "Commit changes in this chat's Git repository. The user sees the message, the files and the line counts and " +
+    "approves the commit unless their settings allow it. Pass `paths` to stage those files first; without it, what is already " +
+    "staged is committed. Prefer this over running git commit in the shell. Write a concise message in the project's style.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      message: { type: "string", description: "The commit message: a short subject line, optionally a blank line and a body." },
+      paths: { type: "array", items: { type: "string" }, description: "Workspace-relative files or folders to stage before committing." },
+    },
+    required: ["message"],
+    additionalProperties: false,
+  },
+});
+
+export const GIT_PUSH_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "git_push",
+  description: "Push the current branch to its remote. The user approves every push; it is never forced. Commit first.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+});
+
+export const GIT_PULL_REQUEST_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "git_pull_request",
+  description: "Open a pull request for the current branch on GitHub (or a compare page on GitHub or GitLab). Push the branch " +
+    "first. The user approves every pull request. Title and body default to the commits.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      title: { type: "string", description: "Pull request title." },
+      body: { type: "string", description: "Pull request description in Markdown." },
+      base: { type: "string", description: "The branch to merge into. Default: the remote's default branch." },
+    },
+    additionalProperties: false,
+  },
+});
+
+/** Git for the agent, in the chat's run folder; see .local Stage C contract and WORKBENCH_CONTRACT.md. */
+export interface AgentGit {
+  commit(args: Record<string, unknown>, context: HostToolContext): Promise<unknown>;
+  push(args: Record<string, unknown>, context: HostToolContext): Promise<unknown>;
+  pullRequest(args: Record<string, unknown>, context: HostToolContext): Promise<unknown>;
+}
+
 export interface DesktopToolBinding {
   runId: string;
   projectId: string;
@@ -83,6 +170,10 @@ export interface DesktopToolBinding {
   conversations?(): Pick<ToolContext, "workspace" | "conversations">;
   /** The chat's secrets (request_secret). Without it the tool is not offered. */
   secrets?: ChatSecrets;
+  /** Shows ask_user's questions and waits for the answers. Native runs only; without it the tool is not offered. */
+  ask?(args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  /** Git tools. Native runs only; without it they are not offered. */
+  git?: AgentGit;
 }
 
 /**
@@ -94,6 +185,15 @@ export interface ChatSecrets {
   request(args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
   environment(names: readonly string[]): Record<string, string>;
   scrub(value: unknown): unknown;
+}
+
+/** Git panel errors as tool errors: the stable code, the message and Git's own output (hook messages). */
+function gitToolFailure(error: unknown): never {
+  if (error instanceof RequestError && error.code) {
+    const output = (error.details as { output?: unknown } | undefined)?.output;
+    throw new Error(`${error.code}: ${error.message}${typeof output === "string" && output ? `\n${output}` : ""}`);
+  }
+  toolFailure(error);
 }
 
 /** Turn API errors into tool errors that keep their stable code. */
@@ -172,9 +272,13 @@ export function externalShellTools(shell: ExternalShell, permissions: Pick<Permi
  */
 export function externalDesktopTools(binding: Omit<DesktopToolBinding, "orchestrator">, permissions: Pick<PermissionEngine, "checkTool">,
   signal: AbortSignal, shell?: ExternalShell): RuntimeToolset {
-  const tools = desktopTools(binding);
+  // Questions and Git stay with Penguin's own agent in 0.6.0: an external runtime has its own, or calls tools without a prompt.
+  const { ask: _ask, git: _git, ...shared } = binding;
+  const tools = desktopTools(shared);
   const { conversations } = binding;
-  const allowed = (name: string, args?: Record<string, unknown>) => permissions.checkTool(name, args, true) === "allow";
+  // A tool that asks every time is never offered: external runtimes call tools without a prompt.
+  const asksEveryTime = new Set(tools.specs.filter(({ approval }) => approval === "always").map(({ name }) => name));
+  const allowed = (name: string, args?: Record<string, unknown>) => !asksEveryTime.has(name) && permissions.checkTool(name, args, true) === "allow";
   // Secrets are only usable through Penguin's shell, so request_secret comes with it. Rules apply as to the other tools.
   const secrets = shell?.secretEnvironment ? binding.secrets : undefined;
   return {
@@ -203,12 +307,23 @@ export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
   return {
     specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC,
       ...(binding.orchestrator ? [ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC, TASK_STATUS_TOOL_SPEC, TASK_CANCEL_TOOL_SPEC] : []),
-      ...(secrets ? [REQUEST_SECRET_TOOL_SPEC] : [])],
+      ...(secrets ? [REQUEST_SECRET_TOOL_SPEC] : []),
+      ...(binding.ask ? [ASK_USER_TOOL_SPEC] : []),
+      ...(binding.git ? [GIT_COMMIT_TOOL_SPEC, GIT_PUSH_TOOL_SPEC, GIT_PULL_REQUEST_TOOL_SPEC] : [])],
     ...(binding.orchestrator ? { parallel: { tool: DELEGATE_TASK_TOOL_SPEC.name, limit: binding.orchestrator.maxConcurrent } } : {}),
     ...(secrets ? { secrets: { environment: (names: readonly string[]) => secrets.environment(names), scrub: (value: unknown) => secrets.scrub(value) } } : {}),
-    async execute(name, input, { signal, callId, parent }) {
+    async execute(name, input, context) {
+      const { signal, callId, parent } = context;
       if (signal?.aborted) throw new Error("Run stopped");
       if (secrets && name === REQUEST_SECRET_TOOL_SPEC.name) return secrets.request(input, signal);
+      if (binding.ask && name === ASK_USER_TOOL_SPEC.name) return binding.ask(input, signal);
+      if (binding.git) {
+        try {
+          if (name === GIT_COMMIT_TOOL_SPEC.name) return await binding.git.commit(input, context);
+          if (name === GIT_PUSH_TOOL_SPEC.name) return await binding.git.push(input, context);
+          if (name === GIT_PULL_REQUEST_TOOL_SPEC.name) return await binding.git.pullRequest(input, context);
+        } catch (error) { gitToolFailure(error); }
+      }
       const { scrub } = binding;
       const args = scrub && (name === "artifactWrite" || name === "proposeMemory")
         ? Object.fromEntries(Object.entries(input).map(([key, value]) => [key, typeof value === "string" ? scrub(value) : value])) : input;

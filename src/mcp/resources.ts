@@ -37,6 +37,8 @@ export function resourceResult(uri: string, contents: unknown, scrub: (text: str
   const bytes = Buffer.from(text);
   const marker = "\n…[resource truncated]";
   const limit = 32 * 1024;
-  return { content: [{ type: "text", text: bytes.length <= limit ? text :
-    bytes.subarray(0, limit - Buffer.byteLength(marker) - 3).toString("utf8") + marker }] };
+  if (bytes.length <= limit) return { content: [{ type: "text", text }] };
+  let end = limit - Buffer.byteLength(marker);
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  return { content: [{ type: "text", text: bytes.toString("utf8", 0, end) + marker }] };
 }

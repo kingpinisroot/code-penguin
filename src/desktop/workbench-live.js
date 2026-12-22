@@ -61,7 +61,7 @@ export function watchWorkspace({ projectId, request, status, refresh, syncProjec
             case "closed":
               if (event.reason === "workspace_changed") {
                 first = false;
-                void syncProject();
+                void syncProject(true);
                 reconnect(0);
               } else {
                 message(event.reason === "shutdown" ? "Live updates stopped" : "Workspace removed · Choose a project");
@@ -268,11 +268,5 @@ export function quickOpen({ $, el, request, choose, currentProject }) {
     pump();
   }
   $("quick-open").onclick = search;
-  document.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "p") {
-      event.preventDefault();
-      void search();
-    }
-  });
   return close;
 }

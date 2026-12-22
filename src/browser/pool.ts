@@ -1,5 +1,5 @@
 // A pool of workbench browser slots, so concurrent native runs each get their
-// own page. Like agent.ts it has no Electron imports: electron.mjs supplies one
+// own page. Like agent.ts it has no Electron imports: electron/browser-view.mjs supplies one
 // BrowserSlotAdapter per slot (a WebContentsView in the shared browser session).
 // Contract: src/desktop/BROWSER_AGENT_CONTRACT.md ("Concurrent browser sessions").
 import { BrowserAgent, type BrowserAgentState, type BrowserBindOptions, type BrowserPage, type BrowserPageError,

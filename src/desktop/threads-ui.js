@@ -324,6 +324,7 @@ export function mountThreads(ui) {
     const warning = hint(stopRun ? "This stops the running turn, waits for its tools to finish and then permanently deletes the selected transcripts. Workspace files and checkpoints stay intact."
       : remove ? "This permanently deletes the selected transcripts. Workspace files and checkpoints stay intact."
       : item.archived ? "Restored chats appear in the sidebar again." : "Archived chats remain available under Archived in Resume chat.");
+    if (remove && (item.worktree || count)) warning.append(" Worktree folders and Git branches are kept.");
     modal(`${verb} chat?`, verb + " chat", async form => {
       const cascade = form.get("descendants") === "delete";
       if (remove) {

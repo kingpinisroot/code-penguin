@@ -7,7 +7,7 @@ Implementation:
 - `src/desktop/artifacts-api.ts`: routes.
 - `src/desktop/agent-tools.ts`: the agent's `artifactWrite` tool.
 - `src/desktop/artifact-capture.ts`: artifacts kept automatically from a run.
-- `src/desktop/server.ts`: wiring, run events and workbench events.
+- `src/desktop/server.ts` and `src/desktop/runs-api.ts`: wiring, run events and workbench events.
 
 Tests: `test/desktop/artifacts.test.mjs` and `test/desktop/agent-tools-run.test.mjs`.
 

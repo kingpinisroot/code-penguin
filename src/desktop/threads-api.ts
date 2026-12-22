@@ -35,7 +35,7 @@ export interface ThreadRouteContext {
   body(request: IncomingMessage): Promise<Record<string, unknown>>;
   json(response: ServerResponse, value: unknown, status?: number): void;
   /** Project workspace with the sandbox deny predicate (rejects unknown projects). */
-  projectScope(projectId: string | null): Promise<{ workspace: string; isDenied: (file: string) => boolean; loadInstructionFiles: boolean }>;
+  projectScope(projectId: string | null, sessionId?: string | null): Promise<{ workspace: string; isDenied: (file: string) => boolean; loadInstructionFiles: boolean }>;
   /** Compaction defaults from configuration for the session's project. */
   compactionDefaults(session: Session): Promise<{ keepMessages?: number; focus?: string; idleMinutes?: number }>;
 }
@@ -79,7 +79,7 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
       if (!Number.isInteger(tokenBudget) || tokenBudget < 64 || tokenBudget > MAX_REPO_MAP_TOKENS) {
         throw new RequestError(400, "Invalid budget.", "invalid_parameter", { parameter: "budget" });
       }
-      const scope = await ctx.projectScope(searchParams.get("projectId"));
+      const scope = await ctx.projectScope(searchParams.get("projectId"), searchParams.get("session"));
       const focus = searchParams.getAll("focus").slice(0, 32).filter((item) => item.length <= 1024);
       const map = await buildRepoMap({ workspace: scope.workspace, tokenBudget, isPathDenied: scope.isDenied, focusPaths: focus });
       const { version: mapVersion, ...rest } = map;
@@ -87,7 +87,7 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
       return true;
     }
     if (pathname === "/api/context/rules" && request.method === "GET") {
-      const scope = await ctx.projectScope(searchParams.get("projectId"));
+      const scope = await ctx.projectScope(searchParams.get("projectId"), searchParams.get("session"));
       const touched = searchParams.getAll("path").slice(0, 64).filter((item) => item.length <= 1024 && !path.isAbsolute(item));
       const rules = await loadRules({ workspace: scope.workspace, penguinHome: ctx.penguinHome, readProject: scope.loadInstructionFiles,
         isPathDenied: scope.isDenied });
@@ -115,8 +115,11 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
         }
         const targets = descendants === "delete" ? await deleteTargets(ctx.penguinHome, id) : [id];
         const remove = async () => {
+          // Worktrees stay with their branch; the answer names them so the user can find them.
+          const worktrees = (await Promise.all(targets.map((target) => ctx.sessionById(target).catch(() => undefined))))
+            .flatMap((session) => session?.worktree ? [{ sessionId: session.id, path: session.worktree.path, branch: session.worktree.branch }] : []);
           const after = await ctx.beforeDelete?.(targets);
-          try { return await deleteThread({ id, descendants, penguinHome: ctx.penguinHome }); }
+          try { return { ...await deleteThread({ id, descendants, penguinHome: ctx.penguinHome }), ...(worktrees.length ? { keptWorktrees: worktrees } : {}) }; }
           finally { after?.(); }
         };
         if (stopRun === "true" && ctx.stopRunThen) {

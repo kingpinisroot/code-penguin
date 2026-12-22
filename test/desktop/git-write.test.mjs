@@ -5,7 +5,8 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { gitCommit, gitPullRequest, gitPush, gitStage, gitUnstage, redactUrlCredentials, remoteWeb } from "../../src/desktop/git-write.ts";
+import { gitCommit, gitCommitPreview, gitPullRequest, gitPush, gitStage, gitStageHunks, gitUnstage, redactUrlCredentials, remoteWeb } from "../../src/desktop/git-write.ts";
+import { gitDiff } from "../../src/desktop/workbench.ts";
 
 const sh = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }).trim();
 
@@ -256,4 +257,125 @@ test("a repository cannot redirect writes outside the workspace or past what was
   const fresh = (await gitPush(scope, {})).preview;
   assert.equal((await gitPush(scope, { confirm: true, sha: fresh.sha })).pushed, true);
   assert.equal(sh(remote, "tag"), "", "tags stay local");
+});
+
+test("hunks and single lines are staged and unstaged from the diff the user saw", async (t) => {
+  const { dir, scope } = await repo(t);
+  const lines = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
+  await writeFile(join(dir, "f.txt"), lines.join("\n") + "\n");
+  sh(dir, "add", "f.txt");
+  sh(dir, "commit", "-q", "-m", "base");
+  const changed = [...lines];
+  changed[1] = "line 2 changed";
+  changed.splice(4, 0, "added after 4");
+  changed[27] = "line 27 changed";
+  await writeFile(join(dir, "f.txt"), changed.join("\n") + "\n");
+
+  let diff = await gitDiff(scope, "f.txt", false);
+  assert.match(diff.hash, /^[0-9a-f]{64}$/);
+  await assert.rejects(gitStageHunks(scope, { path: "f.txt", staged: false, diffHash: "0".repeat(64), hunks: [{ index: 0 }] }), code("diff_changed"));
+  await assert.rejects(gitStageHunks(scope, { path: "f.txt", staged: false, diffHash: diff.hash, hunks: [{ index: 9 }] }), code("invalid_parameter"));
+  await assert.rejects(gitStageHunks({ ...scope, trusted: false }, { path: "f.txt", staged: false, diffHash: diff.hash, hunks: [{ index: 0 }] }),
+    code("not_trusted"));
+
+  // The second hunk (line 27) as a whole.
+  const second = await gitStageHunks(scope, { path: "f.txt", staged: false, diffHash: diff.hash, hunks: [{ index: 1 }] });
+  assert.equal(second.staged, true);
+  assert.equal(sh(dir, "diff", "--cached", "--numstat"), "1\t1\tf.txt");
+  assert.match(sh(dir, "diff", "--cached"), /\+line 27 changed/);
+
+  // From the first hunk, only the added line: changes 0 and 1 are the line 2 edit, 2 is the addition.
+  diff = await gitDiff(scope, "f.txt", false);
+  await gitStageHunks(scope, { path: "f.txt", staged: false, diffHash: diff.hash, hunks: [{ index: 0, lines: [2] }] });
+  const cached = sh(dir, "diff", "--cached");
+  assert.match(cached, /\+added after 4/);
+  assert.doesNotMatch(cached, /line 2 changed/);
+  assert.match(sh(dir, "diff"), /\+line 2 changed/, "the unchosen edit is still unstaged");
+
+  // Unstage the line 27 hunk again; the addition stays staged.
+  const staged = await gitDiff(scope, "f.txt", true);
+  const index = staged.patch.split("\n").filter((line) => line.startsWith("@@")).findIndex((line) => /\+2[0-9],/.test(line));
+  assert.ok(index >= 0, staged.patch);
+  await gitStageHunks(scope, { path: "f.txt", staged: true, diffHash: staged.hash, hunks: [{ index }] });
+  const after = sh(dir, "diff", "--cached");
+  assert.match(after, /\+added after 4/);
+  assert.doesNotMatch(after, /line 27 changed/);
+  assert.equal(await readFile(join(dir, "f.txt"), "utf8"), changed.join("\n") + "\n", "the working tree never changes");
+});
+
+test("hunk staging refuses protected files and works for a new file", async (t) => {
+  const { dir, scope } = await repo(t);
+  await writeFile(join(dir, "a.txt"), "a\n");
+  sh(dir, "add", "a.txt");
+  sh(dir, "commit", "-q", "-m", "base");
+  await assert.rejects(gitStageHunks(scope, { path: "x.env", staged: false, diffHash: "0".repeat(64), hunks: [{ index: 0 }] }), code("denied"));
+  await writeFile(join(dir, "new.txt"), "one\ntwo\nthree\n");
+  const diff = await gitDiff(scope, "new.txt", false);
+  await gitStageHunks(scope, { path: "new.txt", staged: false, diffHash: diff.hash, hunks: [{ index: 0, lines: [0, 2] }] });
+  assert.equal(sh(dir, "show", ":new.txt"), "one\nthree");
+});
+
+test("a commit preview lists staged files and the files it will stage", async (t) => {
+  const { dir, scope } = await repo(t);
+  await writeFile(join(dir, "a.txt"), "a\n");
+  sh(dir, "add", "a.txt");
+  sh(dir, "commit", "-q", "-m", "base");
+  await writeFile(join(dir, "a.txt"), "a\nb\n");
+  sh(dir, "add", "a.txt");
+  await writeFile(join(dir, "n.txt"), "1\n2\n3\n");
+  await writeFile(join(dir, "x.env"), "SECRET=1\n");
+  const preview = await gitCommitPreview(scope, { paths: ["n.txt"] });
+  assert.deepEqual(preview, { branch: "main", files: [{ path: "a.txt", status: "M" }, { path: "n.txt", status: "A" }],
+    stat: { files: 2, additions: 4, deletions: 0 } });
+  await assert.rejects(gitCommitPreview(scope, { paths: ["x.env"] }), code("denied"));
+});
+
+test("a commit preview refuses staged files the card could not show", async (t) => {
+  const { dir, scope } = await repo(t);
+  await writeFile(join(dir, "a.txt"), "a\n");
+  sh(dir, "add", "a.txt");
+  sh(dir, "commit", "-q", "-m", "base");
+  await writeFile(join(dir, "a.txt"), "a\nb\n");
+  await writeFile(join(dir, "secret.env"), "S=1\n");
+  sh(dir, "add", "a.txt", "secret.env");
+  await assert.rejects(gitCommitPreview(scope, {}), (error) => error.code === "hidden_staged_files" && error.details.count === 1);
+
+  // A project in a subfolder: a file staged at the repository root is outside it.
+  sh(dir, "restore", "--staged", "secret.env");
+  await mkdir(join(dir, "sub"));
+  await writeFile(join(dir, "sub", "inside.txt"), "in\n");
+  const sub = { ...scope, workspace: join(dir, "sub") };
+  sh(dir, "add", "sub/inside.txt");
+  await assert.rejects(gitCommitPreview(sub, {}), code("hidden_staged_files"), "a.txt is staged outside sub/");
+  sh(dir, "restore", "--staged", "a.txt");
+  assert.deepEqual((await gitCommitPreview(sub, {})).files, [{ path: "inside.txt", status: "A" }]);
+});
+
+test("partial hunk staging refuses splits Git cannot represent and leaves mode changes out", async (t) => {
+  const { dir, scope } = await repo(t);
+  await writeFile(join(dir, "end.txt"), "a\nb");
+  await writeFile(join(dir, "del.txt"), "1\n2\n3\n4\n");
+  await writeFile(join(dir, "m.sh"), Array.from({ length: 12 }, (_, i) => `l${i}`).join("\n") + "\n");
+  sh(dir, "add", ".");
+  sh(dir, "commit", "-q", "-m", "base");
+
+  await writeFile(join(dir, "end.txt"), "a\nc");
+  let diff = await gitDiff(scope, "end.txt", false);
+  await assert.rejects(gitStageHunks(scope, { path: "end.txt", staged: false, diffHash: diff.hash, hunks: [{ index: 0, lines: [1] }] }),
+    (error) => error.code === "patch_failed" && /no newline/.test(error.message));
+  await gitStageHunks(scope, { path: "end.txt", staged: false, diffHash: diff.hash, hunks: [{ index: 0 }] });
+  assert.equal(sh(dir, "show", ":end.txt"), "a\nc", "the whole hunk still stages");
+
+  await rm(join(dir, "del.txt"));
+  diff = await gitDiff(scope, "del.txt", false);
+  await assert.rejects(gitStageHunks(scope, { path: "del.txt", staged: false, diffHash: diff.hash, hunks: [{ index: 0, lines: [0, 1] }] }),
+    (error) => error.code === "patch_failed" && /as a whole/.test(error.message));
+
+  await chmod(join(dir, "m.sh"), 0o755);
+  const changed = Array.from({ length: 12 }, (_, i) => i === 0 ? "first" : i === 11 ? "last" : `l${i}`).join("\n") + "\n";
+  await writeFile(join(dir, "m.sh"), changed);
+  diff = await gitDiff(scope, "m.sh", false);
+  await gitStageHunks(scope, { path: "m.sh", staged: false, diffHash: diff.hash, hunks: [{ index: 0 }] });
+  assert.doesNotMatch(sh(dir, "diff", "--cached", "--summary", "--", "m.sh"), /mode change/, "a part leaves the mode change out");
+  assert.match(sh(dir, "diff", "--cached", "--", "m.sh"), /\+first/);
 });

@@ -262,6 +262,8 @@ test("delegation is one level deep", async (t) => {
   const codex = fakeRuntime("codex", "Codex", async () => {
     nested = await orchestrator.capabilities({}).then(() => "capabilities ok", (error) => error.message);
     nested += " / " + await orchestrator.delegate({ task: "again" }).then(() => "allowed", (error) => error.message);
+    nested += " / " + (() => { try { orchestrator.taskStatus({}); return "status ok"; } catch (error) { return error.message; } })();
+    nested += " / " + (() => { try { orchestrator.taskCancel({ taskId: "x" }); return "cancel ok"; } catch (error) { return error.message; } })();
     return { state: "completed", code: 0 };
   });
   const { orchestrator } = orchestratorFor(t, { subagents: helper.subagents, runtimes: { codex: codex.runtime } });
@@ -269,7 +271,27 @@ test("delegation is one level deep", async (t) => {
   await orchestrator.delegate({ task: "first" });
   assert.match(nested, /cannot delegate further/);
   await orchestrator.delegate({ task: "first", target: { runtime: "codex" } });
-  assert.match(nested, /cannot inspect delegation targets.*\/.*cannot delegate further/);
+  assert.match(nested, /cannot inspect delegation targets.*\/.*cannot delegate further.*\/.*cannot inspect background tasks.*\/.*cannot cancel background tasks/);
+});
+
+test("an external delegate revokes its shell token when runtime.run throws synchronously", async (t) => {
+  let revoked = 0;
+  const opencode = {
+    id: "opencode", label: "OpenCode", mcp: "shared-https", command: "opencode",
+    models: async () => [model("opencode-default", { defaultModel: true })],
+    run() { throw new Error("sync launch boom"); },
+  };
+  const { orchestrator } = orchestratorFor(t, {
+    runtimes: { opencode },
+    penguinShell: async () => ({
+      revoke() { revoked += 1; },
+      mcp: { name: ORCHESTRATOR_MCP_NAME, url: "http://127.0.0.1:9/mcp", token: "b".repeat(64), toolNames: [SHELL_TOOL_SPEC.name] },
+    }),
+  });
+  const result = await orchestrator.delegate({ task: "Boom", target: { runtime: "opencode" } });
+  assert.equal(result.status, "failed");
+  assert.match(result.error, /sync launch boom/);
+  assert.equal(revoked, 1);
 });
 
 test("arguments cannot raise permissions, and read-only leads give Penguin delegates plan mode", async (t) => {

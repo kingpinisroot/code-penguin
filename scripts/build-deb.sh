@@ -18,6 +18,8 @@ cp -a "$runtime/." "$app/"
 chmod 4755 "$app/chrome-sandbox"
 install -d "$app/resources/app/dist" "$app/resources/app/bin"
 install -m 644 electron.mjs preload.cjs "$app/resources/app/"
+install -d "$app/resources/app/electron"
+install -m 644 electron/*.mjs "$app/resources/app/electron/"
 install -m 644 dist/penguin.mjs "$app/resources/app/dist/"
 install -m 755 bin/penguin.js "$app/resources/app/bin/"
 install -d "$app/resources/app/dist/desktop"
@@ -33,6 +35,15 @@ for package in transcribe-cpp @transcribe-cpp/linux-x64-cpu-vulkan koffi @koromi
   cp -a "node_modules/$package/." "$app/resources/app/node_modules/$package/"
 done
 rm -rf -- "$app/resources/app/node_modules/koffi/"{vendor,doc,CHANGELOG.md} "$app/resources/app/node_modules/transcribe-cpp/scripts"
+# The terminal's PTY: only its JavaScript and the pty.node built for this machine (no other platforms' prebuilds).
+if [ ! -f node_modules/node-pty/build/Release/pty.node ]; then
+  echo "node-pty is not built: run npm rebuild node-pty (needs python3, make and g++)." >&2
+  exit 1
+fi
+install -d "$app/resources/app/node_modules/node-pty/build/Release"
+cp -a node_modules/node-pty/{package.json,LICENSE,lib} "$app/resources/app/node_modules/node-pty/"
+install -m 644 node_modules/node-pty/build/Release/pty.node "$app/resources/app/node_modules/node-pty/build/Release/"
+rm -rf -- "$app/resources/app/node_modules/node-pty/lib/"*.test.js "$app/resources/app/node_modules/node-pty/lib/"*.map
 chmod -R u=rwX,go=rX "$app/resources/app/node_modules"
 tar -xzf dist/code-penguin-tui-linux-x64.tar.gz -C "$app/resources/app" tui
 find "$app/resources/app/dist" -name '*.map' -delete
@@ -47,6 +58,11 @@ install -m 644 node_modules/marked/LICENSE "$stage/usr/share/doc/code-penguin/ma
 install -m 644 node_modules/highlight.js/LICENSE "$stage/usr/share/doc/code-penguin/highlight-license"
 install -m 644 node_modules/transcribe-cpp/LICENSE "$stage/usr/share/doc/code-penguin/transcribe-cpp-license"
 install -m 644 node_modules/koffi/LICENSE.txt "$stage/usr/share/doc/code-penguin/koffi-license"
+install -m 644 node_modules/node-pty/LICENSE "$stage/usr/share/doc/code-penguin/node-pty-license"
+for license in node_modules/{@xterm,@codemirror,@lezer}/*/LICENSE node_modules/{crelt,style-mod,w3c-keyname}/LICENSE; do
+  name=${license#node_modules/}; name=${name%/LICENSE}; name=${name#@}
+  install -m 644 "$license" "$stage/usr/share/doc/code-penguin/${name//\//-}-license"
+done
 install -d "$stage/usr/share/doc/code-penguin/transcribe-cpp-native"
 install -m 644 node_modules/@transcribe-cpp/linux-x64-cpu-vulkan/licenses/* "$stage/usr/share/doc/code-penguin/transcribe-cpp-native/"
 printf '{"name":"code-penguin","version":"%s","type":"module","main":"electron.mjs"}\n' "$version" > "$app/resources/app/package.json"

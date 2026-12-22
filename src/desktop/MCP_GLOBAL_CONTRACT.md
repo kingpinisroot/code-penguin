@@ -5,8 +5,8 @@ belong to the user profile, not to the workspace that was open when they were
 added. Access remains a per-project decision.
 
 Implementation: `src/desktop/mcp-preferences.ts` (migration, scope resolution,
-grants), `electron.mjs` (storage), `src/runtime/capabilities.ts` (per-project
-opt-in) and `src/desktop/server.ts`. Tests: `test/desktop/mcp-preferences.test.mjs`
+grants), `electron/keyring.mjs` (storage), `src/runtime/capabilities.ts` (per-project
+opt-in), `src/desktop/extensions-api.ts` and `src/desktop/server.ts`. Tests: `test/desktop/mcp-preferences.test.mjs`
 and `test/desktop/mcp-global.test.mjs`.
 
 ## Sources and precedence

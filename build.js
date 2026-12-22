@@ -1,8 +1,8 @@
 // PENGUIN: build script that bundles the TypeScript CLI into a single ESM file.
 import * as esbuild from "esbuild";
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { statSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 
 const OUTFILE = "dist/penguin.mjs";
 const options = {
@@ -16,6 +16,60 @@ const options = {
   banner: { js: "#!/usr/bin/env node" },
   logLevel: "info",
   write: false,
+};
+
+function resolveDesktopAsset(baseDir, relPath) {
+  const full = resolve(baseDir, relPath);
+  if (full !== baseDir && !full.startsWith(`${baseDir}${sep}`)) {
+    throw new Error(`desktop asset path escapes ${baseDir}: ${relPath}`);
+  }
+  return full;
+}
+
+const desktopAssetsPlugin = {
+  name: "desktop-assets",
+  setup(build) {
+    build.onLoad({ filter: /[\\/]src[\\/]desktop[\\/]style\.css$/ }, async (args) => {
+      const dir = dirname(args.path);
+      const manifest = await readFile(args.path, "utf8");
+      const watchFiles = [args.path];
+      const parts = [];
+      for (const line of manifest.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const match = line.match(/^\s*@import\s+"(\.\/[^"]+)";\s*$/);
+        if (match) {
+          const partPath = resolveDesktopAsset(dir, match[1]);
+          watchFiles.push(partPath);
+          const content = await readFile(partPath, "utf8");
+          parts.push(content.endsWith("\n") ? content.slice(0, -1) : content);
+        } else if (trimmed.startsWith("@import")) {
+          throw new Error(`unsupported @import in ${args.path}: ${line}`);
+        } else {
+          parts.push(line);
+        }
+      }
+      return { contents: `${parts.join("\n\n")}\n`, loader: "copy", watchFiles };
+    });
+    build.onLoad({ filter: /[\\/]src[\\/]desktop[\\/]index\.html$/ }, async (args) => {
+      const dir = dirname(args.path);
+      const html = await readFile(args.path, "utf8");
+      const watchFiles = [args.path];
+      const out = [];
+      for (const line of html.split("\n")) {
+        const match = line.match(/^[ \t]*<!--\s*@include\s+([^\s]+)\s*-->[ \t]*$/);
+        if (match) {
+          const partPath = resolveDesktopAsset(dir, match[1]);
+          watchFiles.push(partPath);
+          const content = await readFile(partPath, "utf8");
+          out.push(content.endsWith("\n") ? content.slice(0, -1) : content);
+        } else {
+          out.push(line);
+        }
+      }
+      return { contents: out.join("\n"), loader: "copy", watchFiles };
+    });
+  },
 };
 
 const desktopOptions = {
@@ -88,6 +142,9 @@ const desktopOptions = {
   format: "esm",
   bundle: true,
   sourcemap: true,
+  // The terminal's PTY is a native module: it loads from node_modules at run time.
+  external: ["node-pty"],
+  plugins: [desktopAssetsPlugin],
 };
 // Runs in its own process. The speech library loads native files, so it stays a package.
 const dictationOptions = {

@@ -5,9 +5,9 @@ A native Penguin run can control the workbench's embedded browser: an Electron `
 Implementation:
 - `src/browser/agent.ts`: tool specs, validation, action policy, page scripts and the controller. It has no Electron imports.
 - `src/browser/pool.ts`: `BrowserPool`, one slot (view and `BrowserAgent`) per concurrent run. It has no Electron imports.
-- `electron.mjs` (`createWorkbenchBrowser`): the slot adapters and page drivers.
-- `src/core/loop.ts`: the `browser` tool source.
-- `src/desktop/server.ts`: binds each native run to a browser slot and owns the preview server's lifecycle. With the desktop's `BrowserPool`, every concurrent native run gets its own slot; only when all slots (8) belong to running conversations does a new run get `started.browser = { available: false, reason: BROWSER_BUSY_REASON }` and no browser tools. A single `BrowserAgent` host (tests, embedders) keeps the old rule: the first native run that receives it keeps it until it ends.
+- `electron/browser-view.mjs` (`createWorkbenchBrowser`): the slot adapters and page drivers.
+- `src/core/tool-runner.ts`: the `browser` tool source (invoked from `src/core/loop.ts`).
+- `src/desktop/server.ts` and `src/desktop/runs-api.ts`: bind each native run to a browser slot and own the preview server's lifecycle. With the desktop's `BrowserPool`, every concurrent native run gets its own slot; only when all slots (8) belong to running conversations does a new run get `started.browser = { available: false, reason: BROWSER_BUSY_REASON }` and no browser tools. A single `BrowserAgent` host (tests, embedders) keeps the old rule: the first native run that receives it keeps it until it ends.
 - `src/desktop/preview-server.ts`: the managed, read-only workspace preview server.
 - `src/runtime/prompt.ts`: `BROWSER_PROMPT_GUIDANCE`, added to the system prompt only when the browser tools are available.
 - `src/desktop/workbench-ui.js`: the indicator.
@@ -18,13 +18,13 @@ Implementation:
 model ─ tool call ─▶ runAgentLoop (main process)
                        │ permission check, confirmation for consequential actions
                        ▼
-                     BrowserRunHost (one per run, from server.ts via BrowserPool.bind)
+                     BrowserRunHost (one per run, from runs-api.ts via BrowserPool.bind)
                        ▼
                      BrowserPool slot (src/browser/pool.ts): primary or run:<runId>
                        ▼
                      BrowserAgent controller (src/browser/agent.ts): validation, refs, policy, queue, activity
                        ▼
-                     BrowserPage driver (electron.mjs): the slot's WebContentsView, fixed scripts in an isolated world
+                     BrowserPage driver (electron/browser-view.mjs): the slot's WebContentsView, fixed scripts in an isolated world
                        ▼
                      workbench-browser:state ─▶ renderer (indicator, activity)
 ```

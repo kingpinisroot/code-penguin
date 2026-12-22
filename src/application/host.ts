@@ -328,7 +328,7 @@ export async function runApplicationHost(options: {
     const project = registry.projects.find((item) => item.id === projectId);
     if (!project) throw new Error("Project no longer exists.");
     const workspace = project.workspace ?? cwd;
-    const config = await loadConfig({ penguinHome, workspace, env });
+    const config = await loadConfig({ penguinHome, workspace, env, trustProject });
     return createSession({ workspace, projectId, penguinHome, model: String(model ?? config.model?.name ?? defaultModelFor(config.model?.provider ?? "openai-compatible")), title: "New session" });
   };
   send({ type: "event", event: "ready", data: { version: TUI_PROTOCOL_VERSION } });

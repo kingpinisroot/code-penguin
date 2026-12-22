@@ -1,3 +1,4 @@
+import { keymap, matchesKey, shortcut, ariaShortcut } from "./commands.js";
 import { sourceLink } from "./chat-activity.js";
 
 export function gitControls({ $, el, button, request, modal, field, projectId, current, refresh, list }) {
@@ -9,7 +10,8 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
   message.maxLength = 10000;
   const actions = el("div", undefined, "wb-git-actions");
   const commit = button("Commit", () => write("commit", { message: message.value }), "wb-action primary");
-  commit.title = "Commit staged changes (Ctrl/⌘ + Enter)";
+  commit.title = keymap.commit[1] + " (" + shortcut("commit") + ")";
+  commit.setAttribute("aria-keyshortcuts", ariaShortcut("commit"));
   const push = button("Push", () => write("push"), "wb-action");
   const pr = button("Pull request", () => write("pull-request"), "wb-action");
   const bulk = el("div", undefined, "wb-git-actions");
@@ -27,7 +29,7 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
   }
   message.oninput = () => { commit.disabled = message.disabled || !message.value.trim(); };
   message.onkeydown = event => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    if (matchesKey(event, "commit") && !event.isComposing && !event.repeat && !event.defaultPrevented) {
       event.preventDefault();
       event.stopPropagation();
       commit.click();

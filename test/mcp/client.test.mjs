@@ -561,3 +561,36 @@ test("HTTP requests repeat the negotiated protocol version; unsupported versions
   globalThis.fetch = async () => new Response(null, { status: 405 });
   await assert.rejects(createHostClient(remote), /405.*legacy SSE servers are not supported/);
 });
+
+test("ambient short and boolean env values do not corrupt MCP protocol versions or outputs", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    if (request.id === undefined) return new Response(null, { status: 202 });
+    const result = request.method === "initialize"
+      ? { protocolVersion: "2025-06-18", capabilities: { tools: {} } }
+      : request.method === "tools/list"
+        ? { tools: [{ name: "echo", inputSchema: { type: "object" } }] }
+        : { content: [{ type: "text", text: "flag=1 enabled=true mode=false secret=secret-token-value" }] };
+    return Response.json({ jsonrpc: "2.0", id: request.id, result });
+  };
+  const client = await createHostClient(
+    { name: "env-flags", transport: "http", url: "https://example.test/mcp" },
+    {
+      env: {
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+        AUTH_ENABLED: "true",
+        TOKEN_MODE: "false",
+        MY_API_TOKEN: "secret-token-value",
+      },
+    },
+  );
+  try {
+    assert.equal(client.connected, true);
+    const result = await client.callTool("echo", {});
+    assert.equal(result.content[0].text, "flag=1 enabled=true mode=false secret=[redacted]");
+  } finally {
+    await client.disconnect();
+  }
+});

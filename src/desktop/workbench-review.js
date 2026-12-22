@@ -133,7 +133,7 @@ export function reviewViews({ el, button, patch, loadInto, openFile }) {
       const flags = [file.status, file.redacted && "Redacted", file.truncated && "Truncated",
         typeof file.omitted === "string" && file.omitted.replaceAll("_", " ")].filter(Boolean);
       item.append(patch({ ...file, label: flags.join(" · "), truncated: false, binary: false }));
-      item.append(button("Open in workbench", () => openFile(file.path, file.status === "deleted"), "wb-action"));
+      item.append(button(file.status === "deleted" ? "Open in Diffs" : "Open in Files", () => openFile(file.path, file.status === "deleted"), "wb-action"));
       group.append(item);
     }
     if (changes.omittedFiles) group.append(note(`${changes.omittedFiles} more files omitted`));
