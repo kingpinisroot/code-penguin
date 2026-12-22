@@ -1,5 +1,103 @@
+import type { ProjectTrustState } from "../config/trust.js";
+import type { PermissionPreset, ShellMode } from "./permissions.js";
+import type { OnboardingProgress, OnboardingState } from "./ui-state.js";
+
+type ById = <T extends HTMLElement | null = HTMLElement>(id: string) => T;
+type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
+type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
+type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown) => Promise<T>;
+type Choice = readonly [value: string, label: string];
+/** A label that wraps one control. The caller names the control its options produce. */
+type CreateField = <T extends HTMLElement = HTMLInputElement>(label: string, name: string, value?: string,
+  options?: { choices?: readonly Choice[]; placeholder?: string }) => HTMLLabelElement & { readonly lastElementChild: T };
+
+interface Project {
+  id: string;
+  name: string;
+  /** Null when no folder was chosen. */
+  workspace: string | null;
+  active?: boolean;
+  /** The launcher's temporary workspace. */
+  scratch?: boolean;
+}
+interface ProviderProfile { id: string; label: string; baseUrl?: string; models?: string[] }
+interface ModelDefaults { provider?: string; model?: string; maxTurns?: string; permissionPreset?: PermissionPreset }
+
+/** The stored checklist and the steps it suggests. */
+type Checklist = OnboardingState & { steps?: readonly string[] };
+type ChecklistPatch = Partial<Record<"addSteps" | "removeSteps", string[]> & Record<"completed" | "dismissed", boolean>>;
+interface OnboardingBoot {
+  native: boolean;
+  projects?: Project[];
+  trust?: ProjectTrustState;
+  keyStorage?: boolean;
+  defaults: { model?: string };
+  preferences: { defaults?: ModelDefaults };
+  onboarding?: Checklist;
+  onboardingProgress?: OnboardingProgress;
+  firstRun?: boolean;
+}
+
+interface ConnectionTest { state: "active" | "error" | "unavailable"; text: string }
+interface OnboardingStepMeta { id: string; label?: string; title: string; text: string }
+interface OnboardingUi {
+  ready: boolean;
+  wizardOpen: boolean;
+  checklistOpen: boolean;
+  step: number;
+  pending: boolean;
+  status: string;
+  error: string;
+  testResults: Map<string, ConnectionTest | { state: "loading"; text: string }>;
+  permissionDraft: PermissionPreset | null;
+  fullAccessConfirmed: boolean;
+  opener: HTMLElement | null;
+  checklistOpener: HTMLElement | null;
+  modelDraft?: Pick<ModelDefaults, "provider" | "model"> | null;
+  testController?: AbortController;
+  manualPath?: string;
+}
+
+interface OnboardingDeps {
+  $: ById;
+  el: CreateElement;
+  button: CreateButton;
+  icon: (name: string) => SVGSVGElement;
+  field: CreateField;
+  modal: (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[], description?: string) => void;
+  statePanel: (state: "loading" | "empty" | "error", title: string, text: string, actionLabel?: string, onAction?: () => void,
+    options?: { id?: string; disabled?: boolean; disabledTitle?: string }) => HTMLElement;
+  statusChip: (status: string, reason?: string, label?: string) => HTMLElement;
+  request: SendRequest;
+  notice: (message: string, severity?: "error" | "warning" | "info" | "success") => void;
+  state: { boot?: OnboardingBoot | null };
+  activeProject: () => Project | undefined;
+  /** Yields nothing when the change is refused, for example while a run holds the project. */
+  changeProject: <T = unknown>(path: string, method: string, data: unknown) => Promise<T | undefined>;
+  projectEditor: () => void;
+  navigationLocked: () => boolean;
+  show: (view: string) => void;
+  focusComposer: () => void;
+  reloadBoot: () => Promise<void>;
+  profiles: () => ProviderProfile[];
+  providerRuntime: () => boolean;
+  providerDialog: (profile: ProviderProfile | undefined,
+    options: { testOnSave?: boolean; onSaved?: (profile: ProviderProfile) => void }) => void;
+  testProviderConnection: (profile: ProviderProfile, signal: AbortSignal) => Promise<ConnectionTest>;
+  modelOptions: (provider: string) => readonly Choice[];
+  choices: (select: HTMLSelectElement, values: readonly Choice[], preferred?: string) => void;
+  save: (update: ModelDefaults & { kind: "defaults" }) => Promise<unknown>;
+  permissionPresets: readonly (readonly [id: PermissionPreset, label: string, symbol: string, description: string])[];
+  defaultPermissionPreset: () => PermissionPreset;
+  permissionShell: (preset: PermissionPreset) => ShellMode | undefined;
+  trustDescription: (trust: ProjectTrustState) => string;
+  readonly routeReady: boolean;
+  /** Pending while a permission change is saved. */
+  readonly permissionSave?: Promise<unknown>;
+}
+
 // First-run setup, the persistent setup card and the "Getting started" checklist.
-export function mountOnboarding(deps) {
+export function mountOnboarding(deps: OnboardingDeps) {
   const {
     $, el, button, icon, field, modal, statePanel, statusChip, request, notice, state,
     activeProject, changeProject, projectEditor, navigationLocked, show, focusComposer, reloadBoot,
@@ -7,12 +105,12 @@ export function mountOnboarding(deps) {
     permissionPresets, defaultPermissionPreset, permissionShell, trustDescription,
   } = deps;
 
-  const onboardingUi = {
+  const onboardingUi: OnboardingUi = {
     ready: false, wizardOpen: false, checklistOpen: false, step: 0, pending: false,
     status: "", error: "", testResults: new Map(), permissionDraft: null, fullAccessConfirmed: false,
     opener: null, checklistOpener: null,
   };
-  const onboardingStepMeta = [
+  const onboardingStepMeta: OnboardingStepMeta[] = [
     { id: "project", label: "Project", title: "Choose a project", text: "Open a folder, pick a recent project, or use the Scratchpad (temporary)." },
     { id: "model", label: "Model", title: "Connect a provider and model", text: "Add a provider, test the connection, and save a default model." },
     { id: "trust", label: "Trust", title: "Review project trust", text: "Project trust enables task hooks, provider routing, security policy, and project skills." },
@@ -37,10 +135,10 @@ export function mountOnboarding(deps) {
   }
 
   function onboardingDetectedSet() {
-    return new Set(state.boot?.onboardingProgress?.detectedSteps ?? []);
+    return new Set<string>(state.boot?.onboardingProgress?.detectedSteps ?? []);
   }
 
-  function onboardingStepDone(id) {
+  function onboardingStepDone(id: string) {
     const effective = state.boot?.onboardingProgress?.effectiveSteps ?? onboardingState()?.completedSteps;
     return Boolean(effective?.includes(id));
   }
@@ -56,11 +154,11 @@ export function mountOnboarding(deps) {
     return index < 0 ? 0 : index;
   }
 
-  function isScratchProject(project) {
+  function isScratchProject(project: Project | undefined) {
     return project?.scratch === true;
   }
 
-  function projectLabel(project) {
+  function projectLabel(project: Project | undefined) {
     return isScratchProject(project) ? "Scratchpad (temporary)" : project?.name ?? "Project";
   }
 
@@ -87,10 +185,10 @@ export function mountOnboarding(deps) {
   }
 
   let progressRequest = 0;
-  async function syncOnboarding(patch) {
+  async function syncOnboarding(patch?: ChecklistPatch): Promise<void> {
     const requestId = ++progressRequest;
-    const boot = state.boot;
-    const result = await request("/api/onboarding?detect=1", patch ? "PATCH" : "GET", patch);
+    const boot = state.boot!;
+    const result = await request<Checklist & OnboardingProgress>("/api/onboarding?detect=1", patch ? "PATCH" : "GET", patch);
     if (requestId !== progressRequest) return;
     if (boot !== state.boot) {
       if (patch) await syncOnboarding();
@@ -109,13 +207,13 @@ export function mountOnboarding(deps) {
     const onboarding = onboardingState();
     const total = onboardingSteps().length;
     const done = onboardingDoneCount();
-    const checklist = $("onboarding-checklist-open");
+    const checklist = $<HTMLElement | null>("onboarding-checklist-open");
     if (checklist) {
       checklist.hidden = !onboarding;
       checklist.setAttribute("aria-label", `Getting started (${done} of ${total} steps complete)`);
       $("onboarding-progress-label").textContent = onboarding ? `${done}/${total}` : "";
     }
-    const host = $("setup-card");
+    const host = $<HTMLElement | null>("setup-card");
     if (!host) return;
     const skipped = Boolean(onboarding && onboarding.dismissed === true && !onboarding.completedAt && !state.boot.onboardingProgress?.complete && done < total);
     host.hidden = !skipped;
@@ -125,7 +223,7 @@ export function mountOnboarding(deps) {
     }
     const setupText = `${done} of ${total} steps complete. Continue setup or review your checklist.`;
     if (host.childElementCount) {
-      host.querySelector("p").textContent = setupText;
+      host.querySelector("p")!.textContent = setupText;
       return;
     }
     const copy = el("div", undefined, "setup-card-copy");
@@ -136,7 +234,7 @@ export function mountOnboarding(deps) {
       button("Continue setup", () => openOnboardingWizard({ start: firstIncompleteWizardStep() }), "primary"),
       button("Getting started", () => openOnboardingChecklist(), "quiet-button"));
     host.replaceChildren(copy, actions);
-    for (const control of actions.children) control.disabled = !deps.routeReady || navigationLocked() || Boolean(deps.permissionSave);
+    for (const control of actions.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = !deps.routeReady || navigationLocked() || Boolean(deps.permissionSave);
   }
 
   function canOpenSetup() {
@@ -144,11 +242,11 @@ export function mountOnboarding(deps) {
       !onboardingUi.pending && !document.querySelector("dialog[open]");
   }
 
-  function openOnboardingWizard({ start, opener } = {}) {
+  function openOnboardingWizard({ start, opener }: { start?: number; opener?: HTMLElement } = {}) {
     if (!canOpenSetup()) return;
     onboardingUi.wizardOpen = true;
-    onboardingUi.opener = opener ?? document.activeElement;
-    onboardingUi.step = Number.isInteger(start) ? start : firstIncompleteWizardStep();
+    onboardingUi.opener = opener ?? document.activeElement as HTMLElement | null;
+    onboardingUi.step = Number.isInteger(start) ? start! : firstIncompleteWizardStep();
     onboardingUi.permissionDraft = null;
     onboardingUi.fullAccessConfirmed = false;
     onboardingUi.modelDraft = null;
@@ -157,21 +255,21 @@ export function mountOnboarding(deps) {
     onboardingUi.error = "";
     $("onboarding").hidden = false;
     renderOnboardingWizard();
-    $("onboarding").showModal();
+    $<HTMLDialogElement>("onboarding").showModal();
     focusOnboardingStep();
   }
 
   function focusOnboardingStep() {
-    const heading = $("onboarding-body").querySelector("h2");
+    const heading = $("onboarding-body").querySelector("h2")!;
     heading.tabIndex = -1;
     heading.focus({ preventScroll: true });
-    $("onboarding").querySelector(".onboarding-dialog").scrollTop = 0;
+    $("onboarding").querySelector(".onboarding-dialog")!.scrollTop = 0;
   }
 
-  function restoreSetupFocus(opener) {
+  function restoreSetupFocus(opener: HTMLElement | null) {
     if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
     if (document.activeElement === document.body) {
-      const target = [$("prompt"), $("onboarding-checklist-open"), $("menu")]
+      const target = [$<HTMLTextAreaElement>("prompt"), $<HTMLButtonElement>("onboarding-checklist-open"), $<HTMLButtonElement>("menu")]
         .find(control => !control.disabled && !control.closest("[inert]") && control.checkVisibility());
       target?.focus({ preventScroll: true });
     }
@@ -180,7 +278,7 @@ export function mountOnboarding(deps) {
   function closeOnboardingWizard() {
     onboardingUi.wizardOpen = false;
     onboardingUi.testController?.abort();
-    $("onboarding").close();
+    $<HTMLDialogElement>("onboarding").close();
     $("onboarding").hidden = true;
     $("onboarding-body").replaceChildren();
     restoreSetupFocus(onboardingUi.opener);
@@ -188,7 +286,7 @@ export function mountOnboarding(deps) {
   }
 
   function onboardingStatusLine() {
-    const status = $("onboarding-status");
+    const status = $<HTMLElement | null>("onboarding-status");
     if (!status) return;
     status.textContent = onboardingUi.error || onboardingUi.status || "";
     status.dataset.state = onboardingUi.error ? "error" : onboardingUi.status ? "success" : "";
@@ -196,7 +294,7 @@ export function mountOnboarding(deps) {
 
   function renderOnboardingWizard() {
     if (!state.boot || !onboardingUi.wizardOpen) return;
-    const previous = document.activeElement;
+    const previous = document.activeElement as HTMLElement & { disabled?: boolean };
     const progress = $("onboarding-progress");
     progress.replaceChildren(...onboardingWizardSteps.map((step, index) => {
       const item = el("li", step.label);
@@ -205,9 +303,9 @@ export function mountOnboarding(deps) {
       if (step.ids.every((id) => onboardingStepDone(id))) item.dataset.done = "true";
       return item;
     }));
-    const back = $("onboarding-back");
-    const next = $("onboarding-next");
-    const skip = $("onboarding-skip");
+    const back = $<HTMLButtonElement>("onboarding-back");
+    const next = $<HTMLButtonElement>("onboarding-next");
+    const skip = $<HTMLButtonElement>("onboarding-skip");
     back.hidden = onboardingUi.step === 0;
     back.disabled = onboardingUi.pending;
     skip.disabled = onboardingUi.pending;
@@ -231,13 +329,13 @@ export function mountOnboarding(deps) {
     if (onboardingUi.step === 0) renderOnboardingProjectStep(body);
     else if (onboardingUi.step === 1) renderOnboardingModelStep(body);
     else renderOnboardingTrustStep(body);
-    if ($("onboarding").open && !$("dialog").open && (!previous.isConnected || previous.disabled || previous === document.body)) {
-      const replacement = previous.id && $(previous.id);
-      (replacement && !replacement.disabled ? replacement : $("onboarding").querySelector(".onboarding-dialog")).focus({ preventScroll: true });
+    if ($<HTMLDialogElement>("onboarding").open && !$<HTMLDialogElement>("dialog").open && (!previous.isConnected || previous.disabled || previous === document.body)) {
+      const replacement = previous.id && $<(HTMLElement & { disabled?: boolean }) | null>(previous.id);
+      (replacement && !replacement.disabled ? replacement : $("onboarding").querySelector<HTMLElement>(".onboarding-dialog")!).focus({ preventScroll: true });
     }
   }
 
-  function renderOnboardingProjectStep(body) {
+  function renderOnboardingProjectStep(body: HTMLElement) {
     body.append(el("h2", "Choose a project"),
       el("p", "Code Penguin reads and edits files inside the selected folder. You can switch projects at any time."));
     const project = activeProject();
@@ -249,7 +347,7 @@ export function mountOnboarding(deps) {
     body.append(currentLine);
 
     const picker = window.penguinDesktop?.chooseSources;
-    if (!picker && state.boot.native) {
+    if (!picker && state.boot!.native) {
       const folder = field("Folder path", "folderPath", onboardingUi.manualPath ?? "", { placeholder: "/path/to/project" });
       folder.classList.add("onboarding-field");
       folder.lastElementChild.id = "onboarding-folder-path";
@@ -261,9 +359,9 @@ export function mountOnboarding(deps) {
     if (picker) {
       const choose = button("Open folder…", () => void chooseOnboardingFolder(), "primary");
       choose.id = "onboarding-choose-folder";
-      choose.disabled = onboardingUi.pending || !state.boot.native;
+      choose.disabled = onboardingUi.pending || !state.boot!.native;
       actions.append(choose);
-    } else if (state.boot.native) {
+    } else if (state.boot!.native) {
       const use = button("Use this folder", () => void openOnboardingFolder(onboardingUi.manualPath ?? ""), "primary");
       use.id = "onboarding-use-folder";
       use.disabled = onboardingUi.pending;
@@ -276,15 +374,15 @@ export function mountOnboarding(deps) {
       }, { once: true });
     });
     newProject.id = "onboarding-new-project";
-    newProject.disabled = onboardingUi.pending || !state.boot.native;
-    if (!state.boot.native) {
+    newProject.disabled = onboardingUi.pending || !state.boot!.native;
+    if (!state.boot!.native) {
       newProject.title = "Available in the desktop app.";
       newProject.setAttribute("aria-description", newProject.title);
     }
     actions.append(newProject);
     body.append(actions);
 
-    const projects = state.boot.projects ?? [];
+    const projects = state.boot!.projects ?? [];
     const scratch = projects.find(isScratchProject);
     const scratchBox = el("div", undefined, "onboarding-provider");
     const scratchHead = el("header");
@@ -292,7 +390,7 @@ export function mountOnboarding(deps) {
     scratchBox.append(scratchHead,
       el("p", "A temporary workspace that is not tied to a project folder. Use it for quick experiments; files live outside your projects."));
     const scratchAction = el("div", undefined, "onboarding-inline-actions");
-    const scratchButton = button(project && isScratchProject(project) ? "Scratchpad selected" : "Use Scratchpad", () => void selectOnboardingProject(scratch));
+    const scratchButton = button(project && isScratchProject(project) ? "Scratchpad selected" : "Use Scratchpad", () => void selectOnboardingProject(scratch!));
     scratchButton.id = "onboarding-scratch";
     scratchButton.disabled = onboardingUi.pending || Boolean(project && isScratchProject(project));
     scratchAction.append(scratchButton);
@@ -307,7 +405,7 @@ export function mountOnboarding(deps) {
         row.type = "button";
         row.dataset.onboardingProject = item.id;
         if (item.id === project?.id) row.setAttribute("aria-current", "true");
-        row.disabled = onboardingUi.pending || !state.boot.native;
+        row.disabled = onboardingUi.pending || !state.boot!.native;
         row.append(icon("folder"));
         const copy = el("span");
         copy.append(el("strong", projectLabel(item)),
@@ -319,7 +417,7 @@ export function mountOnboarding(deps) {
     }
   }
 
-  async function selectOnboardingProject(project) {
+  async function selectOnboardingProject(project: Project) {
     if (onboardingUi.pending) return;
     onboardingUi.pending = true;
     onboardingUi.error = "";
@@ -330,7 +428,7 @@ export function mountOnboarding(deps) {
       if (activeProject()?.id !== project.id) throw new Error("Could not switch projects.");
       onboardingUi.status = `${projectLabel(project)} ready.`;
     } catch (error) {
-      onboardingUi.error = error.message;
+      onboardingUi.error = (error as Error).message;
       onboardingUi.status = "";
     } finally {
       onboardingUi.pending = false;
@@ -346,7 +444,7 @@ export function mountOnboarding(deps) {
     onboardingUi.status = "Waiting for folder selection…";
     renderOnboardingWizard();
     try {
-      const paths = await picker("folder", false, activeProject()?.workspace);
+      const paths = await picker("folder", false, activeProject()?.workspace as string | undefined);
       const path = paths?.[0];
       onboardingUi.pending = false;
       if (!path) {
@@ -357,13 +455,13 @@ export function mountOnboarding(deps) {
       await openOnboardingFolder(path);
     } catch (error) {
       onboardingUi.pending = false;
-      onboardingUi.error = error.message;
+      onboardingUi.error = (error as Error).message;
       onboardingUi.status = "";
       if (onboardingUi.wizardOpen) renderOnboardingWizard();
     }
   }
 
-  async function openOnboardingFolder(rawPath) {
+  async function openOnboardingFolder(rawPath: string) {
     const path = String(rawPath ?? "").trim();
     if (!path) {
       onboardingUi.error = "Choose a folder first.";
@@ -378,12 +476,12 @@ export function mountOnboarding(deps) {
     renderOnboardingWizard();
     try {
       const normalized = path.replace(/[\\/]+$/, "");
-      let target = (state.boot.projects ?? []).find((project) => project.workspace && project.workspace.replace(/[\\/]+$/, "") === normalized);
+      let target = (state.boot!.projects ?? []).find((project) => project.workspace && project.workspace.replace(/[\\/]+$/, "") === normalized);
       if (target) {
         if (!target.active) await changeProject("/api/projects/active", "PUT", { id: target.id });
       } else {
         const name = path.split(/[\\/]/).filter(Boolean).at(-1) || "Project";
-        target = await changeProject("/api/projects", "POST", { name: name.slice(0, 80), workspace: path });
+        target = await changeProject<Project>("/api/projects", "POST", { name: name.slice(0, 80), workspace: path });
       }
       const project = activeProject();
       if (!target?.workspace || !project || project.id !== target.id || project.workspace !== target.workspace) {
@@ -391,7 +489,7 @@ export function mountOnboarding(deps) {
       }
       onboardingUi.status = `${projectLabel(project)} ready.`;
     } catch (error) {
-      onboardingUi.error = error.message;
+      onboardingUi.error = (error as Error).message;
       onboardingUi.status = "";
     } finally {
       onboardingUi.pending = false;
@@ -399,7 +497,7 @@ export function mountOnboarding(deps) {
     }
   }
 
-  async function runOnboardingProviderTest(profile) {
+  async function runOnboardingProviderTest(profile: ProviderProfile) {
     const controller = new AbortController();
     onboardingUi.testController?.abort();
     onboardingUi.testController = controller;
@@ -418,11 +516,11 @@ export function mountOnboarding(deps) {
     onboardingUi.error = result.state === "active" ? "" : result.text;
     renderOnboardingWizard();
     if (document.activeElement === $("onboarding").querySelector(".onboarding-dialog")) {
-      $("onboarding-test-" + profile.id)?.focus({ preventScroll: true });
+      $<HTMLElement | null>("onboarding-test-" + profile.id)?.focus({ preventScroll: true });
     }
   }
 
-  function openOnboardingProviderDialog(profile) {
+  function openOnboardingProviderDialog(profile?: ProviderProfile) {
     if (!state.boot?.native || onboardingUi.pending) return;
     if (!onboardingUi.wizardOpen) return providerDialog(profile, { testOnSave: true });
     providerDialog(profile, {
@@ -430,22 +528,22 @@ export function mountOnboarding(deps) {
         if (!onboardingUi.wizardOpen) return;
         onboardingUi.modelDraft = { provider: savedProfile.id, model: savedProfile.models?.[0] };
         void runOnboardingProviderTest(savedProfile);
-        $("dialog").addEventListener("close", () => $("onboarding-default-provider")?.focus(), { once: true });
+        $("dialog").addEventListener("close", () => $<HTMLElement | null>("onboarding-default-provider")?.focus(), { once: true });
       },
     });
   }
 
   async function saveOnboardingDefault() {
     if (onboardingUi.pending) return false;
-    const provider = $("onboarding-default-provider")?.value;
-    const model = $("onboarding-default-model")?.value;
+    const provider = $<HTMLSelectElement | null>("onboarding-default-provider")?.value;
+    const model = $<HTMLSelectElement | null>("onboarding-default-model")?.value;
     if (!provider || !model) {
       onboardingUi.error = "Choose a provider and model.";
       onboardingStatusLine();
       return false;
     }
     onboardingUi.modelDraft = { provider, model };
-    const defaults = state.boot.preferences.defaults ?? {};
+    const defaults = state.boot!.preferences.defaults ?? {};
     if (provider === defaults.provider && model === defaults.model) return true;
     onboardingUi.pending = true;
     onboardingUi.status = "Saving default model…";
@@ -456,7 +554,7 @@ export function mountOnboarding(deps) {
       onboardingUi.status = `Default model saved: ${model}.`;
       return true;
     } catch (error) {
-      onboardingUi.error = error.message;
+      onboardingUi.error = (error as Error).message;
       onboardingUi.status = "";
       return false;
     } finally {
@@ -465,27 +563,27 @@ export function mountOnboarding(deps) {
     }
   }
 
-  function renderOnboardingModelStep(body) {
+  function renderOnboardingModelStep(body: HTMLElement) {
     body.append(el("h2", "Connect a provider and model"),
       el("p", "Choose from configured providers, test their connection, and save a default model. You can add more providers later in Settings."));
     const list = profiles();
     if (!list.length) {
       const detected = onboardingDetectedSet().has("model");
       body.append(statePanel("empty", detected ? "Configured model detected" : "No provider configured",
-        detected ? `Continue with ${state.boot.defaults.model} or add a provider.`
+        detected ? `Continue with ${state.boot!.defaults.model} or add a provider.`
           : "Add a provider and model IDs. A connection test runs after saving.",
         "Add provider…", () => openOnboardingProviderDialog(),
-        { id: "onboarding-no-provider", disabled: !state.boot.native, disabledTitle: "Available in the desktop app." }));
+        { id: "onboarding-no-provider", disabled: !state.boot!.native, disabledTitle: "Available in the desktop app." }));
     } else {
-      const defaults = onboardingUi.modelDraft ?? state.boot.preferences.defaults ?? {};
+      const defaults = onboardingUi.modelDraft ?? state.boot!.preferences.defaults ?? {};
       const providerValue = defaults.provider && list.some((item) => item.id === defaults.provider) ? defaults.provider : list[0].id;
-      const providerField = field("Default provider", "onboardingProvider", providerValue, {
+      const providerField = field<HTMLSelectElement>("Default provider", "onboardingProvider", providerValue, {
         choices: list.map((profile) => [profile.id, profile.label]),
       });
       const providerSelect = providerField.lastElementChild;
       providerSelect.id = "onboarding-default-provider";
       providerSelect.disabled = onboardingUi.pending;
-      const modelField = field("Default model", "onboardingModel", defaults.model ?? "", {
+      const modelField = field<HTMLSelectElement>("Default model", "onboardingModel", defaults.model ?? "", {
         choices: modelOptions(providerValue),
       });
       const modelSelect = modelField.lastElementChild;
@@ -497,7 +595,7 @@ export function mountOnboarding(deps) {
       };
       providerSelect.onchange = () => {
         choices(modelSelect, modelOptions(providerSelect.value));
-        modelSelect.onchange();
+        (modelSelect.onchange as () => void)();
       };
       const defaultsRow = el("div", undefined, "onboarding-defaults");
       defaultsRow.append(providerField, modelField);
@@ -508,8 +606,8 @@ export function mountOnboarding(deps) {
       saveDefault.disabled = onboardingUi.pending;
       const addProvider = button("Add provider…", () => openOnboardingProviderDialog());
       addProvider.id = "onboarding-add-provider";
-      addProvider.disabled = onboardingUi.pending || !state.boot.native;
-      if (!state.boot.native) {
+      addProvider.disabled = onboardingUi.pending || !state.boot!.native;
+      if (!state.boot!.native) {
         addProvider.title = "Available in the desktop app.";
         addProvider.setAttribute("aria-description", addProvider.title);
       }
@@ -533,8 +631,8 @@ export function mountOnboarding(deps) {
         test.dataset.onboardingTest = profile.id;
         test.disabled = onboardingUi.pending || result?.state === "loading";
         const edit = button("Edit", () => openOnboardingProviderDialog(profile));
-        edit.disabled = onboardingUi.pending || !state.boot.native || result?.state === "loading";
-        if (!state.boot.native) edit.title = "Available in the desktop app.";
+        edit.disabled = onboardingUi.pending || !state.boot!.native || result?.state === "loading";
+        if (!state.boot!.native) edit.title = "Available in the desktop app.";
         row.append(test, edit);
         card.append(row);
         const status = el("p", undefined, "provider-refresh-status");
@@ -547,13 +645,13 @@ export function mountOnboarding(deps) {
         body.append(card);
       }
     }
-    body.append(el("p", state.boot.keyStorage
+    body.append(el("p", state.boot!.keyStorage
       ? "API keys are stored in your system keyring."
       : "The system keyring is unavailable. API keys cannot be stored securely until it is unlocked.", "onboarding-note"));
   }
 
-  function toggleOnboardingTrust(checkbox) {
-    const trust = state.boot.trust;
+  function toggleOnboardingTrust(checkbox: HTMLInputElement) {
+    const trust = state.boot!.trust;
     const path = trust?.workspace;
     const trusted = checkbox.checked;
     checkbox.checked = Boolean(trust?.trusted);
@@ -561,27 +659,27 @@ export function mountOnboarding(deps) {
     if (!path || onboardingUi.pending || !project?.workspace || isScratchProject(project)) return;
     modal(trusted ? "Trust this folder and its subfolders?" : "Revoke folder trust?",
       trusted ? "Trust folder" : "Revoke trust", async () => {
-        if (activeProject()?.id !== project.id || state.boot.trust?.workspace !== path) {
+        if (activeProject()?.id !== project.id || state.boot!.trust?.workspace !== path) {
           throw new Error("The project changed. Review the current folder.");
         }
         await request("/api/trust", "PATCH", { path, trusted, ...(trusted ? { confirm: true } : {}) });
         await reloadBoot();
         onboardingUi.fullAccessConfirmed = false;
         onboardingUi.error = "";
-        onboardingUi.status = state.boot.trust?.trusted === trusted
+        onboardingUi.status = state.boot!.trust?.trusted === trusted
           ? (trusted ? "Project trusted. Changes apply from the next run." : "Project trust revoked.")
           : "Trust is managed by a parent folder or the environment.";
         renderOnboardingWizard();
-        $("dialog").addEventListener("close", () => $("onboarding-trust")?.focus(), { once: true });
+        $("dialog").addEventListener("close", () => $<HTMLElement | null>("onboarding-trust")?.focus(), { once: true });
       }, [el("strong", path)], trusted
         ? "Project hooks, MCP servers, skills, provider routing and security overrides can run in this folder and its subfolders."
         : "This change also affects projects that inherit trust from this folder.");
   }
 
-  function renderOnboardingTrustStep(body) {
+  function renderOnboardingTrustStep(body: HTMLElement) {
     body.append(el("h2", "Trust and permissions"),
       el("p", "Review what this project can run and choose the default permission level for new chats."));
-    const trust = state.boot.trust ?? null;
+    const trust = state.boot!.trust ?? null;
     const trustBox = el("div", undefined, "onboarding-provider");
     const trustHead = el("header");
     trustHead.append(el("strong", "Project trust"));
@@ -628,7 +726,7 @@ export function mountOnboarding(deps) {
       radio.name = "onboardingPermission";
       radio.value = id;
       radio.checked = draft === id;
-      radio.disabled = onboardingUi.pending || !state.boot.native;
+      radio.disabled = onboardingUi.pending || !state.boot!.native;
       radio.onchange = () => {
         onboardingUi.permissionDraft = id;
         onboardingUi.fullAccessConfirmed = false;
@@ -654,7 +752,7 @@ export function mountOnboarding(deps) {
       permBox.append(confirmLabel);
     }
     body.append(permBox);
-    body.append(el("p", state.boot.keyStorage
+    body.append(el("p", state.boot!.keyStorage
       ? "System keyring available: provider credentials can be stored securely."
       : "System keyring unavailable: provider credentials cannot be saved securely until it is unlocked.", "onboarding-note"));
   }
@@ -675,7 +773,7 @@ export function mountOnboarding(deps) {
     } catch (error) {
       onboardingUi.pending = false;
       closeOnboardingWizard();
-      notice(`Could not save your setup preference. Setup may open again on restart. ${error.message}`);
+      notice(`Could not save your setup preference. Setup may open again on restart. ${(error as Error).message}`);
     }
   }
 
@@ -696,56 +794,56 @@ export function mountOnboarding(deps) {
         throw new Error("Confirm Full Access before saving it as the default.");
       }
       const permissionsDetected = onboardingDetectedSet().has("permissions");
-      if (state.boot.native && (preset !== savedPreset || !permissionsDetected)) {
+      if (state.boot!.native && (preset !== savedPreset || !permissionsDetected)) {
         await request("/api/preferences", "PUT", {
           kind: "permissionPreset", preset, ...(full ? { confirmFullAccess: true } : {}),
         });
-        if (state.boot.preferences?.defaults) state.boot.preferences.defaults.permissionPreset = preset;
+        if (state.boot!.preferences?.defaults) state.boot!.preferences.defaults.permissionPreset = preset;
       }
       const addSteps = ["model"];
       if (project.workspace && !isScratchProject(project)) {
         addSteps.unshift("project");
-        if (state.boot.trust?.trusted) addSteps.push("trust");
+        if (state.boot!.trust?.trusted) addSteps.push("trust");
       }
-      if (state.boot.native || permissionsDetected) addSteps.push("permissions");
+      if (state.boot!.native || permissionsDetected) addSteps.push("permissions");
       await syncOnboarding({ addSteps, completed: true, dismissed: false });
       onboardingUi.pending = false;
       onboardingUi.status = "";
       closeOnboardingWizard();
       renderChatEmptyState();
       notice("Setup complete. View your checklist in Settings → About.", "success");
-      void reloadBoot().catch((error) => notice(error.message));
+      void reloadBoot().catch((error: Error) => notice(error.message));
     } catch (error) {
       onboardingUi.pending = false;
-      onboardingUi.error = error.message;
+      onboardingUi.error = (error as Error).message;
       onboardingUi.status = "";
       if (onboardingUi.wizardOpen) renderOnboardingWizard();
     }
   }
 
-  function openOnboardingChecklist(opener) {
+  function openOnboardingChecklist(opener?: HTMLElement) {
     if (!onboardingState() || !canOpenSetup()) return;
     onboardingUi.checklistOpen = true;
-    onboardingUi.checklistOpener = opener ?? document.activeElement;
+    onboardingUi.checklistOpener = opener ?? document.activeElement as HTMLElement | null;
     $("onboarding-checklist").hidden = false;
     $("onboarding-checklist-status").textContent = "";
     renderOnboardingChecklist();
-    $("onboarding-checklist").showModal();
-    void syncOnboarding().catch(error => { $("onboarding-checklist-status").textContent = error.message; });
-    $("onboarding-checklist").querySelector(".onboarding-dialog")?.focus({ preventScroll: true });
+    $<HTMLDialogElement>("onboarding-checklist").showModal();
+    void syncOnboarding().catch((error: Error) => { $("onboarding-checklist-status").textContent = error.message; });
+    $("onboarding-checklist").querySelector<HTMLElement>(".onboarding-dialog")?.focus({ preventScroll: true });
   }
 
   function closeOnboardingChecklist() {
     if (onboardingUi.pending) return;
     onboardingUi.checklistOpen = false;
-    $("onboarding-checklist").close();
+    $<HTMLDialogElement>("onboarding-checklist").close();
     $("onboarding-checklist").hidden = true;
     const opener = onboardingUi.checklistOpener;
     onboardingUi.checklistOpener = null;
     restoreSetupFocus(opener);
   }
 
-  async function toggleOnboardingStep(id, done) {
+  async function toggleOnboardingStep(id: string, done: boolean) {
     if (onboardingUi.pending) return;
     onboardingUi.pending = true;
     $("onboarding-checklist-status").textContent = "";
@@ -753,11 +851,11 @@ export function mountOnboarding(deps) {
     try {
       await syncOnboarding(done ? { addSteps: [id] } : { removeSteps: [id] });
     } catch (error) {
-      $("onboarding-checklist-status").textContent = error.message;
+      $("onboarding-checklist-status").textContent = (error as Error).message;
     } finally {
       onboardingUi.pending = false;
       renderOnboardingChecklist();
-      $("onboarding-step-" + id)?.focus({ preventScroll: true });
+      $<HTMLElement | null>("onboarding-step-" + id)?.focus({ preventScroll: true });
     }
   }
 
@@ -789,12 +887,12 @@ export function mountOnboarding(deps) {
       item.append(input, label);
       list.append(item);
     }
-    const focused = body.contains(document.activeElement) ? document.activeElement.id : "";
+    const focused = body.contains(document.activeElement) ? document.activeElement!.id : "";
     body.replaceChildren(list);
-    if (focused) $(focused)?.focus({ preventScroll: true });
-    const dismiss = $("onboarding-checklist-dismiss");
-    const complete = $("onboarding-checklist-complete");
-    const reopen = $("onboarding-checklist-reopen");
+    if (focused) $<HTMLElement | null>(focused)?.focus({ preventScroll: true });
+    const dismiss = $<HTMLButtonElement>("onboarding-checklist-dismiss");
+    const complete = $<HTMLButtonElement>("onboarding-checklist-complete");
+    const reopen = $<HTMLButtonElement>("onboarding-checklist-reopen");
     dismiss.disabled = complete.disabled = reopen.disabled = onboardingUi.pending;
     const onboarding = onboardingState();
     const allDone = onboardingSteps().every((step) => onboardingStepDone(step.id));
@@ -815,7 +913,7 @@ export function mountOnboarding(deps) {
       notice("Checklist dismissed.", "info");
     } catch (error) {
       onboardingUi.pending = false;
-      $("onboarding-checklist-status").textContent = error.message;
+      $("onboarding-checklist-status").textContent = (error as Error).message;
       if (onboardingUi.checklistOpen) renderOnboardingChecklist();
     }
   }
@@ -831,18 +929,18 @@ export function mountOnboarding(deps) {
       notice("Setup marked complete.", "success");
     } catch (error) {
       onboardingUi.pending = false;
-      $("onboarding-checklist-status").textContent = error.message;
+      $("onboarding-checklist-status").textContent = (error as Error).message;
       if (onboardingUi.checklistOpen) renderOnboardingChecklist();
     }
   }
 
-  $("onboarding-checklist-open").onclick = (event) => openOnboardingChecklist(event.currentTarget);
+  $("onboarding-checklist-open").onclick = (event) => openOnboardingChecklist(event.currentTarget as HTMLElement);
   $("onboarding-checklist-close").onclick = closeOnboardingChecklist;
   $("onboarding-checklist-dismiss").onclick = () => void dismissChecklist();
   $("onboarding-checklist-complete").onclick = () => void completeChecklist();
   $("onboarding-checklist-reopen").onclick = () => {
     closeOnboardingChecklist();
-    openOnboardingWizard({ start: firstIncompleteWizardStep(), opener: $("onboarding-checklist-open") });
+    openOnboardingWizard({ start: firstIncompleteWizardStep(), opener: $<HTMLElement>("onboarding-checklist-open") });
   };
   $("empty-setup-model").onclick = $("composer-setup-model").onclick = () => openOnboardingProviderDialog();
   $("empty-start-chat").onclick = () => {
@@ -880,19 +978,19 @@ export function mountOnboarding(deps) {
   // The setup dialogs handle their own Escape key and keep Tab inside the step.
   for (const dialog of [$("onboarding"), $("onboarding-checklist")]) {
     dialog.addEventListener("keydown", event => {
-      if (event.defaultPrevented || event.isComposing || $("dialog").open) return;
+      if (event.defaultPrevented || event.isComposing || $<HTMLDialogElement>("dialog").open) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         if (dialog === $("onboarding")) void skipOnboarding();
         else closeOnboardingChecklist();
       } else if (event.key === "Tab") {
-        const controls = [...dialog.querySelectorAll("button:enabled, input:enabled, select:enabled")]
-          .filter(control => control.getClientRects().length && (control.type !== "radio" || control.checked));
+        const controls = [...dialog.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>("button:enabled, input:enabled, select:enabled")]
+          .filter(control => control.getClientRects().length && (control.type !== "radio" || (control as HTMLInputElement).checked));
         const first = controls[0];
         const last = controls.at(-1);
-        const current = document.activeElement;
-        if (!first || (event.shiftKey ? current === first || !controls.includes(current) : current === last)) {
+        const current = document.activeElement as typeof first | null;
+        if (!first || (event.shiftKey ? current === first || !controls.includes(current!) : current === last)) {
           event.preventDefault();
           (event.shiftKey ? last : first)?.focus();
         }
