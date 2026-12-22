@@ -51,7 +51,12 @@ import type { ModelPrice } from "../config/index.js";
 
 const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "conversationSearch", "sourceList", "sourceRead",
   "loadSkill", "loadRule"]);
-const EDIT_TOOLS = new Set(["writeFile", "editFile", "applyPatch", "memoryWrite"]);
+const EDIT_TOOLS = new Set(["writeFile", "editFile", "applyPatch", "memoryWrite", "git_commit", "git_push", "git_pull_request"]);
+/**
+ * Host tools that ask the user themselves, through HostToolContext.confirm, with what they will really do (files, branch,
+ * commits). The loop only applies deny rules and plan or read-only mode to them, so the user is not asked twice.
+ */
+const SELF_CONFIRMING_TOOLS = new Set(["git_commit", "git_push", "git_pull_request"]);
 
 export type PermissionMode = PlanPermissionMode | "bypass";
 
@@ -66,6 +71,8 @@ export interface ToolApprovalRequest {
   scope?: string;
   /** Set by the desktop when the user may allow this request for the rest of the run. */
   canRemember?: boolean;
+  /** The tool asks every time (ToolSpec.approval "always"): never auto-allowed, never remembered. */
+  always?: boolean;
 }
 
 export type ToolApprover = (request: ToolApprovalRequest) => Promise<boolean>;
@@ -485,6 +492,12 @@ export interface HostToolContext {
   signal?: AbortSignal;
   callId: string;
   parent?: HostToolParent;
+  /**
+   * Ask the user before a consequential step, with arguments the tool computed. Without `always`, an allow rule or
+   * Full Access answers instead, like any tool approval; with it, the user is asked every time. Resolves false when
+   * nobody can be asked.
+   */
+  confirm?(request: { reason: string; args: Record<string, unknown>; always?: boolean }): Promise<boolean>;
 }
 
 export type HostToolParent = Pick<AgentLoopOptions, "provider" | "model" | "sources" | "memoryDirectory" | "agentSettings" |
@@ -580,7 +593,7 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
       .filter(({ spec }) => spec.name !== "loadRule" || rules.some((rule) => rule.activation === "agent"));
     const tools =
       permissionMode === "plan"
-        ? allTools.filter(({ spec, source }) => source === "host" || (source === "browser" ? BROWSER_PLAN_TOOLS.has(spec.name) : plan.isAllowed(spec.name, "plan")))
+        ? allTools.filter(({ spec, source }) => (source === "host" && !EDIT_TOOLS.has(spec.name)) || (source === "browser" ? BROWSER_PLAN_TOOLS.has(spec.name) : plan.isAllowed(spec.name, "plan")))
         // A read-only sandbox can still run read-only shell commands, but there
         // is no reason to advertise mutation tools that are guaranteed to fail.
         : sandbox.getMode() === "read-only"
@@ -727,7 +740,8 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
       }
     }
     let content = toolResult.content;
-    if (toolResult.error) {
+    // A stopped run ends its calls with "Run stopped"; that is no repeated failure.
+    if (toolResult.error && !opts.signal?.aborted) {
       const key = `${call.name}:${canonicalJson(call.args)}`;
       failingCount = key === failingKey ? failingCount + 1 : 1;
       failingKey = key;
@@ -843,14 +857,14 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
     // Compaction is lossy; invariant instructions are re-read from their
     // current sources instead of trusting whatever survived the window.
     const compactionSpan = telemetry.startSpan("penguin.compaction", { "penguin.turn": turns }, runSpan);
-    compaction.passes++;
-    const reloaded = await reloadInvariants().catch(() => [] as string[]);
-    compaction.reloads++;
     const planned = planCompaction(messages, planOptions);
     if (planned.compactedNow === 0) {
       compactionSpan.end();
       return planned;
     }
+    compaction.passes++;
+    const reloaded = await reloadInvariants().catch(() => [] as string[]);
+    compaction.reloads++;
     compaction.droppedMessages += planned.compactedNow;
     const system = messages.filter((message) => message.role === "system");
     const keptNonSystem = planned.messages.filter((message) => message.role !== "system");
@@ -1206,7 +1220,6 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
         if (opts.guidance?.hasSteerPending?.() && !opts.signal?.aborted) {
           preTakenGuidance.push(...opts.guidance.take());
           const skipped = pending.slice(index);
-          skippedToolCalls += skipped.length;
           await emit(opts.ui, { type: "recovery", data: { kind: "steered", skippedToolCalls: skipped.length } });
           await closeCalls(skipped, TURN_STEERED_SKIPPED_RESULT);
           break;
@@ -1545,7 +1558,7 @@ async function runOneTool(
     if (sandboxError) return toolError(call, sandboxError);
     if (signal?.aborted) return toolError(call, "Run stopped");
 
-    const permission = await checkPermission(call.name, effective, ctx, tool.source, call.id);
+    const permission = await checkPermission(call.name, effective, ctx, tool.source, call.id, tool.spec.approval === "always");
     if (signal?.aborted) return toolError(call, "Run stopped");
     if (permission !== "allow") return toolError(call, permission);
 
@@ -1584,7 +1597,8 @@ async function runOneTool(
       }
       result = rest;
     } else if (tool.source === "host" && ctx.opts.hostTools) {
-      result = await ctx.opts.hostTools.execute(call.name, effective, { signal, callId: call.id, parent: hostToolParent(ctx) });
+      result = await ctx.opts.hostTools.execute(call.name, effective, { signal, callId: call.id, parent: hostToolParent(ctx),
+        confirm: (request) => confirmHostStep(call.name, call.id, request, ctx) });
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
     } else {
@@ -1809,9 +1823,11 @@ async function checkPermission(
   ctx: ToolRunContext,
   source: PreparedTool["source"] = "builtin",
   callId?: string,
+  always = false,
 ): Promise<string> {
   const browser = source === "browser";
   const host = source === "host";
+  if (ctx.permissionMode === "plan" && host && EDIT_TOOLS.has(tool)) return `Permission denied: ${tool} is not available in plan mode`;
   if (ctx.permissionMode === "plan" && !host && !(browser ? BROWSER_PLAN_TOOLS.has(tool) : ctx.plan.isAllowed(tool, "plan"))) {
     return `Permission denied: ${tool} is not available in plan mode`;
   }
@@ -1826,15 +1842,19 @@ async function checkPermission(
     (ctx.permissionMode === "accept-edits" && EDIT_TOOLS.has(tool));
   const decision: PermissionDecision = ctx.permissions.checkTool(tool, args, allowByDefault);
   if (decision === "deny") return `Permission denied for tool: ${tool}`;
-  if (decision === "allow") return "allow";
-  if (ctx.permissionMode === "bypass") return "allow";
+  // The tool asks through confirmHostStep once it knows what it will do.
+  if (host && SELF_CONFIRMING_TOOLS.has(tool)) return "allow";
+  // An always-ask tool skips both shortcuts: no allow rule or approval mode answers for the user.
+  if (!always && decision === "allow") return "allow";
+  if (!always && ctx.permissionMode === "bypass") return "allow";
 
   const request: ToolApprovalRequest = {
     tool,
     args,
-    reason: `Tool "${tool}" requires approval`,
+    reason: always ? `Tool "${tool}" asks every time` : `Tool "${tool}" requires approval`,
     turn: ctx.turns,
     ...(callId ? { callId } : {}),
+    ...(always ? { always: true } : {}),
   };
   // Run approval_request hook
   const approvalHook = await ctx.hooks.run("approval_request", { tool, args, turn: ctx.turns, workspace: ctx.workspace }, ctx.opts.signal);
@@ -1848,6 +1868,20 @@ async function checkPermission(
   return (await ctx.opts.approveTool(request))
     ? "allow"
     : `Permission denied by user for tool: ${tool}`;
+}
+
+/** HostToolContext.confirm: the approval path of checkPermission, with the tool's own arguments. */
+async function confirmHostStep(tool: string, callId: string,
+  request: { reason: string; args: Record<string, unknown>; always?: boolean }, ctx: ToolRunContext): Promise<boolean> {
+  const always = request.always === true;
+  if (ctx.opts.signal?.aborted) return false;
+  const decision = ctx.permissions.checkTool(tool, request.args, false);
+  if (decision === "deny") return false;
+  if (!always && (decision === "allow" || ctx.permissionMode === "bypass")) return true;
+  const approvalHook = await ctx.hooks.run("approval_request", { tool, args: request.args, turn: ctx.turns, workspace: ctx.workspace },
+    ctx.opts.signal);
+  if (ctx.opts.signal?.aborted || (approvalHook && !approvalHook.allowed) || !ctx.opts.approveTool) return false;
+  return ctx.opts.approveTool({ tool, args: request.args, reason: request.reason, turn: ctx.turns, callId, ...(always ? { always: true } : {}) });
 }
 
 function validateSandbox(

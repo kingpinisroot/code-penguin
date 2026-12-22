@@ -88,6 +88,8 @@ const desktopOptions = {
   format: "esm",
   bundle: true,
   sourcemap: true,
+  // The terminal's PTY is a native module: it loads from node_modules at run time.
+  external: ["node-pty"],
 };
 // Runs in its own process. The speech library loads native files, so it stays a package.
 const dictationOptions = {

@@ -27,6 +27,11 @@ const NON_REMEMBERABLE_TOOLS = new Set([
   "Codex permissions",
   "Codex file changes",
   "Repeat interrupted request",
+  // Always-ask tools: also refused here, so a request that lost its `always` flag on the way is still never remembered.
+  "git_push",
+  "git_pull_request",
+  // Each commit is its own decision: the card shows its message and files.
+  "git_commit",
 ]);
 const GENERIC_FALLBACK_TOOL = /^(?:Antigravity|OpenCode|Claude Code|Codex) tool$/;
 const LAZY_SERVER_KEYS = ["ServerName", "serverName", "server"] as const;

@@ -2,6 +2,10 @@
 
 A sidechat is a separate, text-only conversation attached to an existing chat. The user can ask it about the chat, for example "what is the agent doing?", while the chat's main run keeps going. It answers from a bounded snapshot of the chat and its own earlier messages.
 
+## Renderer navigation
+
+Side Chat is the `sidechat` leaf of Tools. Its tab, the Chat Details section and the command palette open the same conversation. Switching to Git or suspending Tools in Settings keeps the conversation and draft alive. Hiding the panel does not stop a running reply. On return, readers who scrolled up retain their position and readers at the end follow the latest reply.
+
 Implementation:
 - `src/desktop/sidechat.ts`: limits, snapshot, store, run manager and model call.
 - `src/desktop/sidechat-api.ts`: routes.

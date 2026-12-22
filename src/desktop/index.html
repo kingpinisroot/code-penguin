@@ -190,12 +190,13 @@ SOFTWARE.
   </svg>
   <div class="shell">
     <header class="titlebar">
-      <button id="menu" class="icon" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-panel"></use></svg></button>
+      <button id="menu" class="icon" aria-label="Toggle main sidebar" aria-controls="sidebar" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-panel"></use></svg></button>
       <nav class="trail" aria-label="Breadcrumb">
         <button id="back-to-chat" data-view="chat" aria-current="page" class="quiet-button back-to-chat" type="button" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg><span>Chat</span></button>
         <button type="button" id="breadcrumb-project" class="quiet-button" aria-controls="project-picker"></button>
         <span id="area" role="heading" aria-level="1"><button type="button" id="breadcrumb-area" class="quiet-button">Chat</button></span>
         <button type="button" id="breadcrumb" class="quiet-button"></button>
+        <span id="chat-worktree" class="worktree-badge" hidden></span>
         <span id="breadcrumb-tab" hidden><button type="button" class="quiet-button" id="breadcrumb-stage"><span></span></button><button type="button" class="quiet-button" id="breadcrumb-file" hidden></button></span>
       </nav>
       <div class="titlebar-actions">
@@ -220,14 +221,15 @@ SOFTWARE.
             <button id="delete" class="quiet-button danger"><svg class="icon-svg" aria-hidden="true"><use href="#i-trash"></use></svg>Delete chat</button>
           </div>
         </details>
-        <button type="button" class="icon" id="activity-toggle" title="Toggle chat details" aria-label="Toggle chat details" aria-controls="activity-panel" aria-expanded="false" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-details"></use></svg></button>
-        <button type="button" class="icon" id="workbench-toggle" title="Toggle workbench" aria-label="Toggle workbench" aria-controls="workbench" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-workbench"></use></svg></button>
+        <button type="button" class="icon" id="workbench-toggle" title="Toggle Git" aria-label="Toggle Git" aria-controls="workbench" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-fork"></use></svg></button>
+        <button type="button" class="icon" id="activity-toggle" title="Toggle tools" aria-label="Toggle tools" aria-controls="workbench" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-workbench"></use></svg></button>
       </div>
     </header>
     <div id="sidebar-scrim" aria-hidden="true" hidden></div>
     <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
       <div class="brand"><img src="/code-penguin.png" alt="" width="32" height="32"><strong>Code Penguin</strong>
         <button id="new" class="new" type="button" aria-label="New chat" title="New chat (Ctrl+N)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-new-chat"></use></svg></button>
+        <button id="new-worktree" class="icon" type="button" aria-label="New chat in worktree" title="New chat in worktree" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-fork"></use></svg></button>
       </div>
       <nav class="workspace-integrations" aria-label="Integrations">
         <div class="integration-row">
@@ -642,6 +644,7 @@ SOFTWARE.
                 <button type="button" data-settings="chat-input" title="Chat &amp; Input"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg><span>Chat &amp; Input</span><i class="nav-dot" data-nav-dot="chat-input" role="img" hidden></i></button>
                 <button type="button" data-settings="voice" title="Voice"><svg class="icon-svg" aria-hidden="true"><use href="#i-microphone"></use></svg><span>Voice</span><i class="nav-dot" data-nav-dot="voice" role="img" hidden></i></button>
                 <button type="button" data-settings="notifications" title="Notifications"><svg class="icon-svg" aria-hidden="true"><use href="#i-bell"></use></svg><span>Notifications</span><i class="nav-dot" data-nav-dot="notifications" role="img" hidden></i></button>
+                <button type="button" data-settings="background" title="Background"><svg class="icon-svg" aria-hidden="true"><use href="#i-workbench"></use></svg><span>Background</span><i class="nav-dot" data-nav-dot="background" role="img" hidden></i></button>
                 <button type="button" data-settings="shortcuts" title="Shortcuts"><svg class="icon-svg" aria-hidden="true"><use href="#i-keyboard"></use></svg><span>Shortcuts</span><i class="nav-dot" data-nav-dot="shortcuts" role="img" hidden></i></button>
               </div>
               <div role="group" aria-labelledby="settings-group-intelligence">
@@ -702,6 +705,22 @@ SOFTWARE.
                 </div>
                 <p id="theme-status" class="save-hint" role="status"></p>
                 <div id="theme-grid" aria-label="Themes" role="group"></div>
+              </section>
+              <section class="section-block" data-subsection="wallpaper" data-label="Wallpaper" data-setting-id="interface.wallpaper" data-save="auto">
+                <h2>Wallpaper</h2>
+                <fieldset id="wallpaper-controls">
+                  <p class="muted">Choose an image or a T3 theme with an embedded image. Custom CSS is not imported.</p>
+                  <input hidden type="file" id="wallpaper-file" accept=".json,.css,image/png,image/jpeg,image/gif,image/webp,image/avif">
+                  <button type="button" id="wallpaper-import">Import wallpaper…</button>
+                  <div id="wallpaper-options" hidden>
+                    <div id="wallpaper-preview"></div>
+                    <label><input id="wallpaper-enabled" type="checkbox"> Show in chat</label>
+                    <label>Dim <input type="range" min="0" max="90" id="wallpaper-dim"><output></output></label>
+                    <label>Blur <input type="range" min="0" max="40" id="wallpaper-blur"><output></output></label>
+                    <button type="button" id="wallpaper-remove">Remove</button>
+                  </div>
+                </fieldset>
+                <p id="wallpaper-status" role="status"></p>
               </section>
               <form id="appearance" class="section-block" data-subsection="appearance" data-label="Display" data-save="auto">
                 <div class="section-actions"><h2>Display <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span id="appearance-status">Saves automatically</span><span id="appearance-announcement" class="sr-only" role="status"></span></div>
@@ -843,11 +862,21 @@ SOFTWARE.
                 <p class="muted">Your system’s notification settings can still block notifications or sounds.</p>
               </form>
             </div>
+            <div data-settings-panel="background" hidden>
+              <form id="background-settings" class="section-block" data-subsection="startup" data-label="Background" data-save="auto">
+                <div class="section-actions"><h2>Background <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
+                <div class="setting" data-setting-id="background.tray"><label class="runtime-check"><input type="checkbox" name="keepRunning"> Keep running in the tray when the window closes</label></div>
+                <p class="muted" id="tray-hint">Runs can continue after you close the window. Choose Quit from the tray to stop Code Penguin.</p>
+                <div class="setting" data-setting-id="background.login"><label class="runtime-check"><input type="checkbox" name="startAtLogin"> Start Code Penguin when you log in</label></div>
+                <p class="muted" id="login-hint">Automatic startup requires the .deb installation.</p>
+              </form>
+            </div>
             <div data-settings-panel="shortcuts" hidden>
               <section class="section-block" data-subsection="keymap" data-label="Keyboard shortcuts">
-                <h2>Keyboard shortcuts</h2>
+                <div class="section-actions"><h2>Keyboard shortcuts</h2><button type="button" id="reset-shortcuts">Reset all</button></div>
+                <p id="shortcut-status" role="status">Select a shortcut and press a combination. Escape cancels.</p>
                 <div id="settings-shortcuts"></div>
-                <p class="muted">Shortcuts are fixed in this version. Run shortcuts depend on the active runtime and chat settings.</p>
+                <p class="muted">Run shortcuts depend on the active runtime and chat settings.</p>
               </section>
             </div>
             <div data-settings-panel="models" hidden>
@@ -1084,17 +1113,18 @@ SOFTWARE.</pre>
       <div class="wb-top">
         <button type="button" class="quiet-button" id="workbench-back"><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg>Back to chat</button>
         <div id="workbench-groups" role="group" aria-label="Workbench groups">
-          <button type="button" class="quiet-button" data-section="Work">Work</button>
-          <button type="button" class="quiet-button" data-section="Context">Context</button>
+          <strong id="git-heading">Git</strong>
           <button type="button" class="quiet-button" data-section="Tools">Tools</button>
+          <button type="button" class="quiet-button" data-section="Context">Context</button>
         </div>
         <div role="tablist" aria-label="Workbench">
-          <button role="tab" data-group="Work" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0" aria-label="Files" title="Files"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use><use class="active-icon" href="#i-folder-active"></use></svg><span class="tab-label">Files</span></button>
-          <button role="tab" data-group="Work" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1" aria-label="Diffs" title="Diffs"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg><span class="tab-label">Diffs</span></button>
-          <button role="tab" data-group="Work" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1" aria-label="AI Review" title="AI Review"><svg class="icon-svg" aria-hidden="true"><use href="#i-review"></use></svg><span class="tab-label">AI Review</span></button>
-          <button role="tab" data-group="Context" id="tab-details" aria-controls="activity-panel" aria-selected="false" tabindex="-1" aria-label="Chat Details" title="Chat Details"><svg class="icon-svg" aria-hidden="true"><use href="#i-details"></use></svg><span class="tab-label">Chat Details</span></button>
-          <button role="tab" data-group="Context" id="tab-drafts" aria-describedby="draft-count" aria-controls="panel-drafts" aria-selected="false" tabindex="-1" aria-label="Memory Drafts" title="Memory Drafts"><svg class="icon-svg" aria-hidden="true"><use href="#i-drafts"></use></svg><span class="tab-label">Memory Drafts</span><span id="draft-count"></span></button>
-          <button role="tab" data-group="Context" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" aria-label="Artifacts" title="Artifacts"><svg class="icon-svg" aria-hidden="true"><use href="#i-artifacts"></use></svg><span class="tab-label">Artifacts</span></button>
+          <button role="tab" data-group="Tools" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0" aria-label="Files" title="Files"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use><use class="active-icon" href="#i-folder-active"></use></svg><span class="tab-label">Files</span></button>
+          <button role="tab" data-group="Tools" id="tab-terminal" aria-controls="panel-terminal" aria-selected="false" tabindex="-1" aria-label="Terminal" title="Terminal"><svg class="icon-svg" aria-hidden="true"><use href="#i-terminal"></use></svg><span class="tab-label">Terminal</span></button>
+          <button role="tab" data-group="Git" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1" aria-label="Diffs" title="Diffs"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg><span class="tab-label">Diffs</span></button>
+          <button role="tab" data-group="Git" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1" aria-label="AI Review" title="AI Review"><svg class="icon-svg" aria-hidden="true"><use href="#i-review"></use></svg><span class="tab-label">AI Review</span></button>
+          <button role="tab" data-group="Context" id="tab-details" aria-describedby="details-count" aria-controls="activity-panel" aria-selected="false" tabindex="-1" aria-label="Chat Details" title="Chat Details"><svg class="icon-svg" aria-hidden="true"><use href="#i-details"></use></svg><span class="tab-label">Chat Details</span><span id="details-count" class="context-count"></span></button>
+          <button role="tab" data-group="Context" id="tab-drafts" aria-describedby="draft-count" aria-controls="panel-drafts" aria-selected="false" tabindex="-1" aria-label="Memory Drafts" title="Memory Drafts"><svg class="icon-svg" aria-hidden="true"><use href="#i-drafts"></use></svg><span class="tab-label">Memory Drafts</span><span id="draft-count" class="context-count"></span></button>
+          <button role="tab" data-group="Context" id="tab-artifacts" aria-describedby="artifacts-count" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" aria-label="Artifacts" title="Artifacts"><svg class="icon-svg" aria-hidden="true"><use href="#i-artifacts"></use></svg><span class="tab-label">Artifacts</span><span id="artifacts-count" class="context-count"></span></button>
           <button role="tab" data-group="Tools" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1" aria-label="Browser" title="Browser"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg><span class="tab-label">Browser</span></button>
           <button role="tab" data-group="Tools" id="tab-sidechat" aria-controls="panel-sidechat" aria-selected="false" tabindex="-1" aria-label="Side Chat" title="Side Chat"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg><span class="tab-label">Side Chat</span></button>
         </div>
@@ -1106,7 +1136,6 @@ SOFTWARE.</pre>
         <header>
           <button type="button" id="details-back"><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg>Back</button>
           <h2>Chat details</h2>
-          <button type="button" id="details-split" aria-pressed="false">Split</button>
           <button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
         </header>
       </section>
@@ -1143,6 +1172,7 @@ SOFTWARE.</pre>
         </form>
         <small id="sidechat-context">Each question uses saved steps up to send time. Live text and attachments are excluded. Sidechat has no tools.</small>
       </section>
+      <section id="panel-terminal" role="tabpanel" aria-labelledby="tab-terminal" hidden></section>
       <section id="panel-files" role="tabpanel" aria-labelledby="tab-files">
         <div class="wb-bar">
           <span class="wb-heading"></span>

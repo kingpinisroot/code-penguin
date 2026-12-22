@@ -221,6 +221,8 @@ Codex transcripts saved before this revision have no `activities`, so their sour
 
 ## 5. Side-panel sections and their APIs
 
+Tools remains available when the conversation has no activity. Its Context group contains Chat Details, Memory Drafts and Artifacts. Each has a separate count. Chat Details displays an empty message when all its sections are hidden. New activity marks Tools and Chat Details until the leaf is visible, including across Settings suspension. Changes opens Git → Diffs and Side Chat opens within Tools. The former Details split no longer creates a second column.
+
 | Section | Show when | Data |
 | --- | --- | --- |
 | Changes | `GET /api/git/status` returns `repository: true` and `files.length > 0` | Header: `repoName` and the line totals `stats.additions` / `stats.deletions` (revision 3; a lower bound when `stats.truncated`, see `WORKBENCH_CONTRACT.md`). Existing: `counts` and `files` from `/api/git/status`, pages from `/api/git/changes`, per-file `/api/git/diff`; refresh on `git_changed`/`workspace_changed` from `GET /api/workbench/events` (`WORKBENCH_CONTRACT.md`). These are project-workspace changes, not per-conversation. Per-call edits in this chat are the inline `changes` artifacts on tool items. A non-Git workspace is `repository: false`, not an error; failures use the workbench error shape (`git_unavailable`, `git_failed`, `git_timeout`, …): hide the section or show its message. |

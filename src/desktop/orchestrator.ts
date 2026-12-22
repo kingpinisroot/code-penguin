@@ -557,7 +557,8 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     await new Promise<void>((resolve, reject) => {
       const grant = () => { signal.removeEventListener("abort", cancel); resolve(); };
       const cancel = () => {
-        waiting.splice(waiting.indexOf(grant), 1);
+        const index = waiting.indexOf(grant);
+        if (index >= 0) waiting.splice(index, 1);
         reject(new Error("The delegated task was stopped before it started."));
       };
       waiting.push(grant);
@@ -1057,12 +1058,14 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     const links = linkedSignal([run.signal, handle?.signal, cancel.signal]);
     let announce: (start: BackgroundStart) => void = () => undefined;
     const announced = new Promise<BackgroundStart>((resolve) => { announce = resolve; });
+    // A queued call can get its slot before the task below is recorded; the record then starts as running.
+    let slotTaken = false;
     const work = execute();
     if (!inBackground) return work;
     // A call that fails before its helper is announced (an unknown model, say) fails as usual.
     const start = await Promise.race([announced, work.then(() => { throw new Error("The delegated task ended before it started."); },
       (error: unknown) => { throw links.signal.aborted ? new Error("The run has stopped.") : error; })]);
-    const task: Task = { id: subagentId, name: start.name, state: start.status, cancel, delivered: false,
+    const task: Task = { id: subagentId, name: start.name, state: slotTaken ? "running" : start.status, cancel, delivered: false,
       identity: { name: start.name, runtime: start.runtime, runtimeLabel: start.runtimeLabel, model: start.model, provider: start.provider },
       startedAt: new Date().toISOString() };
     tasks.set(subagentId, task);
@@ -1115,6 +1118,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
           if (mustWait) {
             try { await slot; }
             catch (error) { neverStarted = error; throw error; }
+            slotTaken = true;
             started = Date.now();
             const task = tasks.get(subagentId);
             if (task) task.state = "running";

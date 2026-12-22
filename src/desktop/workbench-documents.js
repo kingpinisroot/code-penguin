@@ -171,6 +171,7 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
   }
 
   function refreshMenus() {
+    $("artifacts-count").textContent = catalog?.size || "";
     for (const menu of $("messages").querySelectorAll(".artifact-menu")) updateMenu(menu);
   }
 
@@ -385,6 +386,7 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
       if (id === sessionId && generation) return;
       sessionId = id;
       catalog = undefined;
+      $("artifacts-count").textContent = "";
       contents.clear();
       void list(true);
     },

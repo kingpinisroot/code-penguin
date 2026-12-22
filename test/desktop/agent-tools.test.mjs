@@ -242,3 +242,27 @@ test("secrets reach one shell command as environment variables and request_secre
   assert.equal(desktopTools(binding).secrets, undefined);
   assert.ok(!desktopTools(binding).specs.some(({ name }) => name === "request_secret"));
 });
+
+test("ask_user and the Git tools are offered to Penguin's own agent only", async (t) => {
+  const { binding, context } = await fixture(t);
+  const calls = [];
+  const git = {
+    commit: async (args, ctx) => { calls.push(["commit", args, typeof ctx.confirm]); return { commit: { sha: "abc" } }; },
+    push: async () => ({}),
+    pullRequest: async () => ({}),
+  };
+  const ask = async (args) => { calls.push(["ask", args]); return { answers: [] }; };
+  const native = desktopTools({ ...binding, ask, git });
+  assert.deepEqual(native.specs.map(({ name }) => name),
+    ["artifactWrite", "proposeMemory", "ask_user", "git_commit", "git_push", "git_pull_request"]);
+  assert.equal(native.specs.some(({ approval }) => approval === "always"), false, "Git tools ask through confirm, not the marker");
+  await native.execute("ask_user", { questions: [] }, context("q1"));
+  await native.execute("git_commit", { message: "m" }, { ...context("g1"), confirm: async () => true });
+  assert.deepEqual(calls.map(([name]) => name), ["ask", "commit"]);
+  assert.equal(calls[1][2], "function");
+
+  const external = externalDesktopTools({ ...binding, ask, git }, new PermissionEngine([], "allow"), new AbortController().signal);
+  assert.deepEqual(external.specs.map(({ name }) => name), ["artifactWrite", "proposeMemory"]);
+  await assert.rejects(external.call("git_push", {}, "x"), /Unknown tool|not allow/);
+  await assert.rejects(external.call("ask_user", { questions: [] }, "y"), /Unknown tool|not allow/);
+});

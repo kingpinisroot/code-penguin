@@ -1,3 +1,6 @@
+import { editFile } from "./workbench-editor.js";
+import { mountTerminals } from "./workbench-terminal.js";
+import { destinations, destinationOf } from "./commands.js";
 import { gitControls } from "./workbench-git.js";
 import { mountActivityPanel } from "./activity-panel.js";
 import { mountDocuments } from "./workbench-documents.js";
@@ -28,12 +31,17 @@ function failureText({ code, message, details }) {
   return message;
 }
 
-export function mountWorkbench({ $, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration, onNavigate, browserHost, serverNow, stopHelper }) {
+export function mountWorkbench({ $, modal, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, syncProject, repositoryChanged, chat, documents, formatDuration, onNavigate, leaveSettings, browserHost, serverNow, stopHelper }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
   const panel = $("workbench");
-  const toggle = $("workbench-toggle");
+  const trigger = destination => $(destinations[destination].button);
+  const tools = trigger("Tools");
+  let suspended = false, suspendedRoute;
+  let destination;
+  let last = {};
+  const defaults = () => ({ Git: "diffs", Tools: window.penguinDesktop?.browser ? "browser" : "files" });
   const scrim = $("workbench-scrim");
   const main = document.querySelector("main");
   const sidebar = $("sidebar");
@@ -41,7 +49,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   const notifications = document.querySelector(".notifications");
   const tabs = [...panel.querySelectorAll('.wb-top [role="tab"]')];
   const tabList = tabs[0].parentElement;
-  const groups = [...$("workbench-groups").children];
+  const groups = [...$("workbench-groups").querySelectorAll("button")];
   const sectionOf = name => $("tab-" + name).dataset.group;
   for (const group of groups) {
     group.onclick = () => {
@@ -54,10 +62,20 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   const names = tabs.map(tab => tab.id.slice(4));
   const tabLabel = tab => tab.getAttribute("aria-label") ?? tab.textContent.trim();
   let pinned = [], recent = [];
+  const tabPreferences = new Map();
   const storageKey = () => "penguin-tabs:" + (project?.id ?? "");
   function rememberTabs() {
     if (!project) return;
-    try { localStorage.setItem(storageKey(), JSON.stringify({ active, pinned, recent })); }
+    try {
+      const panels = {};
+      for (const key of Object.keys(destinations)) {
+        const belongs = name => destinationOf(name) === key;
+        panels[key] = { active: last[key], pinned: pinned.filter(belongs), recent: recent.filter(belongs) };
+      }
+      const record = { version: 2, active, panels };
+      tabPreferences.set(storageKey(), record);
+      localStorage.setItem(storageKey(), JSON.stringify(record));
+    }
     catch { /* Keep this window's choices when storage is disabled. */ }
   }
   function syncOverflow() {
@@ -75,17 +93,32 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     syncOverflow();
   }
   function restoreTabs() {
-    let saved;
-    try { if (project) saved = JSON.parse(localStorage.getItem(storageKey())); } catch { /* Use defaults. */ }
+    let saved = tabPreferences.get(storageKey());
+    try { if (!saved && project) saved = JSON.parse(localStorage.getItem(storageKey())); } catch { /* Use defaults. */ }
     const valid = values => Array.isArray(values) ? [...new Set(values.filter(name => names.includes(name)))] : [];
-    active = names.includes(saved?.active) ? saved.active : "files";
-    pinned = valid(saved?.pinned);
-    recent = valid(saved?.recent);
+    last = defaults();
+    pinned = [];
+    recent = [];
+    for (const key of Object.keys(destinations)) {
+      const prefs = saved?.version === 2 ? saved.panels?.[key] : saved;
+      const belongs = name => destinationOf(name) === key;
+      pinned.push(...valid(prefs?.pinned).filter(belongs));
+      const history = valid(prefs?.recent).filter(belongs);
+      recent.push(...history);
+      last[key] = belongs(prefs?.active) ? prefs.active : history[0] ?? last[key];
+    }
+    try {
+      if (saved?.version !== 2 && localStorage.getItem("penguin-details-split:" + project?.id) === "true") {
+        recent = ["details", ...recent.filter(name => name !== "details")];
+        if (destinationOf(saved?.active) !== "Tools") last.Tools = "details";
+      }
+    } catch { /* Optional storage. */ }
+    active = names.includes(saved?.active) ? saved.active : last[destination ?? "Tools"];
     arrangeTabs();
   }
   function renderTabMenu() {
     tabMenu.replaceChildren();
-    const previous = recent.filter(name => name !== active).slice(0, 3);
+    const previous = recent.filter(name => name !== active && destinationOf(name) === destination).slice(0, 3);
     if (previous.length) {
       tabMenu.append(el("small", "Recent tabs"));
       for (const name of previous) {
@@ -94,9 +127,10 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
         tabMenu.append(row);
       }
     }
-    tabMenu.append(el("small", "All tabs"));
+    tabMenu.append(el("small", "All " + destination + " tabs"));
     for (const tab of tabList.children) {
       const name = tab.id.slice(4);
+      if (destinationOf(name) !== destination) continue;
       const row = el("div");
       const open = button(tabLabel(tab), () => reveal(name), "quiet-button");
       open.dataset.tab = name;
@@ -176,11 +210,12 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   const viewport = browserHost?.element instanceof Element ? browserHost.element : $("browser-viewport");
   const browserTab = names.includes(browserHost?.tab) ? browserHost.tab : "browser";
   const ownerTab = $("tab-" + browserTab);
-  const toggleLabel = toggle.ariaLabel;
   function markBrowserPending(pending) {
-    toggle.classList.toggle("browser-running", pending);
+    tools.classList.toggle("browser-running", pending);
     ownerTab.classList.toggle("browser-running", pending);
-    toggle.title = toggle.ariaLabel = pending ? "Show browser activity" : toggleLabel;
+    tools.title = pending ? "Show running browser" : destinations.Tools.label;
+    if (pending) tools.setAttribute("aria-description", tools.title);
+    else tools.removeAttribute("aria-description");
   }
   const host = {
     element: viewport,
@@ -191,8 +226,8 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     reveal() {
       if (typeof browserHost?.reveal === "function") return browserHost.reveal();
       if (!panel.contains(viewport)) return viewport.scrollIntoView({ block: "nearest" });
-      active = browserTab;
-      setOpen(true);
+      if (suspended) return markBrowserPending(true);
+      setOpen(true, { name: browserTab });
     },
   };
   const browser = mountBrowser($, transientMenus, {
@@ -207,32 +242,19 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       $("diffs-expand").focus({ preventScroll: true });
     } });
   function reveal(name) {
-    active = name;
-    setOpen(true);
-    $(`tab-${name}`).focus();
+    if (!destinationOf(name)) return;
+    if (suspended) leaveSettings();
+    setOpen(true, { name });
+    $("tab-" + name).focus();
   }
-  let openedForDetails = false, splitRequested = false;
-  const previousTab = () => recent.find(name => name !== "details") ?? "files";
-  function setSplit(enabled) {
-    splitRequested = enabled;
-    try {
-      if (project) localStorage.setItem("penguin-details-split:" + project.id, String(enabled));
-    } catch { /* Keep the choice in this window. */ }
-  }
+  let openedForDetails = false;
+  const previousTab = () => recent.find(name => name !== "details" && destinationOf(name) === "Tools") ?? "files";
   $("details-back").onclick = () => reveal(previousTab());
-  $("details-split").onclick = () => {
-    setSplit(!splitRequested);
-    reveal(splitRequested ? previousTab() : "details");
-  };
   function closeDetails() {
-    const previous = previousTab();
-    if (panel.classList.contains("details-split")) setSplit(false);
-    if (!openedForDetails) return reveal(previous);
+    if (!openedForDetails) return reveal(previousTab());
     setOpen(false);
-    active = previous;
-    rememberTabs();
   }
-  const activity = mountActivityPanel({ $, el, button, icon, request, formatDuration, markdown, reveal, closeDetails, serverNow, stopHelper,
+  const activity = mountActivityPanel({ $, el, button, icon, request, repositoryChanged, formatDuration, markdown, reveal, closeDetails, serverNow, stopHelper,
     toolActivity: chat.toolActivity, reasoningBlock: chat.reasoningBlock,
     notice, modal: documents.modal, patch, canRestore: chat.canRestore,
     restored(session) {
@@ -255,12 +277,15 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   let active = "files";
   let fullscreen = false;
   const fullscreenButton = $("browser-fullscreen");
-  let project, stopWatch;
+  let project, stopWatch, chatId, worktreePath;
+  const terminals = mountTerminals({ $, el, button, request, notice, context: () => ({ projectId: project?.id, session: chatId }) });
   const closeQuickOpen = quickOpen({ $, el, request, choose: openFile, currentProject: () => project });
   function openFile(path, deleted = false) {
-    active = deleted ? "diffs" : "files";
-    setOpen(true);
-    views[active].navigate({ path, kind: deleted ? "diff" : "file", staged: false });
+    if (suspended) leaveSettings();
+    const fromGit = destination === "Git" && !panel.hidden && !deleted;
+    setOpen(true, { name: deleted ? "diffs" : "files" });
+    if (active !== (deleted ? "diffs" : "files")) return;
+    views[active].navigate({ path, fromGit, kind: deleted ? "diff" : "file", staged: false });
     $(`${active}-expand`).focus({ preventScroll: true });
   }
   function watch() {
@@ -269,7 +294,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     void activity.git(project);
     if (project) {
       stopWatch = watchWorkspace({ projectId: project.id, request, status: $("wb-watch"),
-        syncProject: () => syncProject().catch((error) => notice(error.message)),
+        syncProject: changed => syncProject(changed).catch((error) => notice(error.message)),
         refresh(event) {
           if (event?.type === "artifact_changed" || event?.type === "memory_draft_changed") return docs.event(event.type, event);
           void activity.git(project);
@@ -367,14 +392,22 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   function activate(name, explicit = true) {
     if (tabMenu.matches(":popover-open")) tabMenu.hidePopover();
     if (name !== "details") openedForDetails = false;
-    if (name === "details") splitRequested = false;
+    const next = destinationOf(name);
+    if (!next || suspended) return;
+    if (active === "files" && name !== active && !views.files.leaveEditor()) return;
+    if (active === browserTab && name !== active) browser.hide();
+    const switched = destination !== next;
+    destination = next;
+    last[next] = name;
     if (name === browserTab) markBrowserPending(false);
     active = name;
     recent = [name, ...recent.filter(item => item !== name)].slice(0, names.length);
     rememberTabs();
     if (fullscreen && name !== browserTab) setBrowserFullscreen(false);
-    stageWidth.resize();
+    if (switched) restoreWidth();
+    else stageWidth.resize();
     tabList.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (name === "terminal") void terminals.show();
     views[name]?.load();
     docs.activate(name);
     browser.layout();
@@ -387,39 +420,44 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     else if (fullscreen) setBrowserFullscreen(false);
   }
 
-  function setOpen(open, { explicit = true, navigate = true } = {}) {
+  function setOpen(open, { name = active, explicit = true, navigate = true } = {}) {
+    if (suspended) return;
+    if (!open && !views.files.leaveEditor()) return;
+    if (!open) browser.hide();
     const changed = panel.hidden === open;
     panel.hidden = !open;
     shell.classList.toggle("workbench-open", open);
     if (changed) {
-      openedForDetails = open && active === "details";
-      if (open && active !== "drafts") void docs.loadDrafts();
+      openedForDetails = open && name === "details";
+      if (open && name !== "drafts") void docs.loadDrafts();
       activity.dismissOverlay();
       if (!open) for (const view of Object.values(views)) view.invalidate();
     }
-    toggle.ariaExpanded = String(open);
-    syncOverlay();
-    if (open) activate(active, explicit);
-    else {
+    if (open) {
+      activate(name, explicit);
+      syncOverlay();
+    } else {
       if (tabMenu.matches(":popover-open")) tabMenu.hidePopover();
       if (fullscreen) setBrowserFullscreen(false);
+      syncOverlay();
       delete panel.dataset.selected;
       sidechat.visible(false);
       views.files.release();
       browser.layout();
       $("activity-panel").hidden = true;
-      $("activity-toggle").ariaExpanded = "false";
-      const returnTo = active === "details" && $("activity-toggle").offsetWidth ? $("activity-toggle") : toggle;
-      returnTo.focus();
+      trigger(destination).ariaExpanded = "false";
+      trigger(destination).focus();
       if (navigate) notifyNavigation(false);
     }
   }
-  toggle.onclick = () => {
-    if (panel.hidden && toggle.classList.contains("browser-running")) {
-      markBrowserPending(false);
-      host.reveal();
-    } else setOpen(panel.hidden, { explicit: false });
-  };
+  for (const [key, command] of Object.entries(destinations)) {
+    const control = trigger(key);
+    control.title = control.ariaLabel = command.label;
+    control.onclick = () => {
+      if (key === "Tools" && tools.classList.contains("browser-running") && (panel.hidden || destination !== key)) return host.reveal();
+      setOpen(panel.hidden || key !== destination, { name: last[key] ?? defaults()[key], explicit: !panel.hidden });
+    };
+  }
   $("workbench-collapse").onclick = $("workbench-close").onclick = () => setOpen(false);
   tabs.forEach(tab => {
     tab.onclick = () => activate(tab.id.slice(4));
@@ -434,38 +472,32 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       ordered[next].click();
     };
   });
-  // Split needs 480 px for chat, 400 for the primary dock and 320 for Details
-  // after subtracting the sidebar (1480 px total with the default expanded sidebar).
   const available = () => innerWidth - main.offsetLeft - 480;
-  const canSplit = () => innerWidth >= 1280 && available() >= 720;
   function showStage(width) {
-    const splitAvailable = canSplit();
-    const split = splitRequested && splitAvailable && !fullscreen;
-    const details = active === "details" || split;
+    const details = active === "details";
     const selected = active;
-    panel.style.width = overlay.matches ? "" : (width + (split ? 320 : 0)) + "px";
-    panel.classList.toggle("details-split", split);
+    panel.style.width = overlay.matches ? "" : width + "px";
     panel.classList.toggle("details-sheet", details && sheet.matches);
     panel.dataset.mode = sheet.matches ? "sheet" : overlay.matches ? "drawer" : "dock";
-    $("details-split").hidden = !splitAvailable;
-    $("details-split").ariaPressed = String(split);
-    $("details-split").textContent = split ? "Unsplit" : "Split";
-    $("details-back").hidden = split || openedForDetails;
+    $("details-back").hidden = openedForDetails;
     if (panel.hidden) return;
     const section = sectionOf(selected);
+    panel.ariaLabel = tabList.ariaLabel = destination;
+    $("git-heading").hidden = destination !== "Git";
+    for (const group of groups) group.hidden = destination !== "Tools";
+    for (const key of Object.keys(destinations)) trigger(key).ariaExpanded = String(key === destination);
     for (const group of groups) group.ariaPressed = String(group.dataset.section === section);
     for (const tab of tabs) {
       tab.hidden = tab.dataset.group !== section;
       const current = tab.id === "tab-" + selected;
       tab.ariaSelected = String(current);
       tab.tabIndex = current ? 0 : -1;
-      $(tab.getAttribute("aria-controls")).hidden = !current && !(split && tab.id === "tab-details");
+      $(tab.getAttribute("aria-controls")).hidden = !current;
     }
     if (panel.contains(document.activeElement) && (document.activeElement.closest("[hidden]") ||
         (panel.dataset.selected !== selected && document.activeElement.matches('[role="tab"]')))) {
       $("tab-" + selected).focus({ preventScroll: true });
     }
-    $("activity-toggle").ariaExpanded = String(details);
     if (details) activity.markRead();
     if (panel.dataset.selected !== selected) sidechat.visible(selected === "sidechat");
     panel.dataset.selected = selected;
@@ -474,13 +506,13 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   const stageWidth = installSplitter(panel, $("workbench-splitter"), {
     initial: 440, direction: -1, apply: showStage,
     limits() {
-      const wide = innerWidth >= 1280;
-      const extra = splitRequested && canSplit() ? 320 : 0;
-      const min = extra ? 400 : wide ? 420 : 360;
-      const max = overlay.matches ? 420 : Math.min(wide ? 560 : 420, available() - extra);
-      return { min, max };
+      return { min: 360, max: Math.max(360, Math.min(720, available())) };
     },
   });
+  function restoreWidth() {
+    stageWidth.restore(project && "penguin-panel-v2:" + project.id + ":" + destination,
+      project && "penguin-workbench-width:" + project.id, destinations[destination].width);
+  }
   const sidebarWidth = installSplitter(sidebar, $("sidebar-splitter"), {
     initial: 280, direction: 1, limits: () => ({ min: 248, max: 320 }),
     apply(width) {
@@ -491,6 +523,16 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   sidebarWidth.restore("penguin-sidebar-width");
   window.addEventListener("resize", () => stageWidth.resize());
   new ResizeObserver(() => stageWidth.resize()).observe(sidebar);
+
+  // Keep list positions in this window only. A workspace reset replaces the
+  // rows, so apply the stored offset after its asynchronous response arrives.
+  const listOffsets = new Map();
+  const listKey = list => JSON.stringify([project?.id, project?.workspace, list.parentElement.id]);
+  for (const list of panel.querySelectorAll(".wb-list")) {
+    list.addEventListener("scroll", () => {
+      if (list.clientHeight && list.scrollHeight > list.clientHeight) listOffsets.set(listKey(list), list.scrollTop);
+    });
+  }
 
   // The pending node belongs to a single request. Closing a preview, refreshing
   // a list or switching projects detaches it, including nested folder requests.
@@ -517,6 +559,8 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       } : response;
       if (!pending.isConnected || data.projectId !== project?.id) return;
       pending.replaceWith(render(data));
+      const list = target.closest(".wb-list");
+      if (list && listOffsets.has(listKey(list))) list.scrollTop = listOffsets.get(listKey(list));
     } catch (error) {
       if (!pending.isConnected || recover?.(error)) return;
       target.replaceChildren(workbenchState("error", "Could not load", failureText(error), "Retry", retry));
@@ -535,8 +579,16 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     const actions = el("div", undefined, "wb-actions");
     content.before(actions);
     const expanded = new Set();
-    let current, dirty = false, blobUrl;
+    let current, dirty = false, blobUrl, editor;
+    function leaveEditor() {
+      if (!editor) return true;
+      if (!editor.canLeave()) return false;
+      navigate(current, true);
+      return true;
+    }
     function release() {
+      editor?.destroy();
+      editor = undefined;
       if (blobUrl) URL.revokeObjectURL(blobUrl);
       blobUrl = undefined;
       content.replaceChildren();
@@ -549,7 +601,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       const bridge = desktop?.workbench;
       for (const [method, label] of [["revealFile", "Reveal"], ["openFile", "Open externally"]]) {
         if (bridge?.[method]) action(label, async () => {
-          const result = await bridge[method]({ projectId: project.id, path });
+          const result = await bridge[method]({ projectId: project.id, path, ...(chatId ? { session: chatId } : {}) });
           if (!result.ok) notice(result.error);
         });
       }
@@ -561,7 +613,8 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
         } catch { notice("Could not copy the path."); }
       });
     }
-    function navigate(view) {
+    function navigate(view, force = false) {
+      if (!force && editor && !editor.canLeave()) return;
       const { path, kind, staged } = view;
       current = view;
       if (name === active && !panel.hidden) notifyNavigation(false);
@@ -579,10 +632,15 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       pathLabel.textContent = pathLabel.title = [title, path, view.revision?.slice(0, 8)].filter(Boolean).join(" · ");
       if (kind === "changes" && !view.expanded) view.expanded = new Set();
       if (path) {
+        if (view.fromGit) action("Back to Git", () => reveal(last.Git));
         if (kind !== "file") action("File", () => openFile(path));
-        if (kind !== "log") action("History", () => navigate({ kind: "log", path }));
+        const inspect = kind => {
+          if (files) reveal("diffs");
+          views.diffs.navigate({ kind, path });
+        };
+        if (kind !== "log") action("History", () => inspect("log"));
         if (kind !== "blame" && !/\.(png|jpe?g|gif|webp|avif|bmp|ico|pdf)$/i.test(path)) {
-          action("Blame", () => navigate({ kind: "blame", path }));
+          action("Blame", () => inspect("blame"));
         }
         fileActions(path);
       }
@@ -592,7 +650,17 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
         for (const part of view.patches) snapshot.append(patch(part));
         content.append(snapshot);
       } else if (kind === "diff") {
-        void loadInto(content, "git/diff", { path, staged }, data => patch(data, view.finding));
+        void loadInto(content, "git/diff", { path, staged }, data => patch(data, view.finding, async hunks => {
+          try {
+            await request("/api/git/stage-hunks", "POST", { projectId: data.projectId, path, staged: Boolean(staged), diffHash: data.hash, hunks });
+          } catch (error) {
+            if (error.code !== "diff_changed") throw error;
+          }
+          if (current === view) {
+            void activity.git(project);
+            refresh();
+          }
+        }));
       } else if (kind !== "file") {
         review.page(content, view, navigate);
       } else if (/\.pdf$/i.test(path)) {
@@ -613,6 +681,13 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
         });
       } else {
         void loadInto(content, "workspace/file", { path }, (data) => {
+          if (files && data.hash) {
+            actions.prepend(button("Edit", () => {
+              showList(false);
+              editor = editFile({ $, content, actions, pathLabel, data, button, request, modal, notice,
+                finish: force => navigate(view, force) });
+            }, "wb-action"));
+          }
           if (data.language !== "markdown") return source(data);
           action(view.raw ? "Preview" : "Source", () => navigate({ ...view, raw: !view.raw }));
           return view.raw ? source(data) : markdown(data.content);
@@ -629,7 +704,8 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       expand.ariaExpanded = String(show);
     }
     expand.onclick = () => showList(list.hidden);
-    function close() {
+    function close(force = false) {
+      if (force !== true && editor && !editor.canLeave()) return;
       current = undefined;
       if (name === active && !panel.hidden) notifyNavigation(false);
       release();
@@ -641,8 +717,10 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     $(`${name}-close`).onclick = close;
 
     function preview(row, path, staged) {
-      list.querySelector("[aria-current]")?.removeAttribute("aria-current");
-      row.setAttribute("aria-current", "true");
+      if (!files) {
+        list.querySelector("[aria-current]")?.removeAttribute("aria-current");
+        row.setAttribute("aria-current", "true");
+      }
       navigate({ kind: files ? "file" : "diff", path, staged });
       row.scrollIntoView({ block: "nearest" });
     }
@@ -758,7 +836,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       else loadChanges();
     }
     function reset() {
-      close();
+      close(true);
       git = undefined;
       expanded.clear();
       list.replaceChildren();
@@ -780,7 +858,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
           }
         }
       }
-      if (!current) return;
+      if (!current || editor) return;
       if (current.kind === "file" && !all && !event.paths?.includes(current.path)) return;
       if (current.kind === "log" && workspace && !all) return;
       // The lines of a finding belong to the diff it was opened from.
@@ -789,7 +867,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       navigate(current);
     }
     $(`${name}-refresh`).onclick = () => refresh();
-    return { load, reset, navigate, refresh, release, close, get path() { return current?.path; }, get kind() { return current?.kind; }, invalidate() { dirty = true; } };
+    return { load, reset, leaveEditor, navigate, refresh, release, close, get path() { return current?.path; }, get kind() { return current?.kind; }, invalidate() { dirty = true; } };
   }
 
   function source({ language, content, lineCount, size, eol }) {
@@ -809,7 +887,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     return fragment;
   }
 
-  function patch({ patch, staged, additions, deletions, binary, truncated, limits, label }, finding) {
+  function patch({ patch, staged, additions, deletions, binary, truncated, limits, label, hash, status }, finding, apply) {
     const fragment = document.createDocumentFragment();
     const meta = el("div", label ?? (staged ? "Staged" : "Working tree"), "wb-meta");
     if (binary) meta.append(" · Binary file");
@@ -823,19 +901,62 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     const pre = el("pre", undefined, "wb-patch");
     pre.tabIndex = 0;
     const lines = patch.match(/[^\n]*\n|[^\n]+$/g);
-    // A patch of single-character lines can otherwise create 250k DOM nodes.
+    const writable = apply && hash && !binary && !truncated && !status?.origPath;
+    const verb = staged ? "Unstage" : "Stage";
+    const failure = el("p", undefined, "approval-error");
+    function hunkAction(index, selected) {
+      return button(verb + " hunk", async () => {
+        pre.inert = true;
+        try {
+          const hunk = { index };
+          if (selected.size) hunk.lines = [...selected].sort((a, b) => a - b);
+          await apply([hunk]);
+        } catch (error) {
+          failure.textContent = error.details?.output || error.message;
+          meta.after(failure);
+        } finally {
+          pre.inert = false;
+        }
+      }, "wb-action");
+    }
+    // Keep hunk actions without creating a DOM node for every line of a huge patch.
     if (lines.length > 20000) {
-      pre.textContent = patch;
+      let index = 0;
+      for (const part of writable ? patch.split(/(?=^@@ )/m) : [patch]) {
+        if (writable && part.startsWith("@@ ")) pre.append(hunkAction(index++, new Set()));
+        pre.append(part);
+      }
       meta.append(" · Plain text");
       fragment.append(pre);
       return fragment;
     }
+    let index = -1, offset, action, selected;
     let inHunk = false;
     for (const line of lines) {
       if (line.startsWith("@@")) inHunk = true;
       const style = !inHunk || line.startsWith("@@") ? "wb-hunk"
         : line.startsWith("+") ? "wb-plus" : line.startsWith("-") ? "wb-minus" : "";
-      pre.append(el("span", line, style));
+      const row = el("span", line, style);
+      if (writable && inHunk) {
+        if (line.startsWith("@@")) {
+          offset = 0;
+          selected = new Set();
+          action = hunkAction(++index, selected);
+          row.prepend(action);
+        } else if (style) {
+          const changes = selected, number = offset++, control = action;
+          const check = el("input");
+          check.type = "checkbox";
+          check.ariaLabel = "Select change " + (number + 1) + " in hunk " + (index + 1);
+          check.onchange = () => {
+            if (check.checked) changes.add(number);
+            else changes.delete(number);
+            control.textContent = verb + (changes.size ? " selected lines" : " hunk");
+          };
+          row.prepend(check);
+        }
+      }
+      pre.append(row);
     }
     const marked = finding ? patchExcerpt(patch, finding).filter(row => row.hit).map(row => pre.children[row.index]) : [];
     for (const line of marked) line.classList.add("wb-target");
@@ -845,23 +966,59 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   }
 
   return {
-    reveal, openFile, dismissOverlay,
+    leaveEditor: views.files.leaveEditor,
+    toggleTerminal() {
+      if (!panel.hidden && active === "terminal") setOpen(false);
+      else setOpen(true, { name: "terminal" });
+    },
+    reveal, openFile, dismissOverlay, resize: stageWidth.resize,
+    suspend(value) {
+      if (value === suspended) return false;
+      for (const key of Object.keys(destinations)) trigger(key).disabled = value;
+      if (value) {
+        suspendedRoute = this.route;
+        suspended = true;
+        browser.hide();
+        panel.hidden = true;
+        shell.classList.remove("workbench-open");
+        if (fullscreen) setBrowserFullscreen(false);
+        if (tabMenu.matches(":popover-open")) tabMenu.hidePopover();
+        if (destination) trigger(destination).ariaExpanded = "false";
+        syncOverlay();
+      } else {
+        suspended = false;
+        const route = suspendedRoute;
+        suspendedRoute = undefined;
+        if (route?.workbenchTab && route.workbenchTab === panel.dataset.selected &&
+            (views[active]?.kind === "turn" ? undefined : views[active]?.path) === route.filePath) {
+          panel.hidden = false;
+          shell.classList.add("workbench-open");
+          stageWidth.resize();
+          syncOverlay();
+          views[active]?.load();
+        } else if (route?.workbenchTab) this.restore(route.workbenchTab, route.filePath);
+      }
+      return true;
+    },
     get route() {
+      if (suspended) return suspendedRoute ?? {};
       // A turn diff is a snapshot. A reload would open the Git diff of its path instead.
       const view = views[active];
-      return panel.hidden ? {} : { workbenchTab: active, details: splitRequested || active === "details", filePath: view?.kind === "turn" ? undefined : view?.path };
+      return panel.hidden ? {} : { workbenchTab: active, details: active === "details", filePath: view?.kind === "turn" ? undefined : view?.path };
     },
-    restore(name, path, details) {
+    restore(name, path) {
+      if (suspended) {
+        suspendedRoute = destinationOf(name) ? { workbenchTab: name, filePath: path, details: name === "details" } : {};
+        return;
+      }
       suppressNavigation = true;
       try {
         if (!names.includes(name)) {
           if (!panel.hidden) setOpen(false);
           return;
         }
-        if (details !== undefined) splitRequested = details && name !== "details";
-        active = name;
-        setOpen(true);
-        if (name === "files" || name === "diffs") {
+        setOpen(true, { name });
+        if ((name === "files" || name === "diffs") && views[name].path !== path) {
           if (path) views[name].navigate({ path, kind: name === "files" ? "file" : "diff", staged: false });
           else views[name].close();
         }
@@ -873,12 +1030,15 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       const changed = next?.id !== project?.id || next?.workspace !== project?.workspace;
       project = next;
       if (!changed) return;
+      terminals.reset();
       closeQuickOpen();
       restoreTabs();
-      splitRequested = false;
-      try { splitRequested = active !== "details" && localStorage.getItem("penguin-details-split:" + project?.id) === "true"; }
-      catch { /* Storage can be disabled. */ }
-      stageWidth.restore(project?.id && "penguin-workbench-width:" + project.id, "workbench-width");
+      if (suspended) {
+        suspendedRoute = {};
+        delete panel.dataset.selected;
+        sidechat.visible(false);
+      }
+      destination = undefined;
       docs.project(next);
       review.reset();
       for (const view of Object.values(views)) view.reset();
@@ -890,7 +1050,20 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       }
     },
     activity,
-    syncChat(id, locked, conversation) {
+    syncChat(id, locked, conversation, path) {
+      const previousId = chatId;
+      const folderChanged = path !== worktreePath;
+      if (id !== chatId || folderChanged) {
+        chatId = id;
+        worktreePath = path;
+        closeQuickOpen();
+        if (folderChanged) {
+          review.reset();
+          for (const view of Object.values(views)) view.reset();
+          if (!panel.hidden && (active !== "review" || chatId === previousId)) views[active]?.load();
+        }
+        watch();
+      }
       browser.syncChat(id);
       activity.sync(id, conversation);
       docs.session(id);
@@ -909,6 +1082,8 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
 
 // Save only explicit edits. A smaller window must never replace a preferred width.
 function installSplitter(panel, handle, { initial, direction, limits, apply }) {
+  const shell = panel.closest(".shell");
+  const widths = new Map();
   let preferred = initial, key, offset, startWidth;
   handle.title = "Drag to resize · Double-click to reset";
   function resize(value = preferred) {
@@ -921,6 +1096,7 @@ function installSplitter(panel, handle, { initial, direction, limits, apply }) {
   }
   function save(value = Number(handle.ariaValueNow)) {
     preferred = value;
+    if (key) widths.set(key, preferred);
     try { if (key) localStorage.setItem(key, String(preferred)); } catch { /* Storage is optional. */ }
   }
   handle.ondblclick = () => {
@@ -953,11 +1129,13 @@ function installSplitter(panel, handle, { initial, direction, limits, apply }) {
   };
   return {
     resize,
-    restore(storageKey, legacyKey) {
+    restore(storageKey, legacyKey, defaultWidth = initial) {
+      initial = defaultWidth;
       key = storageKey;
       preferred = initial;
       try {
-        const saved = key && Number(localStorage.getItem(key) ?? (legacyKey && localStorage.getItem(legacyKey)));
+        const saved = key && Number(widths.get(key) ?? localStorage.getItem(key) ??
+          (legacyKey && localStorage.getItem(legacyKey)) ?? (direction < 0 ? localStorage.getItem("workbench-width") : null));
         if (Number.isFinite(saved) && saved > 0) preferred = saved;
       } catch { /* Storage can be disabled. */ }
       resize();
@@ -986,7 +1164,7 @@ function mountBrowser($, menus, { el, button, request, workbenchState, host, mar
       "Close workbench", () => $("workbench-close").click());
     panel.id = "browser-empty";
     viewport.replaceChildren(panel);
-    return { layout() {}, withMenu: (show) => show(), runStarted() {}, syncChat() {} };
+    return { hide() {}, layout() {}, withMenu: (show) => show(), runStarted() {}, syncChat() {} };
   }
   let lastState, currentSessionId;
   const slotEligible = (slot) => Boolean(slot && (slot.used !== false || slot.agentActive || slot.url || slot.loading));
@@ -1095,7 +1273,7 @@ function mountBrowser($, menus, { el, button, request, workbenchState, host, mar
     };
   }
 
-  let showing = false;
+  let showing = false, visibilityGeneration = 0;
   let nativeMenu = false;
   let frame = 0;
   let currentUrl = "";
@@ -1159,11 +1337,15 @@ function mountBrowser($, menus, { el, button, request, workbenchState, host, mar
   }
 
   async function invoke(method, arg) {
+    const generation = visibilityGeneration;
+    const stale = () => generation !== visibilityGeneration && ["show", "hide", "getState", "setBounds"].includes(method);
     try {
       const result = await (arg === undefined ? bridge[method]() : bridge[method](arg));
+      if (stale()) return false;
       if (result) update(result);
       return true;
     } catch (error) {
+      if (stale()) return false;
       if (method === "show") showing = false;
       report(error.message.split("Error: ").at(-1));
       return false;
@@ -1201,18 +1383,17 @@ function mountBrowser($, menus, { el, button, request, workbenchState, host, mar
       ((overlay.matches || host.fullscreen()) && ($("approval")?.childElementCount ?? 0) > 0);
   }
   function hide() {
+    cancelAnimationFrame(frame);
+    frame = 0;
     if (!showing) return;
     showing = false;
+    visibilityGeneration++;
     return invoke("hide");
   }
   // Native contents paint above the entire DOM. Hide synchronously on overlay
   // changes, but coalesce geometry reads until the next layout frame.
   function layout() {
-    if (covered()) {
-      cancelAnimationFrame(frame);
-      frame = 0;
-      return hide();
-    }
+    if (covered()) return hide();
     if (frame) return;
     frame = requestAnimationFrame(async () => {
       frame = 0;
@@ -1220,6 +1401,7 @@ function mountBrowser($, menus, { el, button, request, workbenchState, host, mar
       if (covered() || !width || !height || !viewport.checkVisibility({ visibilityProperty: true })) return hide();
       const bounds = { x, y, width, height };
       if (showing) return invoke("setBounds", bounds);
+      visibilityGeneration++;
       showing = true;
       if (await invoke("show", bounds) && showing) await invoke("getState");
     });
@@ -1271,6 +1453,7 @@ function mountBrowser($, menus, { el, button, request, workbenchState, host, mar
       note.textContent = reason;
       note.hidden = !reason;
     },
+    hide,
     async withMenu(show) {
       nativeMenu = true;
       try {

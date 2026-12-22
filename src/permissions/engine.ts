@@ -456,7 +456,12 @@ function isDangerousShellScript(args: string[], depth: number, env: NodeJS.Proce
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
     if (!/^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) continue;
-    const script = args[index + 1];
+    // The script is the first operand after -c: later options and "--" come before it.
+    let next = index + 1;
+    while (next < args.length && args[next]!.startsWith("-") && args[next] !== "-") {
+      if (args[next++] === "--") break;
+    }
+    const script = args[next];
     if (script !== undefined && isDangerousBash(script, depth + 1, env)) return true;
   }
   return false;
@@ -914,7 +919,8 @@ function readCommandSubstitution(
   input: string,
   start: number,
 ): { content: string; end: number } | undefined {
-  if (input[start] !== "$" || input[start + 1] !== "(") return undefined;
+  // $(…) and the process substitutions <(…) and >(…).
+  if (!["$", "<", ">"].includes(input[start] ?? "") || input[start + 1] !== "(") return undefined;
   let depth = 0;
   let quote: "'" | '"' | null = null;
 

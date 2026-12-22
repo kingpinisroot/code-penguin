@@ -1,3 +1,4 @@
+import { keymap, shortcut, ariaShortcut, matchesKey, layoutCommands, destinationOf } from "./commands.js";
 import { draftPreview, linkify } from "./chat-links.js";
 import { mountChatFind } from "./chat-find.js";
 import { mountSkills } from "./skills-ui.js";
@@ -134,6 +135,18 @@ function pretty(value) {
 }
 
 async function request(path, method = "GET", data, raw = false, signal) {
+  const session = sessionInProject(activeProject())?.id;
+  if (session && /^\/api\/(workspace|git|workbench|search|review|preview)(?:[/?]|$)/.test(path)) {
+    if (method === "GET") {
+      const url = new URL(path, location.origin);
+      if (!url.searchParams.has("session")) url.searchParams.set("session", session);
+      path = url.pathname + url.search;
+    } else data = { session, ...data };
+  }
+  return sendRequest(path, method, data, raw, signal);
+}
+
+async function sendRequest(path, method = "GET", data, raw = false, signal) {
   const headers = { "X-Penguin-Token": token };
   if (data !== undefined) headers["Content-Type"] = "application/json";
   const body = data === undefined ? undefined : JSON.stringify(data);
@@ -154,40 +167,6 @@ async function request(path, method = "GET", data, raw = false, signal) {
 
 const chatFind = mountChatFind($("chat-find"), $("scroll"));
 const previewLinks = draftPreview($("draft-links"), icon);
-const keymap = {
-  find: ["Mod+f", "Find in chat"],
-  newChat: ["Mod+n", "New chat", "new"],
-  search: ["Mod+k", "Search chats", "command-open"],
-  quickOpen: ["Mod+p", "Quick Open", "quick-open"],
-  detail: ["Mod+Shift+l", "Cycle transcript detail", "transcript-detail"],
-  settings: ["Mod+,", "Open settings"],
-  shortcuts: ["?", "Keyboard shortcuts", "shortcuts-open"],
-  send: ["Enter", "Send or use the selected run action"],
-  alternate: ["Mod+Enter", "Switch between Queue and Steer for this message"],
-  after: ["Alt+Enter", "Queue after run"],
-  newline: ["Shift+Enter", "Insert a line break"],
-  cycle: ["Shift+Tab", "Cycle chat permissions in the composer"],
-  history: ["Mod+r", "Search prompt history", "prompt-history"],
-  older: ["ArrowUp", "Recall an earlier prompt on the first line"],
-  newer: ["ArrowDown", "Recall a newer prompt on the last line"],
-  dictate: ["Mod+Shift+d", "Dictate a message, or hold to talk"],
-  stash: ["Mod+s", "Stash a draft or restore the latest stash"],
-  interrupt: ["Escape", "Press twice to stop the run from the composer when enabled in Chat input"],
-  escape: ["Escape", "Close the active menu, dialog or workbench", "workbench-close"],
-};
-const shortcut = key => keymap[key][0].replace("Mod", /Mac/.test(navigator.platform) ? "⌘" : "Ctrl")
-  .replace(/\+[a-z]$/, letter => letter.toUpperCase());
-const ariaShortcut = key => {
-  const keys = keymap[key][0];
-  return keys.includes("Mod") ? ["Control", "Meta"].map(mod => keys.replace("Mod", mod)).join(" ") : keys;
-};
-function matchesKey(event, key) {
-  const keys = keymap[key][0].split("+");
-  return event.key.toLowerCase() === keys.at(-1).toLowerCase() &&
-    (event.ctrlKey || event.metaKey) === keys.includes("Mod") && event.altKey === keys.includes("Alt") &&
-    (event.key === "?" || event.shiftKey === keys.includes("Shift"));
-}
-
 function shortcutLists() {
   const list = el("div", undefined, "shortcut-list");
   const chatList = el("div", undefined, "shortcut-list");
@@ -206,16 +185,161 @@ function showShortcuts() {
   $("cancel").hidden = true;
 }
 
-for (const [key, [, label, id]] of Object.entries(keymap)) {
-  if (!id) continue;
-  const control = $(id);
-  control.setAttribute("aria-keyshortcuts", ariaShortcut(key));
-  control.title = (key === "escape" ? control.ariaLabel : label) + " (" + shortcut(key) + ")";
-  const hint = control.querySelector("kbd") ?? control.closest(".chat-search")?.querySelector("kbd");
-  if (hint) hint.textContent = shortcut(key);
+function refreshShortcutHints() {
+  for (const [key, [, label, id]] of Object.entries(keymap)) {
+    if (!id) continue;
+    const control = $(id);
+    control.setAttribute("aria-keyshortcuts", ariaShortcut(key));
+    control.title = (key === "escape" ? control.ariaLabel : label) + " (" + shortcut(key) + ")";
+    const hint = control.querySelector("kbd") ?? control.closest(".chat-search")?.querySelector("kbd");
+    if (hint) hint.textContent = shortcut(key);
+  }
+  const commit = document.querySelector(".wb-git-actions .primary");
+  if (commit) {
+    commit.title = keymap.commit[1] + " (" + shortcut("commit") + ")";
+    commit.setAttribute("aria-keyshortcuts", ariaShortcut("commit"));
+  }
+  $("permission-picker").firstElementChild.setAttribute("aria-keyshortcuts", ariaShortcut("cycle"));
+  $("command-open").title = "Command palette (" + shortcut("search") + ")";
+  $("shortcuts-open").textContent = shortcut("shortcuts");
+  $("shortcuts-open").onclick = showShortcuts;
+  $("sidebar").querySelector('[data-view="settings"]').setAttribute("aria-keyshortcuts", ariaShortcut("settings"));
 }
-$("shortcuts-open").onclick = showShortcuts;
-$("sidebar").querySelector('[data-view="settings"]').setAttribute("aria-keyshortcuts", ariaShortcut("settings"));
+const defaultKeys = Object.fromEntries(Object.entries(keymap).map(([key, spec]) => [key, spec[0]]));
+const fixedKeys = new Set(["send", "newline", "older", "newer", "escape"]);
+let shortcutBindings = {};
+function renderBindings(bindings) {
+  const host = $("settings-shortcuts");
+  const status = $("shortcut-status");
+  host.replaceChildren();
+  for (const [key, spec] of Object.entries(keymap)) {
+    spec[0] = fixedKeys.has(key) ? defaultKeys[key] : bindings[key] ?? defaultKeys[key];
+  }
+  refreshShortcutHints();
+  async function persist(changes) {
+    host.inert = true;
+    $("reset-shortcuts").disabled = true;
+    try {
+      const next = { ...bindings, ...changes };
+      for (const key of Object.keys(next)) {
+        if (fixedKeys.has(key) || next[key] === null) delete next[key];
+      }
+      const result = await request("/api/shortcuts", "PUT", { bindings: next });
+      shortcutBindings = result.bindings;
+      renderBindings(shortcutBindings);
+      syncDraft();
+      status.textContent = "Saved";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      host.inert = false;
+      $("reset-shortcuts").disabled = false;
+    }
+  }
+  $("reset-shortcuts").onclick = () => persist(Object.fromEntries(Object.keys(keymap)
+    .filter(key => !fixedKeys.has(key)).map(key => [key, null])));
+  for (const [key, [binding, label]] of Object.entries(keymap)) {
+    const row = el("div", undefined, "binding-row");
+    row.dataset.command = key;
+    row.append(el("span", label));
+    if (fixedKeys.has(key)) row.append(el("kbd", shortcut(key)), el("small", "Fixed", "muted"));
+    else {
+      const record = button(shortcut(key), () => {
+        record.focus();
+        record.textContent = "Press keys…";
+        record.onkeydown = event => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.repeat || event.isComposing || ["Control", "Meta", "Alt", "Shift"].includes(event.key)) return;
+          const letter = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+          const chord = [event.ctrlKey || event.metaKey ? "Mod" : "", event.altKey ? "Alt" : "",
+            event.shiftKey && letter !== "?" ? "Shift" : "", letter].filter(Boolean).join("+");
+          record.onblur();
+          if (letter === "Escape") return;
+          if (!/^[^\s+]{1,16}$/.test(letter)) {
+            status.textContent = "Choose a different key.";
+            return;
+          }
+          const conflict = Object.entries(keymap).find(([other, [value]]) =>
+            other !== key && value.toLowerCase() === chord.toLowerCase());
+          if (conflict) {
+            status.textContent = shortcut(conflict[0]) + " is already assigned to “" + conflict[1][1] + "”.";
+            return;
+          }
+          void persist({ [key]: chord });
+        };
+      });
+      record.ariaLabel = "Record shortcut for " + label;
+      record.onblur = () => {
+        record.onkeydown = null;
+        record.textContent = shortcut(key);
+      };
+      const reset = button("Reset", () => persist({ [key]: null }), "quiet-button");
+      reset.disabled = binding === defaultKeys[key];
+      row.append(record, reset);
+    }
+    host.append(row);
+  }
+}
+
+let wallpaperUrl, wallpaperVersion;
+function previewWallpaper() {
+  const chat = $("chat");
+  chat.classList.toggle("has-wallpaper", Boolean(wallpaperUrl && $("wallpaper-enabled").checked));
+  for (const key of ["dim", "blur"]) {
+    const slider = $("wallpaper-" + key);
+    const value = slider.value + (key === "dim" ? "%" : "px");
+    slider.nextElementSibling.textContent = value;
+    chat.style.setProperty("--wallpaper-" + key, value);
+    $("wallpaper-preview").style.setProperty("--wallpaper-" + key, value);
+  }
+}
+async function wallpaper(method, data) {
+  const controls = $("wallpaper-controls");
+  const status = $("wallpaper-status");
+  controls.disabled = true;
+  status.textContent = "";
+  try {
+    const { wallpaper: item } = await request("/api/wallpaper", method, data);
+    if (!item || !wallpaperUrl || item.version !== wallpaperVersion) {
+      const image = item && await request("/api/wallpaper/image?v=" + encodeURIComponent(item.version), "GET", undefined, true);
+      if (wallpaperUrl) URL.revokeObjectURL(wallpaperUrl);
+      wallpaperUrl = image && URL.createObjectURL(await image.blob());
+      wallpaperVersion = item?.version;
+      document.documentElement.style.setProperty("--wallpaper", wallpaperUrl ? 'url("' + wallpaperUrl + '")' : "none");
+    }
+    $("wallpaper-options").hidden = !item;
+    $("wallpaper-enabled").checked = Boolean(item?.enabled);
+    $("wallpaper-dim").value = item?.dim ?? 0;
+    $("wallpaper-blur").value = item?.blur ?? 0;
+    previewWallpaper();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    controls.disabled = false;
+  }
+}
+$("wallpaper-import").onclick = () => $("wallpaper-file").click();
+$("wallpaper-file").onchange = async event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  if (file.size > 16 * 1024 * 1024) {
+    $("wallpaper-status").textContent = "Choose a file up to 16 MiB.";
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => wallpaper("PUT", { input: reader.result });
+  reader.onerror = () => { $("wallpaper-status").textContent = "Could not read the file."; };
+  if (/\.(json|css)$/i.test(file.name)) reader.readAsText(file);
+  else reader.readAsDataURL(file);
+};
+$("wallpaper-remove").onclick = () => wallpaper("DELETE");
+for (const key of ["enabled", "dim", "blur"]) {
+  const control = $("wallpaper-" + key);
+  control.oninput = previewWallpaper;
+  control.onchange = () => wallpaper("PATCH", { [key]: key === "enabled" ? control.checked : control.valueAsNumber });
+}
 
 const detailLevels = ["Normal", "Thinking", "Verbose"];
 let transcriptDetail = "Normal";
@@ -659,7 +783,7 @@ function updateRoute(push = false) {
   leaf.title = leaf.textContent;
   leaf.hidden = !leaf.textContent;
   const tab = $("breadcrumb-tab");
-  tab.hidden = !workbenchTab;
+  tab.hidden = !workbenchTab || state.view === "settings";
   const tabLabel = workbenchTab ? ($("tab-" + workbenchTab)?.ariaLabel ?? $("tab-" + workbenchTab)?.getAttribute("aria-label")) : "";
   const stage = $("breadcrumb-stage");
   if (stage.dataset.tab !== (workbenchTab || "")) {
@@ -782,7 +906,8 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   if (changed && name === "chat" && !state.busy) void threads.shown();
   void loadCapabilities();
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
-  if (cancelRestore) workbench.dismissOverlay({ navigate: false });
+  const suspensionChanged = workbench.suspend(name === "settings");
+  if (cancelRestore && !suspensionChanged && name !== "settings") workbench.dismissOverlay({ navigate: false });
   closeSidebar();
   for (const nav of document.querySelectorAll("[data-view]")) {
     if (nav.dataset.view === name || (nav.id === "integrations-open" && hubViews.has(name))) nav.setAttribute("aria-current", "page");
@@ -798,6 +923,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
     heading.tabIndex = -1;
     heading.focus({ preventScroll: true });
   }
+  worktreeBadge($("chat-worktree"), name === "chat" && state.session?.worktree);
   $("chat-actions").hidden = name !== "chat" || !state.session?.id;
   $("chat-actions").open = false;
   $("project-picker").open = false;
@@ -1137,13 +1263,25 @@ function describeDisabled(control, reason) {
   }
 }
 
+let nonGitProject;
+function syncWorktreeButton() {
+  const project = activeProject();
+  const reason = !project ? "Choose a project first." : !state.boot?.trust?.trusted
+    ? "Trust this project to create a worktree." : nonGitProject === project.id
+      ? "This project is not a Git repository." : "";
+  $("new-worktree").disabled = $("new").disabled || Boolean(reason);
+  $("new-worktree").title = reason || "New chat in worktree";
+}
+
 function syncControls() {
   const booted = Boolean(state.boot);
   const operating = Boolean(state.operation);
   const runActive = Boolean(state.run);
   // Branch and composer controls belong to the selected conversation.
   const runLocked = state.busy || operating || !booted;
-  workbench.syncChat(state.session?.id, runLocked, currentView.activity);
+  const tree = state.session?.worktree;
+  workbench.syncChat(state.session?.id, runLocked, currentView.activity, tree?.missing ? undefined : tree?.path);
+  worktreeBadge($("chat-worktree"), state.view === "chat" && tree);
   guidance.show();
   // Shared configuration only waits for exclusive operations. Runs keep the
   // configuration they started with.
@@ -1211,6 +1349,7 @@ function syncControls() {
   describeDisabled($("delete-project"), !state.boot?.native ? "Available in the desktop app." : !project ? "Select a project first."
     : projectRunning ? "Stop this project’s runs first." : "Wait for the current operation to finish.");
   $("new").disabled = navigationLocked() || !project;
+  syncWorktreeButton();
   $("edit-attachments").disabled = runLocked || !state.session?.id;
   const picker = window.penguinDesktop?.chooseSources;
   $("attach").disabled = $("attach-folder").disabled = !project || !picker || state.picking;
@@ -1513,7 +1652,13 @@ function renderSessions() {
       time.className = "session-helpers";
       time.textContent = workers;
     }
-    open.append(el("span", displayText(item.title || "New chat")), time);
+    const title = el("span", displayText(item.title || "New chat"));
+    if (item.worktree) {
+      const badge = el("strong", undefined, "worktree-badge");
+      worktreeBadge(badge, item.worktree);
+      title.append(badge);
+    }
+    open.append(title, time);
     if (item.pinned) open.prepend(icon("pin"));
     if (status) {
       row.dataset.status = status;
@@ -1660,6 +1805,9 @@ function renderChatMenu(body, item, header = false) {
     add("workspace-folder", "Open workspace folder", () => openWorkspaceFolder(item.id), "folder");
   }
   add("archive-chat", item.archived ? "Restore chat" : "Archive chat", () => threads.manage(item.id, "archive"), "archive");
+  if (item.worktree && !item.worktree.missing) {
+    add("remove-worktree", "Remove worktree…", () => removeWorktree(item), "fork");
+  }
   add("delete", "Delete chat", () => threads.manage(item.id, "delete"), "trash");
   body.replaceChildren(...entries);
   if (focused) entries.find(control => control === focused ||
@@ -2129,7 +2277,7 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
     return block;
   }
   if (kind === "diff") toggle("diff", "Show diff side by side", "split", "unified", "split");
-  if (filename) action("open", "Open in workbench", () => workbench.openFile(filename));
+  if (filename) action("open", "Open in Files", () => workbench.openFile(filename));
   if (!output && !["log", "output"].includes(kind)) {
     const insert = run => {
       if (codeComposer.open || state.picking || $("dialog").open) return notice("Finish the current edit first.", "warning");
@@ -2533,22 +2681,29 @@ function toolActivity(call = {}, activity = currentView.activity) {
     if (note) label.replaceChildren("Browser screenshot", el("small", note));
   }
   function documentResult(content) {
-    if (!documentTool) return;
+    if (!documentTool && name !== "git_pull_request") return;
     let result = content;
     if (typeof result === "string") {
       try { result = JSON.parse(result); } catch { return; }
+    }
+    if (name === "git_pull_request") {
+      const url = result?.compareUrl ?? result?.url;
+      if (/^https:\/\//i.test(url) && !output.querySelector(".activity-source")) {
+        output.append(sourceLink(el, { title: "Open pull request in browser", url }));
+      }
+      return;
     }
     if (!result?.artifactId && !result?.draftId) return;
     documentTitle = result.title || documentTitle;
     const change = result.draftId ? undefined : ["updated", "unchanged"].includes(result.action) ? result.action : "created";
     const title = result.draftId ? "Suggested a memory note: " : { updated: "Updated artifact ", unchanged: "Kept artifact ", created: "Created artifact " }[change];
-    const name = documentTitle || result.draftId || result.artifactId;
-    label.textContent = label.title || title + name;
+    const documentName = documentTitle || result.draftId || result.artifactId;
+    label.textContent = label.title || title + documentName;
     const card = el("div", undefined, "document-card");
     const text = el("div");
-    text.append(el("strong", name), el("small", result.draftId ? "Suggested memory note" : "Artifact " + change));
+    text.append(el("strong", documentName), el("small", result.draftId ? "Suggested memory note" : "Artifact " + change));
     const go = button(result.draftId ? "Review" : "Open", () => workbench.docs.navigate(result.artifactId, result.draftId));
-    go.ariaLabel = go.textContent + " " + name;
+    go.ariaLabel = go.textContent + " " + documentName;
     card.append(icon(result.draftId ? "memory" : "artifacts"), text, go);
     placeDocument(row, result.draftId || result.artifactId, card);
   }
@@ -4091,7 +4246,11 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       if (warning) block.append(warning);
       openTools.delete(item.toolCallId);
     } else {
-      const next = timeline[index + 1];
+      // External runtimes record their tool summary after the final answer; it does not end the answer.
+      let nextIndex = index + 1;
+      while (timeline[nextIndex]?.role === "tool" &&
+        (timeline[nextIndex].activities?.length || (timeline[nextIndex].runtime ?? activeRuntime()) !== "penguin")) nextIndex++;
+      const next = timeline[nextIndex];
       const boundary = next ? startsRun(next)
         : !stopped && !currentView.limit && (!currentView.running || currentView.completed);
       const terminal = boundary && state.session.events?.slice(runStart, next?.eventIndex)
@@ -4797,6 +4956,8 @@ function insertComposerCommand(name) {
   focusComposer();
 }
 
+const layoutActions = layoutCommands($);
+
 function paletteCommands() {
   const items = [];
   function add(id, label, run, sublabel = "", symbol = "right") {
@@ -4804,9 +4965,9 @@ function paletteCommands() {
   }
   if (!$("new").disabled) add("new", "New chat", () => newChat(true), shortcut("newChat"), "new-chat");
   if (!$("thread-picker-open").disabled) add("browse", "Browse chats", threads.picker, "Search and filter", "archive");
-  add("keys", "Keyboard shortcuts", showShortcuts, "?");
-  add("toggle-stage", "Toggle workbench", () => $("workbench-toggle").click(), "Layout", "workbench");
-  add("toggle-sidebar", "Toggle sidebar", () => $("menu").click(), "Layout", "panel");
+  for (const action of layoutActions) {
+    if (action.available()) add(action.id, action.label, action.run, action.key ? shortcut(action.key) : action.id === "new-worktree" ? "Git" : "Layout", action.symbol);
+  }
   if (state.view === "chat") add("detail", "Cycle transcript detail · " + transcriptDetail, cycleDetailLevel, shortcut("detail"), "details");
   for (const view of document.querySelectorAll("main > .view")) {
     const nav = document.querySelector('[data-view="' + view.id + '"]');
@@ -4822,7 +4983,7 @@ function paletteCommands() {
     }, "Settings", "gear");
   }
   for (const tab of document.querySelectorAll('.wb-top [role="tab"]')) {
-    add(tab.id, tab.getAttribute("aria-label") ?? tab.textContent.trim(), () => workbench.reveal(tab.id.slice(4)), "Workbench", "workbench");
+    add(tab.id, tab.getAttribute("aria-label") ?? tab.textContent.trim(), () => workbench.reveal(tab.id.slice(4)), destinationOf(tab.id.slice(4)), "workbench");
   }
   for (const command of state.commands) {
     if ((!runtimeInfo()?.features.commands && command.name !== "continue") || (command.requiresSession && !state.session?.id)) continue;
@@ -4962,9 +5123,8 @@ function mountCommandPalette() {
       if (action === "browse") {
         return { id, kind: "view", label, sublabel, symbol: symbol ?? "archive", run: threads.picker };
       }
-      if (action === "keys") {
-        return { id, kind: "view", label, sublabel, symbol: symbol ?? "right", run: showShortcuts };
-      }
+      const layout = layoutActions.find(item => item.id === action);
+      if (layout) return layout.available() ? { ...layout, id, kind: "view", sublabel } : null;
       if (/^tab-[a-z0-9-]+$/.test(action)) {
         const name = action.slice(4);
         if (!$("tab-" + name)) return null;
@@ -5280,7 +5440,6 @@ function mountCommandPalette() {
   }
   $("command-open").onclick = () => open();
   $("command-open").setAttribute("aria-keyshortcuts", ariaShortcut("search"));
-  $("command-open").title = "Command palette (" + shortcut("search") + ")";
   return open;
 }
 
@@ -5965,6 +6124,7 @@ function revealChatEvent(eventIndex, findQuery) {
 }
 
 async function openSession(id, eventIndex, { expectedProjectId, fromRoute = false, isStale, findQuery } = {}) {
+  if (id !== state.session?.id && !workbench.leaveEditor()) return null;
   if (!fromRoute) cancelRouteRestore();
   if (navigationLocked() || (currentView.running && id === state.session?.id)) {
     if (id === state.session?.id) {
@@ -6113,7 +6273,79 @@ async function saveEditedMessage(sessionId, eventIndex, content, fork, form) {
   }
 }
 
-async function newChat(create = false) {
+function worktreeBadge(node, tree) {
+  node.hidden = !tree;
+  if (!tree) return;
+  node.classList.toggle("missing", Boolean(tree.missing));
+  node.title = tree.missing ? "Worktree missing. Using the project folder instead of " + tree.path : tree.path;
+  node.replaceChildren(icon("fork"), (tree.missing ? "Missing · " : "") + tree.branch);
+}
+
+function worktreeMessage(error) {
+  switch (error.code) {
+    case "not_trusted": return "Trust this project to create a worktree.";
+    case "not_a_git_repository":
+    case "not_git_repository": return "This project is not a Git repository.";
+    case "worktree_limit": return "This project already has eight worktrees. Remove one before creating another.";
+    case "worktree_failed": return "Git could not create the worktree. " + error.message;
+    default: return error.message;
+  }
+}
+
+async function prepareWorktree() {
+  const projectId = activeProject()?.id;
+  if (!projectId || navigationLocked()) return;
+  const status = el("p", "Checking the project branch…", "muted");
+  modal("New chat in worktree", "Create chat", async () => {
+    if (activeProject()?.id !== projectId) throw new Error("The project changed. Start again.");
+    await newChat(true, true);
+  }, [status]);
+  $("confirm").disabled = true;
+  try {
+    // The base always comes from the main checkout, even inside another worktree.
+    const git = await sendRequest("/api/git/status?" + new URLSearchParams({ projectId }));
+    if (!status.isConnected || !$("dialog").open) return;
+    if (!git.repository) status.textContent = "This project is not a Git repository.";
+    else if (!git.branch?.oid) status.textContent = "Make the first commit in this project before creating a worktree.";
+    else {
+      status.textContent = "Start from " + (git.branch.head || git.branch.oid.slice(0, 12)) +
+        " in a separate folder. Uncommitted changes stay in the project folder.";
+      $("confirm").disabled = false;
+    }
+  } catch (error) { status.textContent = worktreeMessage(error); }
+}
+
+async function refreshChatWorkspace(id) {
+  if (state.session?.id === id) {
+    const session = await request("/api/sessions/" + encodeURIComponent(id));
+    if (state.session?.id === id) {
+      state.session.worktree = session.worktree;
+      state.session.workspaceFolder = session.workspaceFolder;
+      syncControls();
+    }
+  }
+  await refreshSessions();
+}
+
+function removeWorktree(item, dirtyMessage) {
+  const force = dirtyMessage !== undefined;
+  const { path, branch } = item.worktree;
+  modal(force ? "Permanently delete worktree contents?" : "Remove worktree?",
+    force ? "Discard changes and remove worktree" : "Remove worktree", async () => {
+      try {
+        await request("/api/sessions/" + encodeURIComponent(item.id) + "/worktree/remove", "POST", force ? { force: true } : {});
+      } catch (error) {
+        if (force || error.status !== 409 || error.code !== "worktree_dirty") throw error;
+        if ($("dialog").open) removeWorktree(item, error.message);
+        return false;
+      }
+      await refreshChatWorkspace(item.id).catch(error => notice(error.message));
+    }, [el("code", path)], (force ? dirtyMessage + " " : "Delete this folder. ") + "The branch " + branch + " stays. This chat will use the project folder.");
+  if (force) $("confirm").classList.add("thread-delete");
+}
+
+async function newChat(create = false, worktree = false) {
+  if (!workbench.leaveEditor()) return;
   const projectId = activeProject()?.id;
   if (navigationLocked() || !projectId) return;
   workbench.dismissOverlay();
@@ -6121,12 +6353,16 @@ async function newChat(create = false) {
   if (create || currentView.running) {
     const generation = ++state.tracking;
     try {
-      const session = await request("/api/sessions", "POST", { projectId, title: "New chat" });
+      const session = await request("/api/sessions", "POST", { projectId, title: "New chat", ...(worktree ? { worktree } : {}) });
       if (generation !== state.tracking) return;
       selectSession({ ...session, title: "New chat", events: [], settings: {} });
       await refreshSessions();
       if (state.session?.id !== session.id) return;
-    } catch (error) { notice(error.message); return; }
+    } catch (error) {
+      if (worktree) throw new Error(worktreeMessage(error));
+      notice(error.message);
+      return;
+    }
   } else resetChat();
   focusComposer();
 }
@@ -6180,6 +6416,7 @@ function modal(title, action, submit, fields = [], description, closedBy = "clos
   const form = $("dialog-form");
   $("dialog").closedBy = closedBy;
   $("dialog-title").textContent = title;
+  $("confirm").disabled = false;
   $("confirm").textContent = action;
   $("confirm").classList.remove("thread-delete");
   $("cancel").hidden = false;
@@ -6254,7 +6491,7 @@ function browsePath(input, choices) {
 }
 
 async function changeProject(path, method, data, { fromRestore = false } = {}) {
-  if (navigationLocked() || !state.boot?.native) return;
+  if (navigationLocked() || !state.boot?.native || !workbench.leaveEditor()) return;
   if (!fromRestore) {
     cancelRouteRestore();
     routeSaveHold = true;
@@ -6469,7 +6706,7 @@ function renderAttachmentDraft(refresh = true) {
   inlinePrompt.hidden = !tokens.length;
   input.hidden = !!tokens.length;
   if (tokens.length) {
-    const context = { projectId: state.session?.projectId ?? activeProject()?.id };
+    const context = { projectId: state.session?.projectId ?? activeProject()?.id, session: state.session?.id };
     let start = 0;
     for (const token of tokens) {
       inlinePrompt.append(input.value.slice(start, token.at));
@@ -7025,6 +7262,18 @@ const renderAppearance = mountAppearance({ $, state, request,
   ui: { el, button, icon, statePanel, modal, field, notice, copy: copyText, menu: (...args) => settingsUi.openPopover(...args),
     action: (...args) => settingsUi.action(...args), linkActions: id => settingsUi.linkActions(id) } });
 let settingsAnchor;
+function renderBackground(prefs = {}) {
+  if (settingsUi.locked("background-settings")) return;
+  const { keepRunning, startAtLogin } = $("background-settings").elements;
+  keepRunning.checked = !!prefs.keepRunning;
+  keepRunning.disabled = !prefs.trayAvailable;
+  $("tray-hint").textContent = prefs.trayAvailable
+    ? "Runs can continue after you close the window. Choose Quit from the tray to stop Code Penguin."
+    : "Keeping Code Penguin open requires a system tray icon.";
+  startAtLogin.checked = !!prefs.startAtLogin;
+  startAtLogin.disabled = !prefs.startAtLoginAvailable;
+  $("login-hint").hidden = !startAtLogin.disabled;
+}
 function selectSettings(section, anchor, options) {
   const target = settingsUi.resolve(section, anchor);
   settingsAnchor = target.anchor ? target : null;
@@ -7039,6 +7288,10 @@ const settingsUi = mountSettings({ $, show, button, el, icon, notice, copy: copy
     if (settingsAnchor?.section !== selectedSection()?.dataset.settings) settingsAnchor = null;
     if (["catalog", "models"].includes(selectedSection()?.dataset.settings)) catalogUi.open();
     if (selectedSection()?.dataset.settings === "voice") void dictation.refresh();
+    // The tray can appear after the app started, for example at login.
+    if (selectedSection()?.dataset.settings === "background") {
+      void request("/api/bootstrap").then(data => renderBackground(data.background), () => {});
+    }
     if (state.view !== "settings") return;
     if (!restoring) cancelRouteRestore();
     updateRoute(push);
@@ -7062,7 +7315,7 @@ const settingsUi = mountSettings({ $, show, button, el, icon, notice, copy: copy
 });
 
 const dictation = mountDictation({ $, el, button, icon, request, notice, focusComposer, settings: settingsUi,
-  token: () => token, shortcut: shortcut("dictate"), openSettings: () => { show("settings"); selectSettings("voice"); },
+  token: () => token, shortcut: { toString: () => shortcut("dictate") }, openSettings: () => { show("settings"); selectSettings("voice"); },
   inChat: () => state.view === "chat", draftKey: composerKey, insert: insertDictation,
   projectId: () => activeProject()?.id, projectName: () => displayText(activeProject()?.name ?? ""),
   // Only Code Penguin's own runtime offers its model for correcting the text.
@@ -7401,6 +7654,7 @@ function renderBoot() {
   syncRuntimeProject();
   renderRunDefaults(settingsUi.locked("defaults") ? Object.fromEntries(new FormData($("defaults"))) : undefined);
   $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
+  renderBackground(data.background);
   if (!settingsUi.locked("notification-settings")) {
     const form = $("notification-settings");
     const { notifyApprovals, notifyFinishedRuns, approvalSound } = form.elements;
@@ -7417,7 +7671,7 @@ function renderBoot() {
     queueAfterRun.checked = data.defaults.queueAfterRun !== false;
     if (!data.native) $("composer-settings").querySelector("[data-save-status]").textContent = "Preview only · Save in the desktop app";
   }
-  $("settings-shortcuts").replaceChildren(...shortcutLists());
+  renderBindings(shortcutBindings);
   $("about-facts").replaceChildren(...usageTable([["Version", data.version], ["Saved keys", data.keyStorage ? "System keyring" : "Keyring unavailable"],
     ["Surface", data.native ? "Desktop app" : "Browser preview · settings are read-only"]]).children);
   renderAppearance(data.appearance);
@@ -7460,9 +7714,14 @@ function renderBoot() {
 }
 async function reloadBoot() {
   state.commandsKey = effort.key = "";
-  const [boot, runtime] = await Promise.all([
+  const [boot, runtime, shortcuts] = await Promise.all([
     request("/api/bootstrap"), request("/api/runtimes"),
+    !state.boot && request("/api/shortcuts").catch(error => {
+      $("shortcut-status").textContent = error.message;
+      return null;
+    }),
   ]);
+  if (shortcuts) shortcutBindings = shortcuts.bindings;
   for (const name of oauthPolls.keys()) {
     const server = boot.mcp.find((item) => item.name === name);
     if (state.boot?.projectId !== boot.projectId || !server || server.disabled ||
@@ -7470,7 +7729,10 @@ async function reloadBoot() {
   }
   const initialBoot = !state.boot;
   state.boot = boot;
-  if (initialBoot) restoreSavedDrafts();
+  if (initialBoot) {
+    restoreSavedDrafts();
+    void wallpaper("GET");
+  }
   state.runtimes = runtime.descriptors;
   for (const { id, label } of state.runtimes) runtimeNames[id] = label;
   state.catalog = null;
@@ -8903,22 +9165,42 @@ function questionField(panel, question) {
   input.required = true;
   const options = question.options ?? [];
   if (options.length && !question.isSecret) {
-    const choice = el("select");
-    choice.required = true;
-    choice.add(new Option("Choose an answer", ""));
-    for (const [index, option] of options.entries()) {
-      choice.add(new Option([option.label, option.description].filter(Boolean).join(" — "), String(index)));
+    const group = el("fieldset", undefined, "question-options");
+    group.append(el("legend", label.textContent));
+    const name = crypto.randomUUID();
+    const choices = options.map(option => {
+      const row = el("label");
+      const choice = el("input");
+      choice.type = question.multiSelect ? "checkbox" : "radio";
+      choice.name = name;
+      choice.value = option.label;
+      const copy = el("span", option.label);
+      if (option.description) copy.append(el("small", option.description, "muted"));
+      row.append(choice, copy);
+      group.append(row);
+      return choice;
+    });
+    const other = question.isOther || question.multiSelect !== undefined;
+    input.placeholder = "Other";
+    input.ariaLabel = "Other";
+    if (other) group.append(input);
+    const answers = () => [...choices.filter(item => item.checked).map(item => item.value),
+      ...(input.value.trim() ? [input.value.trim()] : [])];
+    function validate() {
+      input.required = false;
+      choices[0].setCustomValidity(answers().length ? "" : "Choose an answer.");
     }
-    label.append(choice);
-    if (question.isOther) {
-      choice.add(new Option("Other", "other"));
-      input.placeholder = "Your answer";
-      input.hidden = input.disabled = true;
-      choice.onchange = () => { input.hidden = input.disabled = choice.value !== "other"; };
-      label.append(input);
-    }
-    panel.append(label);
-    return () => [options[choice.value]?.label ?? input.value];
+    for (const choice of choices) choice.onchange = () => {
+      if (!question.multiSelect) input.value = "";
+      validate();
+    };
+    input.oninput = () => {
+      if (!question.multiSelect && input.value.trim()) for (const choice of choices) choice.checked = false;
+      validate();
+    };
+    validate();
+    panel.append(group);
+    return answers;
   }
   if (question.isSecret) {
     const field = el("div", undefined, "secret-field");
@@ -9157,10 +9439,12 @@ function approve(data, view, expired, inInbox = false) {
   const fields = new Map();
   const input = data.kind === "input";
   const elicitation = data.kind === "elicitation";
-  const remember = data.kind === "permission";
+  const gitAction = ["git_commit", "git_push", "git_pull_request"].includes(data.tool);
+  const remember = !gitAction && data.kind === "permission";
   const args = data.args ?? {};
   const urlMode = elicitation && args.mode === "url";
-  panel.append(el("h3", input ? data.tool : elicitation ? "Request from " + (args.serverName || data.tool) : `Allow ${data.tool}?`));
+  const gitTitle = gitAction && { git_commit: "Commit changes?", git_push: "Push branch?", git_pull_request: "Open pull request?" }[data.tool];
+  panel.append(el("h3", gitTitle || (input ? data.tool : elicitation ? "Request from " + (args.serverName || data.tool) : `Allow ${data.tool}?`)));
   if (data.reason) panel.append(el("p", data.reason));
   const risk = data.risk;
   // Only the live chat can show the original arguments. Replayed cards are redacted too.
@@ -9185,6 +9469,29 @@ function approve(data, view, expired, inInbox = false) {
     if (input) {
       if (!Array.isArray(args.questions) || !args.questions.length) throw new Error("Missing questions.");
       for (const q of args.questions) fields.set(q.id, questionField(panel, q));
+    } else if (gitAction && !hiddenContent) {
+      if (data.tool === "git_commit" && args.stat && Array.isArray(args.files)) {
+        const { files, additions, deletions } = args.stat;
+        if (args.branch) panel.append(el("strong", "Branch · " + args.branch));
+        panel.append(el("pre", args.message, "approval-command"),
+          el("strong", files + (files === 1 ? " file" : " files") + " · +" + additions + " / −" + deletions),
+          el("pre", args.files.map(file => file.status + "  " + file.path).join("\n")));
+        if (files > args.files.length) panel.append(el("small", "Showing the first " + args.files.length + " files.", "muted"));
+      } else {
+        if (data.tool !== "git_commit") {
+          panel.append(el("p", "This shares work outside your computer. Check the destination before allowing it.", "approval-warning"));
+          const push = data.tool === "git_push";
+          const destination = [args.remote, push ? args.remoteBranch : args.base].filter(Boolean).join("/");
+          panel.append(el("strong", [args.head ?? args.branch, destination].filter(Boolean).join(" → ")));
+          const description = push ? [args.url, Number.isInteger(args.ahead) && args.ahead + (args.ahead === 1 ? " commit ahead" : " commits ahead"),
+            (args.setsUpstream || args.setUpstream) && "Set upstream"] : [args.title, args.body, args.compareUrl];
+          panel.append(el("pre", description.filter(Boolean).join("\n"), "approval-command"));
+        }
+        const details = el("details", undefined, "approval-raw");
+        details.open = data.tool === "git_commit";
+        details.append(el("summary", "Show arguments"), el("pre", pretty(args)));
+        panel.append(details);
+      }
     } else if (urlMode) {
       const url = new URL(args.url);
       if (url.protocol !== "https:" || url.username || url.password) throw new Error("Unsafe request URL.");
@@ -9304,11 +9611,11 @@ function approve(data, view, expired, inInbox = false) {
           !document.querySelector("dialog[open], :popover-open")) focusComposer({ preventScroll: true });
     }
   }
-  const deny = button(input || elicitation ? "Decline" : "Deny", () => decide(false, false));
+  const deny = button(input && data.form !== "secrets" ? "Skip" : input || elicitation ? "Decline" : "Deny", () => decide(false, false));
   deny.dataset.action = "deny";
   deny.setAttribute("aria-keyshortcuts", "D");
   controls.append(deny);
-  if (valid && !input && !elicitation && !remember && data.canRemember === true) {
+  if (valid && !input && !elicitation && !remember && !gitAction && data.canRemember === true) {
     const allowRun = button("Allow for this run", () => decide(true, true));
     allowRun.dataset.action = "allow-run";
     allowRun.title = "Allow the same command, the same file or the same call again during this run. Never saved to disk.";
@@ -11171,7 +11478,7 @@ async function discover(server) {
 for (const nav of document.querySelectorAll("[data-view]")) nav.onclick = () => show(nav.dataset.view);
 $("back-to-chat").onclick = () => show("chat");
 addEventListener("hashchange", () => {
-  if (routeReady) void restoreRoute(hashRoute(), { keepWorkbenchWhenMissing: true });
+  if (routeReady) void restoreRoute(hashRoute(), { keepWorkbenchWhenMissing: history.state?.workbenchTab !== null });
 });
 $("breadcrumb-project").onclick = event => {
   event.stopPropagation();
@@ -11225,14 +11532,16 @@ function syncModalBackground() {
   const parent = workbenchModal ? $("workbench") : modal ? sidebar : document.body;
   if (notifications.parentElement !== parent) parent.append(notifications);
 }
+let sidebarHidden = false;
+try { sidebarHidden = localStorage.getItem("penguin-sidebar-hidden") === "true"; } catch { /* Optional preference. */ }
 let preferRail = false;
 try { preferRail = localStorage.getItem("penguin-sidebar-mode") === "rail"; } catch { /* Optional preference. */ }
 function closeSidebar() {
   const sidebar = $("sidebar");
-  const expanded = wideSidebar.matches && !preferRail;
+  const expanded = !sidebarHidden && wideSidebar.matches && !preferRail;
   const focused = document.activeElement;
   const wasOpen = sidebar.classList.contains("open");
-  shell.dataset.sidebar = expanded ? "expanded" : drawerSidebar.matches ? "drawer" : "rail";
+  shell.dataset.sidebar = sidebarHidden ? "hidden" : expanded ? "expanded" : drawerSidebar.matches ? "drawer" : "rail";
   $("menu").ariaExpanded = String(expanded);
   if (wasOpen) {
     sidebar.classList.remove("open");
@@ -11244,7 +11553,7 @@ function closeSidebar() {
   }
   const lostSplitter = focused === $("sidebar-splitter") && !expanded;
   const lostDrawer = wasOpen && (sidebar.contains(focused) || focused === document.body);
-  if ((lostSplitter || lostDrawer) && $("workbench").ariaModal !== "true") {
+  if ((lostSplitter || lostDrawer || (sidebarHidden && sidebar.contains(focused))) && $("workbench").ariaModal !== "true") {
     const target = sidebarOpener?.checkVisibility() ? sidebarOpener : $("menu");
     target.focus({ preventScroll: true });
   }
@@ -11268,10 +11577,15 @@ function openSidebar(event) {
 }
 $("menu").onclick = event => {
   if ($("sidebar").classList.contains("open")) return closeSidebar();
-  if (!wideSidebar.matches) return openSidebar(event);
-  preferRail = !preferRail;
-  try { localStorage.setItem("penguin-sidebar-mode", preferRail ? "rail" : "expanded"); } catch { /* Optional preference. */ }
+  if (!wideSidebar.matches && !sidebarHidden) return openSidebar(event);
+  sidebarHidden = !sidebarHidden;
+  try { localStorage.setItem("penguin-sidebar-hidden", String(sidebarHidden)); } catch { /* Optional preference. */ }
+  for (const menu of $("sidebar").querySelectorAll("details[open]")) {
+    if (menu !== $("project-shelf")) menu.open = false;
+  }
   closeSidebar();
+  if (!wideSidebar.matches) openSidebar(event);
+  workbench.resize();
 };
 wideSidebar.addEventListener("change", closeSidebar);
 drawerSidebar.addEventListener("change", closeSidebar);
@@ -11285,6 +11599,7 @@ $("filter-chats").onclick = () => {
   $("filter-chats").ariaExpanded = String(!$("chat-filters").hidden);
 };
 $("new").onclick = () => newChat();
+$("new-worktree").onclick = prepareWorktree;
 $("search").oninput = () => searchSidebar();
 $("search").onchange = () => rememberSearch();
 $("search").onkeydown = event => {
@@ -11633,6 +11948,10 @@ manualForms.set("defaults", settingsUi.manual("defaults", {
 $("notification-settings").elements.notifyApprovals.onchange = event => {
   $("notification-settings").elements.approvalSound.disabled = !event.target.checked;
 };
+settingsUi.autosave("background-settings", async () => {
+  const { keepRunning, startAtLogin } = $("background-settings").elements;
+  await save({ kind: "background", keepRunning: keepRunning.checked, startAtLogin: startAtLogin.checked });
+});
 const notificationForm = settingsUi.autosave("notification-settings", async explicit => {
   const { notifyApprovals, notifyFinishedRuns, approvalSound } = $("notification-settings").elements;
   await save({ kind: "notifications", notifyApprovals: notifyApprovals.checked,
@@ -11862,6 +12181,22 @@ transientMenus.forEach(trackDisclosure);
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
   if (event.key === "Escape" && document.querySelector(":popover-open")) return;
+  if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey &&
+      (event.target.isContentEditable || event.target.closest?.("input, textarea, select, [role=textbox], .xterm, .cm-editor"))) return;
+  if (state.view === "chat" && matchesKey(event, "terminal")) {
+    event.preventDefault();
+    if (!event.repeat) workbench.toggleTerminal();
+    return;
+  }
+  if (event.target.closest?.(".xterm, .cm-editor")) return;
+  const layout = layoutActions.find(action => action.key && matchesKey(event, action.key));
+  if (layout && layout.available()) {
+    if (layout.key !== "quickOpen" && (event.target.isContentEditable ||
+        event.target.closest?.("input, textarea, select, [role=textbox], .xterm, .cm-editor"))) return;
+    event.preventDefault();
+    if (!event.repeat) layout.run();
+    return;
+  }
   if (state.view === "chat" && matchesKey(event, "find")) {
     event.preventDefault();
     chatFind.open();
@@ -11880,12 +12215,6 @@ document.addEventListener("keydown", (event) => {
   if (state.view === "chat" && matchesKey(event, "dictate")) {
     event.preventDefault();
     if (!event.repeat && !$("dictation").disabled) dictation.shortcut();
-    return;
-  }
-  if (matchesKey(event, "shortcuts") && !event.target.isContentEditable &&
-      !event.target.closest?.("input,textarea,select,[role=textbox]")) {
-    event.preventDefault();
-    showShortcuts();
     return;
   }
   const openMenu = transientMenus.find((menu) => menu.open);
@@ -12211,8 +12540,7 @@ document.addEventListener("compositionstart", () => { composing = true; });
 document.addEventListener("compositionend", () => { composing = false; });
 for (const editor of [inlinePrompt, $("prompt")]) editor.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.target !== editor) return;
-  if (composing || event.isComposing || event.keyCode === 229 || (event.shiftKey && event.key === "Enter")) return;
-  if (event.key === "Enter" && (event.altKey || event.ctrlKey || event.metaKey)) return;
+  if (composing || event.isComposing || event.keyCode === 229) return;
   const cycle = !mentions.range && !slash.open && matchesKey(event, "cycle");
   if (cycle || matchesKey(event, "history") || matchesKey(event, "stash")) {
     if (event.repeat || state.picking || codeComposer.open) return;
@@ -12234,6 +12562,7 @@ for (const editor of [inlinePrompt, $("prompt")]) editor.addEventListener("keydo
     }
     return;
   }
+  if (event.key === "Enter" && (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey)) return;
   if (!mentions.range && !slash.open && (matchesKey(event, "older") || matchesKey(event, "newer"))) {
     if (recallPrompt(event.key === "ArrowUp" ? -1 : 1)) event.preventDefault();
     return;
@@ -12285,8 +12614,7 @@ for (const editor of [inlinePrompt, $("prompt")]) editor.addEventListener("keydo
   }
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || composing || event.keyCode === 229 ||
-      event.shiftKey || state.view !== "chat") return;
+  if (event.defaultPrevented || event.isComposing || composing || event.keyCode === 229 || state.view !== "chat") return;
   const override = matchesKey(event, "after") ? "after" : matchesKey(event, "alternate") ? "alternate" : null;
   if (!override && (!matchesKey(event, "send") || !state.boot?.defaults.enterToSend)) return;
   const target = event.target instanceof Element ? event.target : document.activeElement;
@@ -12329,7 +12657,8 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
 
-const workbench = mountWorkbench({ $, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, formatDuration, serverNow, stopHelper,
+const workbench = mountWorkbench({ $, modal, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, formatDuration, serverNow, stopHelper,
+  leaveSettings: () => show("chat"),
   browserHost: { element: $("browser-viewport"), tab: "browser" },
   onNavigate: push => { cancelRouteRestore(); updateRoute(push); },
   documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,
@@ -12338,7 +12667,15 @@ const workbench = mountWorkbench({ $, syncModalBackground, el, button, statePane
       void readNote(id, name);
     },
   },
-  syncProject: () => changeProject(),
+  repositoryChanged(id, repository) {
+    if (activeProject()?.id !== id) return;
+    nonGitProject = repository ? undefined : id;
+    syncWorktreeButton();
+  },
+  syncProject: async workspaceChanged => {
+    await changeProject();
+    if (workspaceChanged && state.session?.id) await refreshChatWorkspace(state.session.id);
+  },
   chat: {
     stream, toolActivity, reasoningBlock,
     // Every run in this project can edit the same files, whichever chat it belongs to.

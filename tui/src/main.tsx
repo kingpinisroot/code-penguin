@@ -25,6 +25,8 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
   const [connection, setConnection] = useState<string>();
   const [composer, setComposer] = useState("");
   const [running, setRunning] = useState(false);
+  const runningRef = useRef(running);
+  runningRef.current = running;
   const [streaming, setStreaming] = useState("");
   const [reasoning, setReasoning] = useState("");
   const [activity, setActivity] = useState("");
@@ -161,6 +163,7 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
 
   useEffect(() => {
     const timer = setInterval(() => {
+      if (runningRef.current) return;
       void bridge.request<Init>("init").then((value) => {
         setProjects(value.projects);
         if (value.activeProjectId && value.activeProjectId !== projectIdRef.current) {

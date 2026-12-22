@@ -2,6 +2,30 @@
 
 Each section lists what changed in that release. Releases go up in steps of 0.0.1.
 
+## 0.6.0
+
+- Git and Tools have their own buttons in the header and share the right side of the window. Each remembers its width, tab and scroll position.
+- Opening Settings folds the right panel away and brings it back when you return.
+- Ctrl+B hides the main sidebar completely, also from the command palette.
+- Agents in the sandbox commit under your own Git name and email. Penguin never invents an identity.
+- Agents can no longer change what Git runs or where it connects. They see a cleaned, read-only copy of each repository's config. Hooks, `info`, worktree links and the Git folder itself cannot be changed or replaced. Commits and your own hooks keep working.
+- A tool can ask every time. Penguin then asks even in Full Access or with an allow rule and never remembers the answer. External runtimes do not get such tools.
+- A new chat can get its own Git worktree on a `penguin/<chat>` branch, so several chats work on the same project without touching each other's files. The Git panel, file tree, search, preview and review follow the chat's worktree. You bring the work back with a push and a pull request. Removing a worktree asks first if it holds uncommitted or ignored files such as `.env`. Deleting a chat keeps its worktree and branch.
+- In a worktree chat the sandbox shows only that worktree. The main checkout's files stay hidden, its `HEAD` and index are read-only, and Git folders with planted links are refused.
+- Penguin's agent can commit, push and open pull requests with its own Git tools. A commit card shows the message, files and line counts. A push or pull request asks every time, also in Full Access, and the answer is never remembered. External runtimes do not get these tools.
+- Penguin's agent can ask you up to four multiple-choice questions, and you can always answer in your own words. A question never counts as an approval.
+- The Git panel stages and unstages single hunks or lines. Your files never change, and a diff that changed in the meantime is reloaded first.
+- Settings has a Shortcuts page. Record your own combinations, see clashes, and reset one or all.
+- A wallpaper can come from an image or from the embedded image of a T3 theme, with dim and blur. Only real PNG, JPEG, WebP, GIF and AVIF images are used; theme CSS is never applied.
+- The Tools panel has a terminal. Each tab runs your shell in the chat's folder, with links, search and copy. Tabs survive a reload of the window, and Ctrl+J opens or hides the panel. Up to eight terminals run at a time and close with the app.
+- Files open in an editor with syntax highlighting for common languages. Saving checks that the file has not changed on disk in the meantime and lets you keep yours or reload theirs. Closing the file or the app with unsaved changes asks first.
+- Settings has a Background section. Code Penguin can keep running in the tray after you close the window and start hidden at login (installed Linux package).
+- Styles are allowed only with a per-start nonce, so injected `<style>` tags no longer apply.
+- The final answer of an OpenCode, Codex or Claude Code chat keeps its quote, copy, regenerate and fork buttons.
+- Fixes: a running background helper no longer shows as queued, `bash -c -- …` is checked like `bash -c …`, `/export` creates folders and never overwrites, MCP resources are cut at whole characters, and the terminal app no longer reloads the chat while an answer streams.
+- Models quick setup offers Claude Opus 5.6 and Claude Sonnet 5.6.
+- The README download link is a badge, and releases publish the Debian package automatically.
+
 ## 0.5.9
 
 - The workbench Git panel can stage, unstage, commit, push and open a pull request in trusted projects. Push and pull request show what they will send first. Hooks run as in a terminal, and Penguin refuses force-pushes, signed commits and repositories whose own Git config names programs Git would run.

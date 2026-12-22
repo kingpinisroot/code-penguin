@@ -3,6 +3,7 @@ import { SandboxManager } from "../sandbox/manager.js";
 import type { EnforcementReport } from "../sandbox/contract.js";
 import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
 import { resolveToolPath } from "./fsutil.js";
+import { gitIdentity } from "./git-identity.js";
 
 const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_OUTPUT_BYTES = 200 * 1024; // 200 KiB per stream
@@ -59,9 +60,13 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   const timeout = Math.min(Math.max(timeoutMs, 100), MAX_TIMEOUT_MS);
 
   const sandbox = context?.sandbox ?? new SandboxManager(context?.readOnly ? "read-only" : "workspace-write", [], workspace);
+  // The sandbox hides ~/.gitconfig: hand Git the user's own identity, so an agent never invents one.
+  // Without a sandbox, Git already sees the user's configuration.
+  const identity = sandbox.getMode() === "off" ? undefined : await gitIdentity(workspace);
   // Secrets go through the sandbox's tool environment: set for this command only, never sanitized away.
+  const toolEnvironment = identity || secretEnvironment ? { ...identity, ...secretEnvironment } : undefined;
   const execution = await sandbox.execute("/bin/bash", ["--noprofile", "--norc", "-c", command],
-    resolvedCwd ?? workspace, env ?? process.env, "ignore", context?.signal, secretEnvironment);
+    resolvedCwd ?? workspace, env ?? process.env, "ignore", context?.signal, toolEnvironment);
   const child = execution.child;
   return new Promise((resolve) => {
     let stdoutBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);

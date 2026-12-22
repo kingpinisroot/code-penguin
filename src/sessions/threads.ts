@@ -19,8 +19,8 @@ import type { RateLimitSnapshot } from "../llm/usage.js";
 import { selectedSessionEvents } from "./variants.js";
 import {
   appendSessionEvent, createSessionBranch, deleteSession, DEFAULT_SESSIONS_DIR_NAME, loadSession, messagesFromEvents, runtimeLink,
-  patchSessionHeader, readSessionHeader, redactSecretsInString, sessionPreview, summarizeTokenUsage, writeSessionEvents,
-  type Session, type SessionEvent, type SessionMessage, type SessionPreview, type SessionTokenUsage,
+  patchSessionHeader, readSessionHeader, redactSecretsInString, sessionPreview, sessionWorktree, summarizeTokenUsage, writeSessionEvents,
+  type Session, type SessionEvent, type SessionMessage, type SessionPreview, type SessionTokenUsage, type SessionWorktree,
 } from "./index.js";
 
 export const THREAD_API_VERSION = 1;
@@ -60,6 +60,7 @@ export interface ThreadSummary {
   createdAt: string;
   updatedAt: string;
   workspace: string;
+  worktree?: SessionWorktree;
   projectId?: string;
   model: string;
   messageCount: number;
@@ -105,6 +106,7 @@ export function summaryFromHeader(id: string, meta: Header, projects?: readonly 
     createdAt: str(meta.createdAt) ?? "",
     updatedAt,
     workspace,
+    ...(sessionWorktree(meta.worktree) ? { worktree: sessionWorktree(meta.worktree) } : {}),
     ...(projectId ? { projectId } : {}),
     model: str(meta.model) ?? "",
     messageCount: Number.isFinite(meta.messageCount) ? Number(meta.messageCount) : 0,
@@ -300,7 +302,7 @@ export async function listThreadPage(options: ThreadPageOptions): Promise<Thread
   const archived = options.archived ?? "exclude";
   const all = (await readThreadSummaries(options)).filter((summary) =>
     (!options.projectId || summary.projectId === options.projectId) &&
-    (!options.workspace || summary.workspace === options.workspace) &&
+    (!options.workspace || summary.workspace === options.workspace || summary.worktree?.projectWorkspace === options.workspace) &&
     (archived === "include" || (archived === "only") === summary.archived) &&
     (options.pinned === undefined || summary.pinned === options.pinned) &&
     (options.unread === undefined || summary.unread === options.unread) &&

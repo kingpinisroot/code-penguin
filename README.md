@@ -7,8 +7,8 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Linux_amd64-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux amd64" />
   <img src="https://img.shields.io/badge/Desktop-Electron-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="Electron desktop" />
-  <img src="https://img.shields.io/badge/Version-0.5.9-blue?style=for-the-badge" alt="Version 0.5.9" />
-  <a href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download latest release</a>
+  <img src="https://img.shields.io/badge/Version-0.6.0-blue?style=for-the-badge" alt="Version 0.6.0" />
+  <a href="https://github.com/kingpinisroot/code-penguin/releases/latest"><img src="https://img.shields.io/badge/Download-Latest_release-2EA44F?style=for-the-badge&logo=github&logoColor=white" alt="Download latest release" /></a>
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
 </p>
 
@@ -19,7 +19,7 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 - **Agent chat:** streaming responses, tool activity, approvals, reasoning and usage events, attachments, slash commands, response variants, and conversation branches.
 - **Five runtimes:** the native Penguin agent loop, Codex through its App Server, Antigravity and OpenCode through ACP, and Claude Code through its CLI. Runtime switches preserve the chat and create explicit handoff segments.
 - **Providers and models:** configurable API connections, model IDs and display names, model discovery, reasoning-effort choices, defaults, and ordered fallbacks.
-- **Project workbench:** workspace file browsing and previews, Git status and diffs, history and blame, live refresh, and change artifacts. The workbench is read-only; it does not stage, commit, reset, or edit workspace files.
+- **Project workbench:** workspace file browsing and previews, Git status and diffs, history and blame, live refresh, and change artifacts. A Git panel stages, unstages and commits files and pushes or opens pull requests after a preview you confirm. It never resets or discards changes.
 - **Embedded browser:** a separate, isolated browser view that can also be driven by the native agent through its browser tools.
 - **Context and capabilities:** project memory, skills, plugins, MCP servers, and lifecycle hooks, with capability availability resolved for the selected runtime.
 - **Persistent sessions:** JSONL transcripts, resumable runtime segments, checkpoints, and project-specific context.
@@ -35,7 +35,7 @@ Build the Ubuntu/Debian amd64 desktop package from a checkout and install it:
 ```sh
 npm ci
 npm run package:deb
-sudo apt install ./dist/packages/code-penguin-desktop_0.5.9_amd64.deb
+sudo apt install ./dist/packages/code-penguin-desktop_0.6.0_amd64.deb
 ```
 
 The package bundles Electron and the Penguin harness. The terminal interface is available as `code-penguin-tui`; it requires Node.js 20+ and Bun 1.4.5+ on `PATH`.
@@ -60,6 +60,7 @@ Requirements for the Linux desktop package build:
 - Linux amd64 with `dpkg-deb`
 - Node.js and npm (the package declares Node.js 20+)
 - Project dependencies installed with npm
+- `python3`, `make` and `g++` to build the terminal's native module (`node-pty`) during `npm ci`. Newer npm versions run only the install scripts listed under `allowScripts` in `package.json`; run `npm rebuild node-pty` if the terminal reports that it is unavailable.
 
 ```sh
 npm ci

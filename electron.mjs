@@ -2,7 +2,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Noti
   WebContentsView } from "electron";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -348,18 +348,41 @@ else {
     let quitState = "running";
     // Set once the tray exists (see below); before-quit refreshes it to disable run actions.
     let refreshTray;
+    // An unsaved file in the editor: ask before closing or quitting loses it. A page that does not answer never blocks.
+    let quitAsking = false;
+    let discardConfirmed = false;
+    const mayDiscardEdits = async () => {
+      if (!window || window.isDestroyed() || window.webContents.isCrashed()) return true;
+      const file = await Promise.race([
+        window.webContents.executeJavaScript("window.penguinUnsavedFile?.() ?? null").catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 1_500, null)),
+      ]);
+      if (typeof file !== "string" || window.isDestroyed()) return true;
+      window.show();
+      const { response } = await dialog.showMessageBox(window, {
+        type: "warning", buttons: ["Keep editing", "Discard and close"], defaultId: 0, cancelId: 0, noLink: true,
+        title: "Unsaved changes", message: `${file.slice(0, 300)} has unsaved changes.`, detail: "Closing Code Penguin discards them.",
+      });
+      discardConfirmed = response === 1;
+      return discardConfirmed;
+    };
     app.on("before-quit", (event) => {
       if (quitState === "ready") return;
       event.preventDefault();
-      if (quitState === "stopping") return;
-      quitState = "stopping";
-      refreshTray?.(true);
-      const current = desktop;
-      // Hard cap in case shutdown itself hangs: the app always quits.
-      const deadline = new Promise((resolve) => setTimeout(resolve, 15_000));
-      void Promise.race([current?.shutdown?.(10_000).catch(() => undefined), deadline]).finally(() => {
-        quitState = "ready";
-        app.quit();
+      if (quitState !== "running" || quitAsking) return;
+      quitAsking = true;
+      void mayDiscardEdits().catch(() => true).then((discard) => {
+        quitAsking = false;
+        if (!discard) return;
+        quitState = "stopping";
+        refreshTray?.(true);
+        const current = desktop;
+        // Hard cap in case shutdown itself hangs: the app always quits.
+        const deadline = new Promise((resolve) => setTimeout(resolve, 15_000));
+        void Promise.race([current?.shutdown?.(10_000).catch(() => undefined), deadline]).finally(() => {
+          quitState = "ready";
+          app.quit();
+        });
       });
     });
     const store = join(app.getPath("userData"), "preferences.json");
@@ -462,6 +485,25 @@ else {
       return sources;
     }
 
+    // Background, Phase 1: keep running in the tray when the window closes, and start at login through an XDG
+    // autostart entry (Linux has no login-item API). Start at login needs the installed launcher.
+    const autostartFile = join(process.env.XDG_CONFIG_HOME?.startsWith("/") ? process.env.XDG_CONFIG_HOME : join(homedir(), ".config"),
+      "autostart", "code-penguin.desktop");
+    const launcher = "/usr/bin/code-penguin-desktop";
+    const startAtLoginAvailable = () => process.platform === "linux" && app.isPackaged && existsSync(launcher);
+    const setStartAtLogin = async (enabled) => {
+      if (!enabled) { await rm(autostartFile, { force: true }); return; }
+      await mkdir(join(autostartFile, ".."), { recursive: true });
+      const temp = `${autostartFile}.${randomUUID()}`;
+      try {
+        await writeFile(temp, ["[Desktop Entry]", "Type=Application", "Name=Code Penguin", "Comment=Start Code Penguin in the tray",
+          `Exec=${launcher} --hidden`, "Icon=code-penguin", "Terminal=false", "X-GNOME-Autostart-enabled=true", "Hidden=false", ""].join("\n"),
+        { mode: 0o644 });
+        await rename(temp, autostartFile);
+      } finally { await rm(temp, { force: true }); }
+    };
+    let trayVisible = false;
+
     const preferences = {
       get(workspace = prefs.workspace) {
         refreshProjectPrefs();
@@ -475,6 +517,8 @@ else {
             density: prefs.appearance?.density === "compact" ? "compact" : "normal",
             palette: normalizePalette(prefs.appearance?.palette),
           },
+          background: { keepRunning: prefs.background?.keepRunning === true, startAtLogin: prefs.background?.startAtLogin === true && existsSync(autostartFile),
+            startAtLoginAvailable: startAtLoginAvailable(), trayAvailable: trayVisible },
           ...(() => {
             const { servers, scopes } = desktopMcpServers(prefs, workspace);
             return Object.keys(servers).length ? { mcp: servers, mcpScopes: scopes } : {};
@@ -553,7 +597,23 @@ else {
       async save(update, workspace, config) {
         refreshProjectPrefs();
         const next = structuredClone(prefs);
-        if (update.kind === "appearance") {
+        if (update.kind === "background") {
+          for (const key of ["keepRunning", "startAtLogin"]) {
+            if (update[key] !== undefined && typeof update[key] !== "boolean") throw new Error("Background settings must be on or off.");
+          }
+          const keepRunning = update.keepRunning ?? next.background?.keepRunning ?? false;
+          // An entry deleted elsewhere counts as switched off.
+          const startAtLogin = update.startAtLogin ?? (next.background?.startAtLogin === true && existsSync(autostartFile));
+          if (update.startAtLogin && !startAtLoginAvailable()) throw new Error("Start at login needs the installed Code Penguin package.");
+          next.background = { keepRunning, startAtLogin };
+          if (update.startAtLogin !== undefined) {
+            const before = existsSync(autostartFile);
+            await setStartAtLogin(startAtLogin);
+            try { await persist(next); }
+            catch (error) { await setStartAtLogin(before).catch(() => undefined); throw error; }
+            return;
+          }
+        } else if (update.kind === "appearance") {
           const previous = next.appearance ?? { theme: "system", accent: "green", systemColor: "penguin" };
           const theme = update.theme === undefined ? previous.theme : field(update.theme);
           const accent = update.accent === undefined ? previous.accent : field(update.accent);
@@ -892,7 +952,18 @@ else {
     window.webContents.session.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
       allowsMicrophone({ permission, own: contents === window.webContents, origin: localOrigin,
         url: details.securityOrigin || requestingOrigin, isMainFrame: details.isMainFrame, mediaTypes: [details.mediaType] }));
-    window.once("ready-to-show", () => window.show());
+    // --hidden (start at login) starts in the tray, but only where the tray icon can bring the window back.
+    window.once("ready-to-show", () => {
+      if (!process.argv.includes("--hidden")) { window.show(); return; }
+      // At login the desktop may register its tray a little later than this app starts.
+      void (async () => {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          if (attempt) await new Promise((next) => setTimeout(next, 2_000));
+          if (window.isDestroyed() || window.isVisible() || await trayShown()) return;
+        }
+        if (!window.isDestroyed()) window.show();
+      })();
+    });
 
     // OS notifications for approvals and finished runs, only while the window
     // is not focused. Bodies never contain request arguments (see
@@ -1036,36 +1107,63 @@ else {
         } catch { resolveShown(false); }
       });
     };
+    // Settings show whether "keep running in the tray" can work on this desktop.
+    const refreshTrayVisible = () => void trayShown().then((shown) => { trayVisible = shown; }, () => undefined);
+    refreshTrayVisible();
+    window.on("show", refreshTrayVisible);
+    window.on("focus", refreshTrayVisible);
 
-    // Closing the window stops every run. Ask first while conversations run.
+    // Closing the window stops every run. Ask first while conversations run or an edited file is not saved.
     let closeConfirmed = false;
+    let closePending = false;
+    const activeRuns = () => { try { return desktop?.runs.list() ?? []; } catch { return []; } };
+    // Drafts can hold the page open (beforeunload), and Electron shows no dialog for that. Once the user has decided, or
+    // the server has already stopped for quitting, the page must not hold the window.
+    window.webContents.on("will-prevent-unload", (event) => {
+      if (discardConfirmed || quitState === "ready") event.preventDefault();
+      else closeConfirmed = false;
+    });
     window.on("close", (event) => {
       // Once quitting has begun (or finished) the runs are already being stopped and the
       // server may be closed: never offer "Keep running" then, or quit could be cancelled.
       if (closeConfirmed || quitState !== "running") return;
-      let active = [];
-      try { active = desktop?.runs.list() ?? []; } catch { active = []; }
-      if (!active.length) return;
       event.preventDefault();
-      const waiting = active.reduce((sum, run) => sum + (run.pendingApprovals ?? 0), 0);
-      const count = active.length;
-      // With a visible tray icon, the window can hide while runs continue; the icon brings it back.
-      // Without one a hidden window could not be reached again, so it is never offered.
-      void trayShown().then((canHide) => window.isDestroyed() ? { response: 0, canHide } : dialog.showMessageBox(window, {
-        type: "warning", buttons: ["Keep running", count === 1 ? "Stop run and close" : "Stop runs and close",
-          ...(canHide ? ["Hide to tray"] : [])],
-        defaultId: 0, cancelId: 0, noLink: true, title: "Conversations are still running",
-        message: count === 1 ? "A conversation is still running." : `${count} conversations are still running.`,
-        detail: `Closing Code Penguin stops ${count === 1 ? "it" : "them"}. Finished work is kept in the chat history.` +
-          (waiting ? ` ${waiting === 1 ? "One request is" : `${waiting} requests are`} waiting for your decision.` : "") +
-          (canHide ? " Hide to tray keeps them running; notifications and the tray icon bring the window back." : ""),
-      }).then(({ response }) => ({ response, canHide }))).then(({ response, canHide }) => {
+      if (closePending) return;
+      closePending = true;
+      void (async () => {
+        const canHide = await trayShown();
+        const hide = () => {
+          if (!canHide || !tray || tray.isDestroyed()) return false;
+          window.hide();
+          refreshTray?.(true);
+          return true;
+        };
         if (window.isDestroyed()) return;
-        if (response === 2 && canHide && tray && !tray.isDestroyed()) { window.hide(); refreshTray?.(true); return; }
-        if (response !== 1) return;
+        // Keep running in the background: hide to a visible tray icon without asking; without one, close as usual.
+        if (prefs.background?.keepRunning === true && hide()) return;
+        const active = activeRuns();
+        if (active.length) {
+          const waiting = active.reduce((sum, run) => sum + (run.pendingApprovals ?? 0), 0);
+          const count = active.length;
+          // With a visible tray icon, the window can hide while runs continue; the icon brings it back.
+          // Without one a hidden window could not be reached again, so it is never offered.
+          const { response } = await dialog.showMessageBox(window, {
+            type: "warning", buttons: ["Keep running", count === 1 ? "Stop run and close" : "Stop runs and close",
+              ...(canHide ? ["Hide to tray"] : [])],
+            defaultId: 0, cancelId: 0, noLink: true, title: "Conversations are still running",
+            message: count === 1 ? "A conversation is still running." : `${count} conversations are still running.`,
+            detail: `Closing Code Penguin stops ${count === 1 ? "it" : "them"}. Finished work is kept in the chat history.` +
+              (waiting ? ` ${waiting === 1 ? "One request is" : `${waiting} requests are`} waiting for your decision.` : "") +
+              (canHide ? " Hide to tray keeps them running; notifications and the tray icon bring the window back." : ""),
+          });
+          if (window.isDestroyed()) return;
+          if (response === 2) { hide(); return; }
+          if (response !== 1) return;
+        }
+        if (!await mayDiscardEdits() || window.isDestroyed()) return;
         closeConfirmed = true;
         window.close();
-      }).catch(() => undefined);
+      })().catch(() => undefined).finally(() => { closePending = false; });
     });
 
     let workbenchBrowser;

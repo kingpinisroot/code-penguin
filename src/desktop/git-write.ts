@@ -16,9 +16,11 @@
 //   returned only as a redacted tail (hook output the user needs to see).
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { LFS_FILTER } from "../sandbox/git-metadata.js";
 import { redactSecretsInString } from "../sessions/index.js";
-import { normalizeRelativePath, workspaceRoot, WorkbenchError, type WorkbenchErrorCode, type WorkbenchScope } from "./workbench.js";
+import { gitDiff, normalizeRelativePath, workspaceRoot, WorkbenchError, type WorkbenchErrorCode, type WorkbenchScope } from "./workbench.js";
 
 export const GIT_WRITE_LIMITS = Object.freeze({
   paths: 500,
@@ -43,14 +45,6 @@ interface Result { stdout: string; stderr: string; code: number | null }
 
 /** Repository config keys that make Git run a program or reach another place. */
 const UNSAFE_LOCAL_CONFIG = /^(?:core\.(?:sshcommand|fsmonitor|askpass|gitproxy|pager|editor|attributesfile|excludesfile|alternaterefscommand)|credential\..*|url\..*\.(?:insteadof|pushinsteadof)|gpg\..*|commit\.gpgsign|tag\.gpgsign|filter\..*|diff\..*\.(?:command|textconv)|diff\.external|merge\..*\.driver|protocol\..*|http\..*|remote\..*\.(?:receivepack|uploadpack|proxy|vcs|mirror)|include\..*|includeif\..*|uploadpack\..*|receive\..*|sequence\.editor|interactive\..*|alias\..*)$/i;
-/** Git LFS installs these locally; they are allowed with their standard values only. */
-const LFS_FILTER: Record<string, string> = {
-  "filter.lfs.clean": "git-lfs clean -- %f",
-  "filter.lfs.smudge": "git-lfs smudge -- %f",
-  "filter.lfs.process": "git-lfs filter-process",
-  "filter.lfs.required": "true",
-};
-
 function writeEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -204,7 +198,27 @@ async function openRepo(scope: GitWriteScope, signal?: AbortSignal): Promise<Rep
     const submodule = worktree !== "" && await real(path.resolve(gitDir, worktree)) === toplevel;
     if (!linked && !submodule) throw redirected();
   }
+  await refuseGitLinks(gitDir);
   return { root, toplevel, gitDir };
+}
+
+/**
+ * Git writes through links in its folder. An agent could plant one in its sandbox (the next sandboxed command
+ * refuses it); until then a write here would land outside the repository, so it is refused.
+ */
+async function refuseGitLinks(gitDir: string) {
+  const common = (await fs.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "")).trim();
+  const folders = new Set([gitDir, ...(common ? [path.resolve(gitDir, common)] : [])]);
+  for (const folder of folders) {
+    for (const sub of ["", "objects", "objects/pack", "objects/info", "logs"]) {
+      const entries = await fs.readdir(path.join(folder, sub), { withFileTypes: true }).catch(() => []);
+      const link = entries.find((entry) => entry.isSymbolicLink());
+      if (link) {
+        throw new WorkbenchError(409, "unsafe_repository_config",
+          `The repository's Git folder contains a link (${path.join(sub, link.name) || link.name}). Remove it, or use a terminal.`, { keys: [] });
+      }
+    }
+  }
 }
 
 /** Refuse a repository whose own config names programs Git would run or redirects where it connects. */
@@ -248,6 +262,17 @@ async function assertSafeConfig(repo: Repo, signal?: AbortSignal): Promise<void>
       { keys });
   }
 }
+
+/** The repository of a trusted scope, refused when its own config names programs (worktree creation, removal). */
+export async function openCheckedRepository(scope: GitWriteScope, signal?: AbortSignal): Promise<{ root: string; toplevel: string; gitDir: string }> {
+  const repo = await openRepo(scope, signal);
+  await assertSafeConfig(repo, signal);
+  return repo;
+}
+
+/** Git with the write environment and safety flags. Never rejects for a non-zero exit. */
+export const runGitWrite = (cwd: string, args: string[], timeoutMs: number = GIT_WRITE_LIMITS.localMs, signal?: AbortSignal) =>
+  git(cwd, args, timeoutMs, signal);
 
 async function exists(file: string): Promise<boolean> {
   return Boolean(await fs.lstat(file).catch(() => undefined));
@@ -373,6 +398,188 @@ export async function gitCommit(scope: GitWriteScope, input: { message?: unknown
   return { commit: { sha, shortSha: sha.slice(0, 12), subject: redactSecretsInString(subject), branch } };
 }
 
+interface Hunk { oldStart: number; newStart: number; section: string; lines: string[] }
+
+/** Split a one-file unified diff into its header and hunks. */
+function parsePatch(patch: string): { header: string[]; hunks: Hunk[] } {
+  const header: string[] = [];
+  const hunks: Hunk[] = [];
+  for (const line of patch.replace(/\n$/, "").split("\n")) {
+    const start = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
+    if (start) hunks.push({ oldStart: Number(start[1]), newStart: Number(start[2]), section: start[3] ?? "", lines: [] });
+    else if (hunks.length) hunks.at(-1)!.lines.push(line);
+    else header.push(line);
+  }
+  return { header, hunks };
+}
+
+/**
+ * The chosen part of a hunk. Forward (staging), a change that is not chosen stays as it is in the index: an
+ * unchosen removal becomes context and an unchosen addition is left out. Reverse (unstaging with `git apply -R`) the
+ * other way round. Returns undefined when nothing in the hunk is chosen.
+ */
+function selectHunk(hunk: Hunk, chosen: Set<number> | undefined, reverse: boolean): string[] | undefined {
+  if (!chosen) return hunk.lines;
+  const out: string[] = [];
+  let change = -1;
+  let any = false;
+  let keptPrevious = true;
+  for (const line of hunk.lines) {
+    const mark = line[0];
+    if (mark === "\\") { if (keptPrevious) out.push(line); continue; }
+    if (mark !== "+" && mark !== "-") { out.push(line); keptPrevious = true; continue; }
+    change += 1;
+    if (chosen.has(change)) { out.push(line); any = true; keptPrevious = true; continue; }
+    // Unchosen: the line keeps its current state on the side the patch is applied to.
+    const staysAsContext = reverse ? mark === "+" : mark === "-";
+    if (staysAsContext) { out.push(` ${line.slice(1)}`); keptPrevious = true; } else keptPrevious = false;
+  }
+  return any ? out : undefined;
+}
+
+/**
+ * Stage (or, with `staged: true`, unstage) chosen hunks or lines of one file. The patch is built here from Git's own
+ * diff of the file, never taken from the request, and `diffHash` must name the diff the user chose from.
+ */
+export async function gitStageHunks(scope: GitWriteScope, input: { path?: unknown; staged?: unknown; diffHash?: unknown; hunks?: unknown },
+  signal?: AbortSignal) {
+  const repo = await openRepo(scope, signal);
+  const [relative] = writePaths(scope, repo.root, [input.path]);
+  if (typeof input.staged !== "boolean") throw new WorkbenchError(400, "invalid_parameter", "staged must be true or false.", { parameter: "staged" });
+  if (typeof input.diffHash !== "string" || !/^[0-9a-f]{64}$/.test(input.diffHash)) {
+    throw new WorkbenchError(400, "invalid_parameter", "Send the diff's hash.", { parameter: "diffHash" });
+  }
+  if (!Array.isArray(input.hunks) || !input.hunks.length || input.hunks.length > 1000) {
+    throw new WorkbenchError(400, "invalid_parameter", "Choose at least one hunk.", { parameter: "hunks" });
+  }
+  await assertSafeConfig(repo, signal);
+  await assertIdle(repo);
+  const reverse = input.staged;
+  const diff = await gitDiff(scope, relative, reverse);
+  if (diff.hash !== input.diffHash) throw new WorkbenchError(409, "diff_changed", "The file changed. Review the new diff and choose again.");
+  if (diff.binary) throw new WorkbenchError(409, "binary_file", "Binary files are staged as a whole.");
+  if (diff.truncated) throw new WorkbenchError(409, "truncated_diff", "This diff is too large to stage by hunk. Stage the whole file.");
+  if (diff.status?.origPath) throw new WorkbenchError(409, "patch_failed", "Renamed files are staged as a whole.");
+  const parsed = parsePatch(diff.patch);
+  const { hunks } = parsed;
+  let { header } = parsed;
+  const chosen = new Map<number, Set<number> | undefined>();
+  for (const item of input.hunks) {
+    const { index, lines } = (item && typeof item === "object" ? item : {}) as { index?: unknown; lines?: unknown };
+    if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= hunks.length || chosen.has(index)) {
+      throw new WorkbenchError(400, "invalid_parameter", "Choose hunks of this diff.", { parameter: "hunks" });
+    }
+    if (lines !== undefined && (!Array.isArray(lines) || !lines.length || lines.some((line) => typeof line !== "number" || !Number.isInteger(line) || line < 0))) {
+      throw new WorkbenchError(400, "invalid_parameter", "Choose lines by their number in the hunk.", { parameter: "hunks" });
+    }
+    chosen.set(index, lines === undefined ? undefined : new Set(lines as number[]));
+  }
+  const partial = chosen.size < hunks.length || [...chosen].some(([index, lines]) =>
+    lines !== undefined && lines.size < hunks[index]!.lines.filter((line) => line[0] === "+" || line[0] === "-").length);
+  if (partial) {
+    // A new or deleted file cannot be split into parts that way, and the line at the end without a newline joins
+    // with its neighbour: those are staged as a whole.
+    if (header.some((line) => line.startsWith("deleted file mode")) || (reverse && header.some((line) => line.startsWith("new file mode")))) {
+      throw new WorkbenchError(409, "patch_failed", "Stage or unstage this file as a whole: it is new or deleted.");
+    }
+    if ([...chosen].some(([index, lines]) => lines !== undefined && hunks[index]!.lines.some((line) => line.startsWith("\\")))) {
+      throw new WorkbenchError(409, "patch_failed", "The end of this file has no newline. Choose the whole hunk instead of single lines.");
+    }
+    // A mode change belongs to the whole file, not to a part of it.
+    header = header.filter((line) => !line.startsWith("old mode") && !line.startsWith("new mode"));
+  }
+  // git apply --recount recomputes the line counts in the headers.
+  const out = [...header];
+  let shift = 0;
+  for (const [index, hunk] of hunks.entries()) {
+    const selected = chosen.has(index) ? selectHunk(hunk, chosen.get(index), reverse) : undefined;
+    if (!selected) continue;
+    const oldCount = selected.filter((line) => line[0] === " " || line[0] === "-").length;
+    const newCount = selected.filter((line) => line[0] === " " || line[0] === "+").length;
+    // The side the patch applies to keeps its real positions: the index is the old side when staging and the new
+    // side when unstaging (-R); the other side moves by the hunks taken so far.
+    const [from, to] = reverse ? [hunk.newStart - shift, hunk.newStart] : [hunk.oldStart, hunk.oldStart + shift];
+    out.push(`@@ -${from},${oldCount} +${to},${newCount} @@${hunk.section}`, ...selected);
+    shift += newCount - oldCount;
+  }
+  if (out.length === header.length) throw new WorkbenchError(400, "invalid_parameter", "The chosen lines contain no change.", { parameter: "hunks" });
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-hunks-"));
+  try {
+    const file = path.join(folder, "selection.patch");
+    await fs.writeFile(file, `${out.join("\n")}\n`, { mode: 0o600 });
+    const args = ["apply", "--cached", "--recount", "--whitespace=nowarn", ...(reverse ? ["-R"] : [])];
+    const check = await git(repo.root, [...args, "--check", file], GIT_WRITE_LIMITS.localMs, signal);
+    if (check.code !== 0) throw failure(409, "patch_failed", "Git could not apply these lines. Reload the diff and try again.", check);
+    const applied = await git(repo.root, [...args, file], GIT_WRITE_LIMITS.localMs, signal);
+    if (applied.code !== 0) throw failure(409, "patch_failed", "Git could not apply these lines. Reload the diff and try again.", applied);
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true });
+  }
+  return { path: relative, staged: !reverse, diff: await gitDiff(scope, relative, reverse) };
+}
+
+/**
+ * What a commit would contain: the staged files plus the changes in `paths`, which are staged first. Line counts come
+ * from Git's numstat (0 for binary and new untracked files). At most 200 files are listed; `stat.files` counts all.
+ */
+export async function gitCommitPreview(scope: GitWriteScope, input: { paths?: unknown }, signal?: AbortSignal) {
+  const repo = await openRepo(scope, signal);
+  const paths = input.paths === undefined ? [] : writePaths(scope, repo.root, input.paths);
+  await assertSafeConfig(repo, signal);
+  await assertIdle(repo);
+  const branch = await currentBranch(repo, signal);
+  // A commit takes the whole index, so the card must be able to show all of it: refuse staged files that are
+  // protected or outside this project (a project in a subfolder of its repository).
+  const index = await git(repo.root, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff"], 30_000, signal);
+  if (index.code !== 0) throw failure(500, "git_failed", "Git could not read the staged files.", index);
+  const hidden = index.stdout.split("\0").filter(Boolean).filter((file) => {
+    const absolute = path.join(repo.toplevel, file);
+    const relative = path.relative(repo.root, absolute);
+    return relative.startsWith("..") || path.isAbsolute(relative) || scope.isDenied(absolute);
+  });
+  if (hidden.length) {
+    throw new WorkbenchError(409, "hidden_staged_files",
+      `Protected files or files outside this project are staged (${hidden.length}). Unstage them before the agent commits.`,
+      { count: hidden.length });
+  }
+  const files = new Map<string, { path: string; status: string; additions: number; deletions: number }>();
+  const read = async (args: string[]) => {
+    const names = await git(repo.root, ["diff", ...args, "--name-status", "-z", "--no-renames", "--no-ext-diff", "--relative"], 30_000, signal);
+    const counts = await git(repo.root, ["diff", ...args, "--numstat", "-z", "--no-renames", "--no-ext-diff", "--relative"], 30_000, signal);
+    if (names.code !== 0 || counts.code !== 0) throw failure(500, "git_failed", "Git could not read the changes.", names.code ? names : counts);
+    const parts = names.stdout.split("\0");
+    for (let index = 0; index + 1 < parts.length; index += 2) {
+      const [status = "", file = ""] = [parts[index], parts[index + 1]];
+      if (file && !files.has(file)) files.set(file, { path: file, status: status.slice(0, 1), additions: 0, deletions: 0 });
+    }
+    for (const line of counts.stdout.split("\0")) {
+      const [added, deleted, file] = line.split("\t");
+      const entry = file ? files.get(file) : undefined;
+      if (entry) { entry.additions += Number(added) || 0; entry.deletions += Number(deleted) || 0; }
+    }
+  };
+  await read(["--cached"]);
+  if (paths.length) {
+    await read(["--", ...paths]);
+    const untracked = await git(repo.root, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...paths], 30_000, signal);
+    for (const file of untracked.stdout.split("\0")) {
+      if (!file || files.has(file)) continue;
+      // New files have no numstat yet: count the lines of small regular files (no links, nothing binary).
+      const info = await fs.lstat(path.join(repo.root, file)).catch(() => undefined);
+      const text = info?.isFile() && info.size <= 1024 * 1024 ? await fs.readFile(path.join(repo.root, file)).catch(() => undefined) : undefined;
+      const additions = text && !text.includes(0) ? text.toString("utf8").split("\n").length - (text.at(-1) === 10 ? 1 : 0) : 0;
+      files.set(file, { path: file, status: "A", additions, deletions: 0 });
+    }
+  }
+  const visible = [...files.values()].filter(({ path: file }) => !scope.isDenied(path.join(repo.root, file)));
+  return {
+    branch,
+    files: visible.slice(0, 200).map(({ path: file, status }) => ({ path: file, status })),
+    stat: { files: visible.length, additions: visible.reduce((sum, item) => sum + item.additions, 0),
+      deletions: visible.reduce((sum, item) => sum + item.deletions, 0) },
+  };
+}
+
 const BRANCH_NAME = /^(?!\/|.*(?:\/\/|\.\.|@\{|\/$|\.lock$|\.$))[A-Za-z0-9._\/-]{1,200}$/;
 
 interface PushTarget {
@@ -448,14 +655,18 @@ const pushPreview = (target: PushTarget) => ({
 });
 
 /** A confirm that names a commit must match HEAD now: the branch moved since its preview. */
-function assertPreviewed(target: PushTarget, input: { sha?: unknown }) {
+function assertPreviewed(target: PushTarget, input: { sha?: unknown; remote?: unknown; remoteBranch?: unknown }) {
   if (input.sha !== undefined && input.sha !== target.sha) {
     throw new WorkbenchError(409, "preview_changed", "The branch changed since this preview. Review it again.", { sha: target.sha });
+  }
+  // The agent's tools also pin where the push goes: a remote changed while the card was open is a new decision.
+  if ((input.remote !== undefined && input.remote !== target.remote) || (input.remoteBranch !== undefined && input.remoteBranch !== target.remoteBranch)) {
+    throw new WorkbenchError(409, "preview_changed", "The push target changed since this preview. Review it again.", { sha: target.sha });
   }
 }
 
 /** Without `confirm: true`, describes the push; with it, pushes the current branch. Never forces. */
-export async function gitPush(scope: GitWriteScope, input: { confirm?: unknown; sha?: unknown }, signal?: AbortSignal) {
+export async function gitPush(scope: GitWriteScope, input: { confirm?: unknown; sha?: unknown; remote?: unknown; remoteBranch?: unknown }, signal?: AbortSignal) {
   const target = await pushTarget(scope, signal);
   if (input.confirm !== true) return { preview: pushPreview(target) };
   assertPreviewed(target, input);
@@ -512,7 +723,7 @@ async function defaultBase(repo: Repo, remote: string, signal?: AbortSignal): Pr
  * `gh` when that is installed and signed in, or returns the host's compare page to open in the browser.
  */
 export async function gitPullRequest(scope: GitWriteScope,
-  input: { confirm?: unknown; title?: unknown; body?: unknown; base?: unknown; sha?: unknown },
+  input: { confirm?: unknown; title?: unknown; body?: unknown; base?: unknown; sha?: unknown; via?: unknown },
   signal?: AbortSignal) {
   const target = await pushTarget(scope, signal);
   const web = remoteWeb(target.url);
@@ -541,6 +752,9 @@ export async function gitPullRequest(scope: GitWriteScope,
     needsPush: !target.hasUpstream || target.ahead > 0, commits: commits.length, ...(compareUrl ? { compareUrl } : {}) };
   if (input.confirm !== true) return { preview };
   assertPreviewed(target, input);
+  if (input.via !== undefined && input.via !== via) {
+    throw new WorkbenchError(409, "preview_changed", "How the pull request opens changed since this preview. Review it again.", { sha: target.sha });
+  }
   if (!title || title.length > GIT_WRITE_LIMITS.title) {
     throw new WorkbenchError(400, "invalid_parameter", `Write a title of up to ${GIT_WRITE_LIMITS.title} characters.`, { parameter: "title" });
   }

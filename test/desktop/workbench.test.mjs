@@ -214,7 +214,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     await send("Page.navigate", { url });
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
-    await evaluate(`document.querySelector("#workbench-toggle").click(); document.querySelector("#tab-browser").click()`);
+    await evaluate(`document.querySelector("#activity-toggle").click(); document.querySelector("#tab-browser").click()`);
     assert.ok(await evaluate(`document.querySelector("#browser-toolbar").hidden && document.querySelector("#browser-slots").hidden &&
       document.querySelector("#browser-status").textContent.includes("Electron")`));
     await evaluate(`document.querySelector("#workbench-close").click()`);
@@ -1209,7 +1209,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#runtime-tabs use"), n => n.getAttribute("href"))`),
       ["#i-penguin", "#i-codex", "#i-antigravity", "#i-opencode", "#i-claude"]);
     for (const [runtime, model, logo, gate] of [
-      ["opencode", "opencode/deepseek-v3", "#i-brand-deepseek", /ACP/],
+      ["opencode", "opencode/deepseek-v3", "#i-brand-deepseek", /OpenCode asks Penguin before each tool/],
       ["claude", "sonnet", "#i-claude", /can_use_tool/],
     ]) {
       await click(`#runtime-tabs [data-runtime=${runtime}]`);
@@ -1271,7 +1271,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     ] });
     await click("#approval .primary");
     assert.equal(await evaluate("decisions.length"), 0);
-    await evaluate(`document.querySelector("#approval select").selectedIndex = 1;
+    await evaluate(`document.querySelector("#approval input[type=radio]").click();
       document.querySelector("#approval input[type=password]").value = "private fixture"`);
     await decide(1);
     assert.deepEqual(await evaluate("decisions[0].answers"), { target: ["Local"], private: ["private fixture"] });
@@ -1496,7 +1496,8 @@ test("right workbench previews files and both Git columns and keeps native brows
     const until = (expression) => waitFor(() => evaluate(expression), expression);
     const click = (selector) => evaluate(`q('${selector}').click()`);
     await until(`window.q && q('#new')?.disabled === false`);
-    await click("#workbench-toggle");
+    await click("#activity-toggle");
+    await click("#tab-files");
     await until(`q('#panel-files [title="src"]')`);
     assert.ok(await evaluate(`q('main').getBoundingClientRect().right === q('#workbench').getBoundingClientRect().left`));
     await click('#panel-files [title="src"]');
@@ -1521,7 +1522,7 @@ test("right workbench previews files and both Git columns and keeps native brows
     await click('#panel-files [title="binary"]');
     await until(`q('#panel-files .wb-error')?.textContent.includes('Binary')`);
     await evaluate("resumePreview()");
-    await click("#tab-diffs");
+    await click("#workbench-toggle");
     await until(`document.querySelectorAll('#panel-diffs .wb-row').length === 3`);
     await click('[data-status="A"]');
     await until(`q('.wb-patch .wb-plus')?.textContent.includes("const staged")`);
@@ -1530,6 +1531,11 @@ test("right workbench previews files and both Git columns and keeps native brows
     assert.ok(await evaluate(`q('.wb-patch .wb-minus').textContent.includes('const staged')`));
     await click('[data-status="?"]');
     await until(`q('#panel-diffs .wb-meta')?.textContent.includes('Binary')`);
+    await evaluate(`[...q("#panel-diffs").querySelectorAll("button")].find(button => button.textContent === "File").click()`);
+    await until(`q("#workbench").ariaLabel === "Tools"`);
+    await evaluate(`[...q("#panel-files").querySelectorAll("button")].find(button => button.textContent === "Back to Git").click()`);
+    assert.equal(await evaluate('q("#workbench").ariaLabel'), "Git");
+    await click("#activity-toggle");
     await click("#tab-browser");
     await until(`calls.some(([name]) => name === "getState")`);
     const exactBounds = (method) => `(() => {
@@ -1538,6 +1544,15 @@ test("right workbench previews files and both Git columns and keeps native brows
       return plain && box.height > 100 && Object.keys(box).length === 4 &&
         ["x", "y", "width", "height"].every(key => box[key] === rect[key]);
     })()`;
+    await until(exactBounds("show"));
+    await click("#workbench-toggle");
+    assert.ok(await evaluate('!snapshot.visible && q("#workbench").ariaLabel === "Git"'));
+    await click("#activity-toggle");
+    await until("snapshot.visible");
+    await click('[data-view="settings"]');
+    await until('!snapshot.visible && q("#workbench").hidden && !q("#settings").hidden');
+    await click("#back-to-chat");
+    await until("snapshot.visible");
     await until(exactBounds("show"));
     assert.deepEqual(await evaluate(`[getComputedStyle(q("#browser-go svg")).transform !== "none",
       getComputedStyle(q("#browser-fullscreen svg")).transform]`), [true, "none"]);
@@ -1577,7 +1592,7 @@ test("right workbench previews files and both Git columns and keeps native brows
     await click("#menu");
     await until("q('#workbench').hidden && !snapshot.visible");
     assert.ok(await evaluate("q('#workbench').hidden && !snapshot.visible"), "closing the sidebar leaves the workbench dismissed");
-    await click("#workbench-toggle");
+    await click("#activity-toggle");
     await until("snapshot.visible");
     await until(exactBounds("show"));
     await evaluate(`q('#browser-url').value = 'localhost:5173'; q('#browser-toolbar').requestSubmit()`);
@@ -1597,7 +1612,7 @@ test("right workbench previews files and both Git columns and keeps native brows
     await click("#tab-files");
     await until("!snapshot.visible");
     assert.equal(await evaluate('q("#browser-fullscreen").ariaPressed'), "false");
-    assert.ok(await evaluate(`q('#panel-files .wb-error')?.textContent.includes('Binary')`));
+    await until(`q('#panel-files .wb-error')?.textContent.includes('Binary')`);
     await click("#tab-browser");
     await until("snapshot.visible");
     await click("#browser-fullscreen");
@@ -1614,6 +1629,10 @@ test("right workbench previews files and both Git columns and keeps native brows
     await click("#browser-fullscreen");
     await click("#workbench-close");
     await until("!snapshot.visible && q('#workbench').hidden");
+    await evaluate('snapshot.agent = { runId:"pending", status:"acting", activity:[] }; emitState(snapshot)');
+    assert.ok(await evaluate('q("#workbench").hidden && q("#activity-toggle").classList.contains("browser-running") && !q("#workbench-toggle").classList.contains("browser-running")'));
+    await click("#activity-toggle");
+    await until('snapshot.visible && !q("#activity-toggle").classList.contains("browser-running")');
     assert.equal(await evaluate('q("#browser-fullscreen").ariaPressed'), "false");
   });
 
@@ -1671,14 +1690,14 @@ test("Quick Open, read-only previews, live refresh, changeset review, history, b
     `);
     await until(`q(".wb-artifact .wb-patch .wb-plus")?.textContent.includes("+new")`);
     assert.equal(await evaluate('document.querySelectorAll(".wb-artifact").length'), 1);
-    await evaluate('press(".wb-artifact", "Open in workbench")');
+    await evaluate('press(".wb-artifact", "Open in Files")');
     await until('q(".wb-code")?.textContent.includes("row501")');
     await evaluate('press("#panel-files", "History")');
     await until('q(".wb-review summary")?.textContent.includes("Initial <img>")');
     assert.equal(await evaluate('!!q(".wb-review img")'), false);
-    await evaluate('press("#panel-files", "Blame")');
+    await evaluate('press("#panel-diffs", "Blame")');
     await until('q(".wb-blame")?.textContent.includes("row499")');
-    await evaluate('press("#panel-files", "Next")');
+    await evaluate('press("#panel-diffs", "Next")');
     await until('q(".wb-blame")?.textContent.includes("row501")');
     assert.equal(await evaluate('q(".wb-blame").children.length'), 2);
     await send("Input.dispatchKeyEvent", { type: "keyDown", key: "p", modifiers: 2 });
@@ -2030,7 +2049,7 @@ test("browser sessions follow chat selection, keep background agents hidden and 
     [["Browser", "false", false, false], [label, "true", true, true]]);
   assert.equal(await evaluate('q("#browser-status").textContent'), label);
   assert.ok(await evaluate('!window.__xss && !q("#panel-browser img") && !q(".browser-slot-close")'));
-  await evaluate('q("#workbench-toggle").click(); q("#tab-browser").click()');
+  await evaluate('q("#activity-toggle").click(); q("#tab-browser").click()');
   await until('snapshot.visible');
   await evaluate(`q(".browser-slot.active").focus();
     document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
@@ -3087,7 +3106,7 @@ test("Sidechat streams, stops and clears independently of a running chat across 
       q("#sidechat-input").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}));
     }`);
   await until('q(".pending") && q("#send-hint").innerText.includes("queue guidance")');
-  await evaluate('q("#workbench-toggle").click();q("#tab-sidechat").click()');
+  await evaluate('q("#activity-toggle").click();q("#tab-sidechat").click()');
   await until('!q("#sidechat-input").disabled && q(".sc-empty")');
   assert.match(await evaluate('q("#sidechat-model").innerText'), /fixture/i);
   await evaluate('q("#prompt").value="Main draft"; ask("Explain")');
@@ -3096,7 +3115,7 @@ test("Sidechat streams, stops and clears independently of a running chat across 
   assert.equal(await evaluate('q(".sc-stream").textContent.trim()'), "First part. Second part.");
   assert.match(await evaluate('q(".sc-user small").innerText'), /Saved through event .*run in progress/);
   assert.ok(await evaluate('q("#sidechat-clear").disabled && q("#prompt").value==="Main draft"'));
-  await evaluate('q("#workbench-close").click(); q("#workbench-toggle").click()');
+  await evaluate('q("#workbench-close").click(); q("#activity-toggle").click()');
   await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 560, deviceScaleFactor: 1, mobile: false });
   await until('q("#sidechat-stop").getBoundingClientRect().right <= innerWidth && !q("#sidechat-stop").disabled');
   assert.ok(await evaluate('q("#sidechat-history").clientHeight>80 && q("#panel-sidechat").scrollWidth<=q("#workbench").clientWidth'));
@@ -3109,13 +3128,13 @@ test("Sidechat streams, stops and clears independently of a running chat across 
   await until('q("#messages").textContent.includes("Main answer") && !q("#runtime").disabled');
   await evaluate('q("#new").click()');
   await until('q("#workbench").hidden');
-  await evaluate('q("#workbench-toggle").click()');
+  await evaluate('q("#activity-toggle").click()');
   await until('!q(".sc-user") && q("#sidechat-input").disabled');
   await evaluate('q("#workbench-back").click()');
   await until('q("#workbench").hidden');
   await evaluate('q(".session").click()');
   await until('q("#breadcrumb").textContent === "Parallel chat"');
-  await evaluate('q("#workbench-toggle").click()');
+  await evaluate('q("#activity-toggle").click()');
   await until('q("#sidechat-history").textContent.includes("Separate answer") && !q("#sidechat-clear").disabled');
   await evaluate('q("#sidechat-clear").click();q("#sidechat-delete").click()');
   await until('q(".sc-empty") && !q(".sc-user")');
@@ -3371,6 +3390,8 @@ test("shortcut sheet documents the central keymap and restores focus", threadBro
     };
   })()`);
   assert.deepEqual(sheet.rows, [
+    ["Ctrl+B", "Toggle main sidebar"],
+    ["Ctrl+Enter", "Commit staged changes"],
     ["Ctrl+N", "New chat"],
     ["Ctrl+K", "Search chats"],
     ["Ctrl+P", "Quick Open"],
@@ -3682,7 +3703,7 @@ test("Sidechat keeps rejected drafts and isolates late replies after changing ch
         };
       }}));
     };
-    q("#workbench-toggle").click();q("#tab-sidechat").click()`);
+    q("#activity-toggle").click();q("#tab-sidechat").click()`);
   await until('q(".sc-empty")');
   await evaluate(`q("#sidechat-input").value="Local draft";q("#sidechat-input").dispatchEvent(new Event("input"));q("#sidechat-send").click()`);
   await until('q("#sidechat-error").innerText.includes("Three sidechats")');
@@ -5137,7 +5158,7 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, "tests.md"), "untouched");
   }, { get: () => ({ projects, activeProjectId: "alpha" }), save: async () => {}, key: async () => undefined, keyStorage: () => false });
-  await evaluate(`q("#workbench-toggle").click();q("#tab-drafts").click();
+  await evaluate(`q("#activity-toggle").click();q("[data-section=Context]").click();q("#tab-drafts").click();
     window.card=title=>[...document.querySelectorAll("#draft-body > article")].find(a=>a.querySelector("h3").textContent===title)`);
   await until('q("#draft-count").textContent==="3" && card("Old")');
   assert.ok(await evaluate('!q("#draft-body details")'), "Accepted and Dismissed stay hidden until they hold a draft");
@@ -5221,7 +5242,7 @@ test("Artifacts refresh and close on workbench events and clear on chat switch",
       if(path.includes("/artifacts"))window.auth=opts.headers;
       return original(path,opts);
     };
-    q("#workbench-toggle").click();q("#tab-artifacts").click()`);
+    q("#activity-toggle").click();q("[data-section=Context]").click();q("#tab-artifacts").click()`);
   await until('q("#artifact-body").textContent.includes("No artifacts")');
   assert.ok(await evaluate('q("#workbench").scrollWidth<=q("#workbench").clientWidth'));
   await evaluate(`q("#artifact-new").click();q("#dialog input").value="Notes";q("#dialog textarea").value="Before";
@@ -5769,7 +5790,65 @@ test("Model Atelier keeps reasoning rows, filters disabled models, persists pric
   await until('!q("[data-settings-panel=models]").hidden && q("[data-model=graded] .reasoning-row") && document.activeElement?.dataset.mode === "default"');
 });
 
-test("compact workbench keeps all eight named tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
+test("panel migration, Settings suspension and main sidebar visibility survive navigation", threadBrowser, async t => {
+  const { evaluate, until, send, reload, url } = await threadPage(t, async (create, { workspace }) => {
+    await create("Review workspace changes");
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    await writeFile(join(workspace, "README.md"), "# Workspace\n");
+  });
+  const project = (await desktopApi(url)("/api/bootstrap")).projectId;
+  const size = width => send("Emulation.setDeviceMetricsOverride", { width, height: 820, deviceScaleFactor: 1, mobile: false });
+  await size(1360);
+  await evaluate(`localStorage.setItem("penguin-tabs:${project}", JSON.stringify({
+    active:"diffs", pinned:["review","files","unknown"], recent:["diffs","files","sidechat"]
+  }));
+  localStorage.setItem("penguin-details-split:${project}", "true");
+  localStorage.setItem("penguin-workbench-width:${project}", "468")`);
+  await reload();
+  await evaluate('q("#workbench-toggle").click()');
+  await until('q("#panel-diffs .wb-row") && q("#workbench").offsetWidth === 468');
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("penguin-tabs:${project}")).panels`), {
+    Git: { active: "diffs", pinned: ["review"], recent: ["diffs"] },
+    Tools: { active: "details", pinned: ["files"], recent: ["details", "files", "sidechat"] },
+  });
+  await evaluate('q("#workbench-splitter").dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft"})); q("#activity-toggle").click()');
+  assert.ok(await evaluate('!q("#activity-panel").hidden && q("#workbench").offsetWidth === 468 && q("#workbench-toggle").ariaExpanded === "false"'));
+  await evaluate('q("#workbench-toggle").click()');
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 492);
+  await evaluate('q("#menu").focus(); q("#menu").dispatchEvent(new KeyboardEvent("keydown", {key:"b",ctrlKey:true,bubbles:true,cancelable:true}))');
+  assert.ok(await evaluate('!q("#sidebar").offsetWidth && q("main").offsetLeft === 0 && q("#menu").ariaExpanded === "false"'));
+  await reload();
+  await until('!q("#sidebar").offsetWidth && q("#workbench").offsetWidth === 492');
+  await evaluate('q("#menu").click()');
+  await until('q("#sidebar").offsetWidth > 200');
+  for (const width of [1360, 1024, 520]) {
+    await size(width);
+    await evaluate('q("[data-view=settings]").click(); q("[data-settings=security]").click()');
+    await until('!q("#settings").hidden && q("#workbench").hidden && q("#workbench-scrim").hidden && !q("main").inert');
+    await evaluate('q("#back-to-chat").click()');
+    await until('!q("#workbench").hidden && q("#workbench").dataset.selected === "diffs"');
+    assert.equal(await evaluate('q("main").inert'), width <= 1024);
+    if (width <= 1024) assert.ok(await evaluate('document.activeElement === q("#tab-diffs")'));
+  }
+});
+
+test("empty Tools, keyboard ownership and panel widths work with blocked preference storage", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, create => create("Empty chat"));
+  await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`Object.defineProperty(window, "localStorage", { get() { throw new Error("blocked"); } });
+    q("#activity-toggle").click(); q("[data-section=Context]").click()`);
+  await until('q("#activity-panel").innerText.includes("Changes, helpers and sources")');
+  await evaluate('q("#workbench-splitter").dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft"})); q("#workbench-toggle").click()');
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 480);
+  await evaluate('q("#activity-toggle").click()');
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
+  await evaluate('q("#prompt").dispatchEvent(new KeyboardEvent("keydown", {key:"b",ctrlKey:true,bubbles:true,cancelable:true}))');
+  assert.ok(await evaluate('q("#sidebar").offsetWidth > 200 && q("#tab-details").ariaSelected === "true"'));
+  await evaluate('q("#menu").click()');
+  assert.equal(await evaluate('q("#sidebar").offsetWidth'), 0);
+});
+
+test("Git and Tools keep independent tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
   const { evaluate, until, send, url } = await threadPage(t, async create => { await create("Workbench layout"); });
   const api = desktopApi(url);
   const projectId = (await api("/api/bootstrap")).projectId;
@@ -5780,26 +5859,26 @@ test("compact workbench keeps all eight named tabs, keyboard resizing and reduce
     await send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key });
   };
   await key("ArrowLeft");
-  assert.equal(await evaluate('q("#workbench").offsetWidth'), 420);
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 504);
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 760, deviceScaleFactor: 1, mobile: false });
   await until('innerWidth === 1280');
   await evaluate('q("#workbench-splitter").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); q("#workbench-splitter").focus()');
   await key("ArrowLeft");
-  assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
-  assert.equal(await evaluate(`localStorage.getItem(${JSON.stringify("penguin-workbench-width:" + projectId)})`), "464");
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 504);
+  assert.equal(await evaluate(`localStorage.getItem(${JSON.stringify("penguin-panel-v2:" + projectId + ":Git")})`), "504");
   await send("Page.reload");
   await until('!window.q && document.querySelector(".session")');
   await evaluate('window.q = s => document.querySelector(s); if (q("#workbench").hidden) q("#workbench-toggle").click()');
-  assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
-  await evaluate('q("#tab-files").focus()');
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 504);
+  await evaluate('q("#tab-diffs").focus()');
   await key("End");
   assert.ok(await evaluate(`document.activeElement === q("#tab-review[aria-selected=true]") &&
     getComputedStyle(q("#tab-review")).boxShadow.includes("inset") &&
     getComputedStyle(q("#tab-review")).transitionDuration === "0s" &&
     getComputedStyle(q(".browser-agent-dot")).animationName === "none"`));
-  await evaluate('q("[data-section=Context]").click(); q("#tab-artifacts").click(); q("[data-section=Work]").click()');
+  await evaluate('q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-artifacts").click(); q("#workbench-toggle").click()');
   assert.equal(await evaluate('q("#workbench").dataset.selected'), "review");
-  await evaluate('q("[data-section=Context]").click()');
+  await evaluate('q("#activity-toggle").click()');
   assert.equal(await evaluate('q("#workbench").dataset.selected'), "artifacts");
   for (const width of [320, 390, 720, 1550]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 650, deviceScaleFactor: 1, mobile: false });
@@ -5858,7 +5937,7 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
   assert.match(await evaluate('q(\'[data-call-id="s"]\').textContent'), /Penguins[\s\S]*1 more argument hidden/);
   assert.doesNotMatch(await evaluate('q("#messages").textContent'), /hidden-input/);
   await evaluate(`window.sections=()=>Array.from(document.querySelectorAll(".panel-section:not([hidden])"), n=>n.querySelector("strong").firstChild.textContent);
-    window.chatWidth=q("main").offsetWidth; q("#activity-toggle").click()`);
+    window.chatWidth=q("main").offsetWidth; q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-details").click()`);
   assert.deepEqual(await evaluate("sections()"), ["Subagents", "Sources"]);
   assert.ok(await evaluate(`(() => {
     const workbench=q("#workbench").getBoundingClientRect(), rect=q("#activity-panel").getBoundingClientRect();
@@ -5888,17 +5967,37 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
   await until('!q("#panel-diffs").hidden && q("#panel-diffs .wb-row")?.title === "unrelated.txt"');
   await evaluate('q("#tab-sidechat").click()');
   await until('sections().includes("Sidechat")');
-  await evaluate('q("#workbench-close").click(); q("#activity-toggle").click(); q(".panel-section:nth-of-type(2) button").click()');
+  await evaluate('q("#workbench-close").click(); q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-details").click(); q(".panel-section:nth-of-type(2) button").click()');
   await until('!q("#workbench").hidden && !q("#panel-sidechat").hidden');
   await evaluate('q("#workbench-close").click()');
   await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 700, deviceScaleFactor: 1, mobile: false });
   await until('q("#activity-panel").hidden');
-  await evaluate('q("#workbench-toggle").click(); q("#activity-toggle").click()');
+  await evaluate('q("#workbench-toggle").click(); q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-details").click()');
   assert.ok(await evaluate('!q("#activity-panel").hidden && q("#activity-panel").scrollWidth <= q("#activity-panel").clientWidth'));
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await until('q("#activity-panel").hidden && document.activeElement===q("#activity-toggle")');
   await evaluate('q("#activity-toggle").click();q("#activity-close").click()');
   assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement === q("#activity-toggle")'));
+});
+
+test("an external runtime's final answer keeps its actions when its tool summary follows", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("OpenCode answer");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    await save("user", "Run the steps");
+    await save("assistant", "All steps ran.", { runtimeInterrupted: false });
+    await save("tool", "OpenCode activity", { name: "OpenCode", activities: [
+      { id: "cmd", display: { version: 1, title: "git log -1", category: "command", status: "completed" } },
+    ] });
+    await appendSessionEvent(session, { type: "meta", runtimeState: "completed", runtime: "opencode" });
+  });
+  await evaluate('q(".session").click()');
+  await until('[...document.querySelectorAll("#messages .assistant-response")].some((node) => node.textContent.includes("All steps ran."))');
+  assert.deepEqual(await evaluate(`(() => {
+    const answer = [...document.querySelectorAll("#messages .assistant-response")].find((node) => node.textContent.includes("All steps ran."));
+    const footer = answer.querySelector(":scope > .message-actions");
+    return footer ? ["quote", "fork"].map((action) => !!footer.querySelector("[data-message-action=" + action + "]")) : "no actions";
+  })()`), [true, true]);
 });
 
 test("thread details, transcripts and chat rows explain failed delegates and stopped runtime helpers", threadBrowser, async t => {
@@ -5919,7 +6018,7 @@ test("thread details, transcripts and chat rows explain failed delegates and sto
   });
   await evaluate('q(".session").click()');
   await until('document.querySelectorAll(".panel-helpers button").length === 2');
-  await evaluate('q("#activity-toggle").click(); q(".panel-section summary").click()');
+  await evaluate('q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-details").click(); q(".panel-section summary").click()');
   assert.equal(await evaluate('document.querySelectorAll("#messages .helper-worker").length'), 2);
   assert.ok(await evaluate('q(".helper-worker .worker-state").textContent === "Failed" && q(".worker-preview").getBoundingClientRect().width > 0'));
   const cases = [
@@ -5929,7 +6028,7 @@ test("thread details, transcripts and chat rows explain failed delegates and sto
   for (const [id, call, label, status, reason] of cases) {
     assert.deepEqual(await evaluate(`(() => {
       const row = q(".panel-helpers [data-id=${id}]"), tool = q("#messages [data-call-id=${call}]");
-      if (q("#activity-panel").hidden) q("#activity-toggle").click();
+      if (q("#activity-panel").hidden) { q("#activity-toggle").click(); q("[data-section=Context]").click(); }
       const result = [row.querySelector(".helper-target").textContent, row.querySelector(".helper-status").textContent,
         row.querySelector(".danger").title, tool.dataset.state, tool.querySelector(".helper-detail .danger").textContent];
       row.click();
@@ -5981,7 +6080,7 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
   await evaluate('q(".tool-group > summary").click()');
   assert.ok(await evaluate(`!q(".panel-context").hidden && q(".panel-context [role=progressbar]").ariaValueNow==="95" &&
     q(".panel-context [role=progressbar]").dataset.level==="critical" && q(".panel-context").textContent.includes("950 /")`));
-  await evaluate('q("#activity-toggle").click();q(".panel-section summary").click();q(".panel-helpers button").click()');
+  await evaluate('q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-details").click();q(".panel-section summary").click();q(".panel-helpers button").click()');
   await evaluate(`emit("agent_delta",{id:"2/x",turnId:"t",text:"Checking now"});
     window.nested = (type,display)=>emit("agent_event",{id:"2/x",turnId:"t",event:{type,data:{id:"nested",name:"grep",display,args:"RAW"}}});
     nested("tool_start",call.display)`);
@@ -6008,7 +6107,7 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
     [1,2,3,4].map(id=>({id,host:"example.org",url:"https://example.org/"+id}))}})`);
   await until('q(".panel-sources button").textContent==="Show all (5)"');
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 3);
-  await evaluate('q("#activity-toggle").click();q(".panel-sources button").click()');
+  await evaluate('if (q("#workbench").hidden) q("#activity-toggle").click(); q(".panel-sources button").click()');
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 5);
   await evaluate(`emit("agent_started",{id:"child",turnId:"t",name:"Explore",task:"Read",runtimeLabel:"OpenCode",model:"subq/savant"});
     emit("runtime_activity",{id:"child:agent",turnId:"t",name:"Explore",status:"in progress",
@@ -7131,7 +7230,8 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   await until('!q("#workbench").hidden');
   await send("Emulation.setDeviceMetricsOverride", { width: 280, height: 650, deviceScaleFactor: 1, mobile: false });
   await until('innerWidth === 280');
-  for (const name of ["diffs", "sidechat", "files"]) {
+  await evaluate('q("#activity-toggle").click()');
+  for (const name of ["sidechat", "files"]) {
     await evaluate(`q("#tab-${name}").click()`);
     await until(`q("#tab-${name}").ariaSelected === "true"`);
   }
@@ -7144,16 +7244,16 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   })()`);
   assert.equal(await evaluate('q("#workbench-tabs").matches(":popover-open")'), false);
   await evaluate('q("#workbench-overflow").click()');
-  await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=diffs]")');
+  await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=files]")');
   await waitFor(() => evaluate('document.activeElement === q("#workbench-tabs button")'), "tab menu initial focus");
-  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["files", "diffs", "review", "details", "drafts", "artifacts", "browser", "sidechat"]);
-  await evaluate('q("#workbench-tabs [data-pin=diffs]").click()');
-  await until('q("#tab-diffs").classList.contains("pinned") && q("#workbench [role=tablist]").children[0].id === "tab-diffs"');
-  await waitFor(() => evaluate('document.activeElement?.dataset.pin === "diffs" && q("#workbench-tabs [data-pin=diffs]").getAttribute("aria-pressed") === "true" && q("#workbench-tabs [data-pin=diffs]").ariaLabel === "Pin Diffs" && q("#workbench-tabs [data-pin=diffs]").title === "Pin Diffs"'), "pin control keeps focus and pressed state");
-  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("penguin-tabs:${projectId}"))`),
-    { active: "files", pinned: ["diffs"], recent: ["files", "sidechat", "diffs"] });
+    ["files", "details", "drafts", "artifacts", "browser", "sidechat"]);
+  await evaluate('q("#workbench-tabs [data-pin=files]").click()');
+  await until('q("#tab-files").classList.contains("pinned") && q("#workbench [role=tablist]").children[0].id === "tab-files"');
+  await waitFor(() => evaluate('document.activeElement?.dataset.pin === "files" && q("#workbench-tabs [data-pin=files]").getAttribute("aria-pressed") === "true" && q("#workbench-tabs [data-pin=files]").ariaLabel === "Pin Files" && q("#workbench-tabs [data-pin=files]").title === "Pin Files"'), "pin control keeps focus and pressed state");
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("penguin-tabs:${projectId}")).panels.Tools`),
+    { active: "files", pinned: ["files"], recent: ["files", "sidechat"] });
   await evaluate('q("#workbench-tabs [data-recent-tab=sidechat]").click()');
   await until('q("#tab-sidechat").ariaSelected === "true" && !q("#panel-sidechat").hidden && !q("#workbench-tabs").matches(":popover-open") && document.activeElement === q("#tab-sidechat")');
   await evaluate('q("#tab-files").click()');
@@ -7163,8 +7263,8 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   await send("Page.reload");
   await until('!window.beforeReload && q("#new")?.disabled === false');
   await until(`!q("#workbench").hidden && q("#workbench").checkVisibility({ visibilityProperty: true }) &&
-    q("#tab-files").ariaSelected === "true" && q("#tab-diffs").classList.contains("pinned") &&
-    q("#workbench [role=tablist]").children[0].id === "tab-diffs"`);
+    q("#tab-files").ariaSelected === "true" && q("#tab-files").classList.contains("pinned") &&
+    q("#workbench [role=tablist]").children[0].id === "tab-files"`);
   await until(`(() => {
     const button = q("#workbench-overflow"), tabList = q("#workbench [role=tablist]");
     if (!q("#workbench").checkVisibility({ visibilityProperty: true }) ||
@@ -7174,11 +7274,11 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   })()`);
   assert.equal(await evaluate('q("#workbench-tabs").matches(":popover-open")'), false);
   await evaluate('q("#workbench-overflow").click()');
-  await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=diffs]")');
-  assert.deepEqual(await evaluate('(() => { const pin = q("#workbench-tabs [data-pin=diffs]"); return [pin.getAttribute("aria-pressed"), pin.ariaLabel, pin.title]; })()'), ["true", "Pin Diffs", "Pin Diffs"]);
-  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
+  await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=files]")');
+  assert.deepEqual(await evaluate('(() => { const pin = q("#workbench-tabs [data-pin=files]"); return [pin.getAttribute("aria-pressed"), pin.ariaLabel, pin.title]; })()'), ["true", "Pin Files", "Pin Files"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["diffs", "files", "review", "details", "drafts", "artifacts", "browser", "sidechat"]);
+    ["files", "details", "drafts", "artifacts", "browser", "sidechat"]);
   assert.equal(await evaluate('q("#workbench-overflow").dataset.overflow'), "false");
 });
 
@@ -7947,7 +8047,7 @@ test("shared state panels cover chat, workbench files, plugins, MCP and skills e
 
   // Workbench files: loading -> error -> retry -> empty folder.
   await evaluate('window.__uxRoutes["/api/workspace/tree"] = ["pending"]');
-  await evaluate('q("#workbench-toggle").click()');
+  await evaluate('q("#activity-toggle").click()');
   await until('__statePanel("#panel-files .wb-list .state-panel")?.state === "loading"');
   assert.deepEqual(await evaluate('__statePanel("#panel-files .wb-list .state-panel")'),
     { state: "loading", role: "status", busy: "true", title: "Loading…" });
@@ -8440,7 +8540,7 @@ test("checkpoint history lists turns, selects files, shows nested diffs and repo
   })()`);
   await evaluate('q(".session").click()');
   await until('!q("#activity-toggle").hidden && document.querySelectorAll("#checkpoint-history .checkpoint").length === 2');
-  await evaluate('q("#activity-toggle").click()');
+  await evaluate('q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-details").click()');
   await until('!q("#activity-panel").hidden && !q("#checkpoint-history").hidden');
   await evaluate('q("#checkpoint-history > summary").click()');
   await until('q("#checkpoint-history").open');
@@ -8588,7 +8688,7 @@ test("checkpoint history and review surfaces recover from 404 and 500 responses 
   })()`);
   await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.querySelector("span")?.textContent === "Error chat").click()`);
   await until('!q("#checkpoint-history").hidden && q("#checkpoint-history").textContent.includes("Checkpoint history unavailable")');
-  await evaluate('q("#activity-toggle").click()');
+  await evaluate('q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-details").click()');
   await until('!q("#activity-panel").hidden');
   assert.ok(await evaluate(`q("#checkpoint-history").textContent.includes("Checkpoint history unavailable") &&
     [...q("#checkpoint-history").querySelectorAll("button")].some(button => button.textContent === "Retry")`));
@@ -8729,7 +8829,7 @@ test("new transcript review and checkpoint surfaces fit narrow 320, 390 and 700 
   await until('q("#transcript-detail strong").textContent === "Thinking"');
   await evaluate('q("#transcript-detail").click()');
   await until('q("#transcript-detail strong").textContent === "Verbose" && q(".tool-status[open]") && q(".test-card")');
-  await evaluate('q("#activity-toggle").click()');
+  await evaluate('q("#activity-toggle").click(); q("[data-section=Context]").click(); q("#tab-details").click()');
   await until('!q("#activity-panel").hidden && !q("#checkpoint-history").hidden');
   await evaluate('q("#checkpoint-history > summary").click()');
   await until(`q("#checkpoint-history .checkpoint")`);
@@ -8769,7 +8869,7 @@ test("new transcript review and checkpoint surfaces fit narrow 320, 390 and 700 
     assert.deepEqual(chat.overflowing, [], `new chat surfaces overflow at ${width}`);
     assert.ok(chat.testCardWidth > 0);
     if (width <= 390) assert.equal(chat.testSummaryOrder, "1", `test summary wraps at ${width}`);
-    await evaluate('q("#workbench-toggle").click()');
+    await evaluate('q("#activity-toggle").click()');
     await until('!q("#workbench").hidden');
     if (await evaluate('q("#activity-panel").hidden')) await evaluate('q("#tab-details").click()');
     await until('!q("#activity-panel").hidden');
@@ -8997,7 +9097,7 @@ test("Theme Shelf previews, applies, reverts and filters bundled themes with slo
 
 test("Catalog tabs, search, installed state, theme install, model setup and MCP and skill feedback", threadBrowser, async t => {
   const profile = { id: "profile-catalog", label: "Catalog provider", adapter: "openai",
-    baseUrl: "https://api.anthropic.com/v1", models: ["claude-opus-5-5"] };
+    baseUrl: "https://api.anthropic.com/v1", models: ["claude-opus-5-6"] };
   let skills = [], mcp = {};
   let appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: {} };
   const saves = [];
@@ -9038,7 +9138,7 @@ test("Catalog tabs, search, installed state, theme install, model setup and MCP 
   await evaluate('q("[data-settings=models]").click()');
   await until('q("[data-catalog-host=model] .catalog-item")');
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-catalog-host=model] .catalog-item")].map(node => node.dataset.catalogEntry)'),
-    ["model.claude-sonnet-5-5", "model.claude-haiku-5-5", "model.deepseek-chat"]);
+    ["model.claude-sonnet-5-6", "model.claude-haiku-5-5", "model.deepseek-chat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=models] > [data-subsection]")].map(node => node.dataset.subsection)'),
     ["default", "usage", "providers", "quick-setup", "fallbacks", "runtimes", "models-danger"]);
 
@@ -9154,7 +9254,7 @@ test("Sidechat history survives a page reload", threadBrowser, async t => {
   });
   await evaluate('q(".session").click()');
   await until('q(".session-row[aria-current]") && q("#effort-choices").ariaBusy === "false"');
-  await evaluate('q("#workbench-toggle").click(); q("#tab-sidechat").click()');
+  await evaluate('q("#activity-toggle").click(); q("#tab-sidechat").click()');
   await until('!q("#sidechat-input").disabled && q(".sc-empty")');
   await evaluate(`q("#sidechat-input").value = "Remember this?";
     q("#sidechat-input").dispatchEvent(new Event("input"));
@@ -9163,7 +9263,7 @@ test("Sidechat history survives a page reload", threadBrowser, async t => {
   await reload('q(".session") && !q("#thread-picker-open").disabled');
   await evaluate('q(".session").click()');
   await until('q(".session-row[aria-current]") && q("#effort-choices").ariaBusy === "false"');
-  await evaluate('if (q("#workbench").hidden) q("#workbench-toggle").click(); q("#tab-sidechat").click()');
+  await evaluate('if (q("#workbench").hidden) q("#activity-toggle").click(); q("#tab-sidechat").click()');
   await until('q("#sidechat-history").innerText.includes("Remember this?") && q("#sidechat-history").innerText.includes("Remembered answer")');
 });
 
@@ -9176,7 +9276,7 @@ test("Files view follows external renames and deletions and stops showing a dele
   const row = name => `[...document.querySelectorAll("#panel-files .wb-row")].find(row => row.title === ${JSON.stringify(name)})`;
   await evaluate('q(".session").click()');
   await until('q(".session-row[aria-current]")');
-  await evaluate('q("#workbench-toggle").click(); q("#tab-files").click()');
+  await evaluate('q("#activity-toggle").click(); q("#tab-files").click()');
   await until(`${row("alpha.txt")} && ${row("beta.txt")}`);
   await evaluate(`${row("beta.txt")}.click()`);
   await until('q("#panel-files .wb-content").textContent.includes("beta content")');
@@ -10279,4 +10379,363 @@ test("Git panel confirms edited pull request fields and opens the comparison ext
   assert.deepEqual(await evaluate("comparison"), ["https://example.invalid/compare", "_blank", "noopener noreferrer"]);
   assert.deepEqual(await evaluate("prCalls[1]"), { projectId: await evaluate("prCalls[0].projectId"),
     confirm: true, base: "stable", title: "Edited", body: "Updated instructions" });
+});
+
+test("Worktree creation explains restricted and non-Git projects", threadBrowser, async t => {
+  const { evaluate, until, home, workspace, reload } = await threadPage(t, create => create("Regular chat"));
+  assert.equal(await evaluate('q("#new-worktree").disabled && q("#new-worktree").title'), "Trust this project to create a worktree.");
+  const { setProjectTrust } = await import("../../src/config/index.ts");
+  await setProjectTrust(home, workspace, true);
+  await reload();
+  await until('q("#new-worktree").disabled && q("#new-worktree").title.includes("not a Git repository")');
+  assert.equal(await evaluate('q("#new").disabled'), false);
+});
+
+test("Worktree chats follow the branch, isolate staging and require confirmation before discarding changes", threadBrowser, async t => {
+  const previous = process.env.XDG_DATA_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = previous;
+  });
+  const { root, git, evaluate, until, send } = await gitPanelPage(t);
+  process.env.XDG_DATA_HOME = join(root, "data");
+  git("add", "README.md");
+  git("commit", "-qm", "Initial commit");
+  await evaluate('q("#new-worktree").click()');
+  await until('q("#dialog").open && !q("#confirm").disabled && q("#dialog-body").textContent.includes("feature")');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && !q("#chat-worktree").hidden && q(".session .worktree-badge")');
+  const [branch, path] = await evaluate('[q("#chat-worktree").textContent, q("#chat-worktree").title]');
+  assert.match(branch, /^penguin\//);
+  assert.ok(path.startsWith(join(root, "data") + "/"));
+  assert.equal(await evaluate('q(".session .worktree-badge").title'), path);
+  await until('q("#panel-diffs .wb-heading").textContent.startsWith(q("#chat-worktree").textContent)');
+  await writeFile(join(path, "README.md"), "# Worktree\n");
+  await until('q(".wb-git-file .wb-git-index")?.ariaLabel === "Stage README.md"');
+  await stageReadme({ evaluate, until });
+  assert.equal(git("diff", "--cached", "--name-only"), "");
+  assert.equal(git("-C", path, "diff", "--cached", "--name-only"), "README.md");
+  await evaluate('q("#delete").click()');
+  await until('q("#dialog").open && q("#dialog-body").textContent.includes("Git branches are kept")');
+  await evaluate('q("#cancel").click()');
+  await evaluate(`q('#chat-actions [data-chat-action="remove-worktree"]').click()`);
+  await until('q("#dialog-title").textContent === "Remove worktree?"');
+  await evaluate('q("#confirm").click()');
+  await until('q("#confirm.thread-delete:enabled")?.textContent === "Discard changes and remove worktree"');
+  assert.ok(existsSync(path));
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && q("#chat-worktree").hidden && q("#panel-diffs .wb-heading").textContent.startsWith("feature")');
+  assert.equal(existsSync(path), false);
+  assert.equal(git("branch", "--list", branch), branch);
+});
+
+async function stageCScreenshots({ send, evaluate }, name, target) {
+  if (!process.env.PENGUIN_STAGE_C_REPORT) return;
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1100, deviceScaleFactor: 1, mobile: false });
+  for (const value of ["light", "dark"]) {
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
+    await evaluate(`q(${JSON.stringify(target)}).scrollIntoView({block:"center", behavior:"instant"})`);
+    await delay(250);
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    await writeFile(join(process.env.PENGUIN_STAGE_C_REPORT, `0.6.0-stage-c-${name}-${value}.png`), Buffer.from(data, "base64"));
+  }
+}
+
+test("Stage C question choices, skip and Git approvals", threadBrowser, async t => {
+  const page = await threadPage(t, async create => { await create("Release notes"); });
+  const { evaluate, until } = page;
+  await evaluate(`const originalFetch = window.fetch, decisions = [];
+    window.fetch = (path, opts) => {
+      if (path === "/api/run") return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at:Date.now()})+"\\n"));
+        emit("started", {id:"run"});
+        emit("turn_start", {turnId:"s:0",cause:"prompt"});
+        emit("message", {turnId:"s:0",role:"user",content:"Prepare release notes"});
+        emit("message_start", {turnId:"s:0",responseId:"r1"});
+      }}));
+      if (path === "/api/approval") {
+        const decision = JSON.parse(opts.body);
+        decisions.push(decision);
+        emit("approval_closed", decision);
+        return Response.json({});
+      }
+      return originalFetch(path,opts);
+    };
+    q("#prompt").value="Prepare release notes"; q("#composer").requestSubmit()`);
+  await until('typeof emit === "function"');
+  const ask = async (tool, args, extra = {}) => {
+    await evaluate(`emit("approval", ${JSON.stringify({ id: tool, tool, args, canRemember: false, ...extra })})`);
+    await until('q("#approval form")');
+  };
+  const submit = async action => {
+    await evaluate(`q("#approval [data-action=${action}]").click()`);
+    await until('!q("#approval form")');
+  };
+  const options = [{ label: "Desktop", description: "Include the workbench changes" }, { label: "CLI" }];
+  await ask("Question", { questions: [
+    { id: "q1", question: "Which platform comes first?", options, isOther: true },
+    { id: "q2", question: "Which sections should I include?", options, multiSelect: true, isOther: true },
+  ] }, { kind: "input", form: "questions" });
+  assert.equal(await evaluate('q("#approval form").checkValidity()'), false);
+  await evaluate(`q("#approval input[type=radio]").click(); q("#approval input[type=checkbox]").click();
+    const other = q("#approval fieldset:last-of-type input[type=text]");
+    other.value="Integrations"; other.dispatchEvent(new Event("input"))`);
+  await stageCScreenshots(page, "questions", "#approval form");
+  await submit("allow");
+  assert.deepEqual(await evaluate("decisions[0].answers"), { q1: ["Desktop"], q2: ["Desktop", "Integrations"] });
+  await ask("Follow-up", { questions: [{ id: "free", question: "Any other details?" }] }, { kind: "input", form: "questions" });
+  assert.equal(await evaluate('q("#approval [data-action=deny]").textContent'), "Skip");
+  await submit("deny");
+  assert.equal(await evaluate("decisions[1].allow"), false);
+  await ask("git_commit", { branch: "release", message: "Document keyboard shortcuts", files: [{ status: "M", path: "README.md" }],
+    stat: { files: 1, additions: 12, deletions: 2 } });
+  assert.match(await evaluate('q("#approval").innerText'), /README.md/);
+  await stageCScreenshots(page, "commit", "#approval form");
+  await submit("deny");
+  for (const tool of ["git_push", "git_pull_request"]) {
+    await ask(tool, tool === "git_push" ?
+      { branch: "release", remote: "origin", url: "https://example.org/project", remoteBranch: "release", ahead: 1, behind: 0, setsUpstream: false, commits: [] } :
+      { head: "release", base: "main", title: "Release notes", body: "Document keyboard shortcuts", commits: 1, via: "browser" }, { always: true });
+    assert.ok(await evaluate('q("#approval .approval-warning") && !q("#approval [data-action=always-allow], #approval [data-action=allow-run]")'));
+    await stageCScreenshots(page, tool.slice(4), "#approval form");
+    await submit("deny");
+  }
+  await evaluate(`const pr={id:"pr",name:"git_pull_request",args:{},turnId:"s:0"};
+    window.open=()=>{window.opened=true};
+    emit("tool_start",pr);
+    emit("tool_end",{...pr,tool:pr.name,result:{via:"browser",url:"https://example.org/compare/main...release"}})`);
+  await until('q("[data-call-id=pr] a.activity-source")');
+  assert.equal(await evaluate('q("[data-call-id=pr] a.activity-source").href'), "https://example.org/compare/main...release");
+  assert.equal(await evaluate("Boolean(window.opened)"), false);
+});
+
+test("Stage C shortcut recording and wallpaper import", threadBrowser, async t => {
+  const page = await threadPage(t, async (create, { home }) => {
+    await create("Preferences");
+    await writeFile(join(home, "shortcuts.json"), JSON.stringify({ sidebar: "Mod+j", send: "Mod+x", search: "Mod+u" }));
+  });
+  const { evaluate, until } = page;
+  assert.ok(await evaluate('q("#menu").title.includes("Ctrl+J")'));
+  assert.equal(await evaluate('q("[data-command=send] kbd").textContent'), "Enter");
+  await evaluate(`const originalFetch = window.fetch, writes = [];
+    const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d");
+    const gradient = ctx.createLinearGradient(0,0,300,150);
+    gradient.addColorStop(0,"#2667ad"); gradient.addColorStop(.5,"#80c9bc"); gradient.addColorStop(1,"#e49970");
+    ctx.fillStyle=gradient; ctx.fillRect(0,0,300,150);
+    const image = canvas.toDataURL(), theme = "body { display:none; background:url("+image+") }";
+    window.fetch = (path, opts) => {
+      if (path === "/api/wallpaper") writes.push(JSON.parse(opts.body || "{}"));
+      return originalFetch(path,opts);
+    };
+    q("[data-view=settings]").click(); q("[data-settings=shortcuts]").click();
+    window.recordKey = key => { const b=q("[data-command=sidebar] button"); b.click();
+      b.dispatchEvent(new KeyboardEvent("keydown",{key,ctrlKey:true,bubbles:true,cancelable:true})) };
+    recordKey("u")`);
+  assert.match(await evaluate('q("#shortcut-status").textContent'), /already assigned/);
+  assert.equal(await evaluate('q("[data-command=send] button")'), null);
+  await evaluate('recordKey("g")');
+  await until('q("#menu").title.includes("Ctrl+G")');
+  assert.deepEqual(JSON.parse(await readFile(join(page.home, "shortcuts.json"), "utf8")), { sidebar: "Mod+g", search: "Mod+u" });
+  await stageCScreenshots(page, "shortcuts", "[data-command=sidebar]");
+  await evaluate('q("#shortcuts-open").click()');
+  await until('q("#dialog-body .shortcut-list kbd")?.textContent === "Ctrl+G"');
+  await evaluate('q("#confirm").click(); q("[data-command=sidebar] button:last-child").click()');
+  await until('q("#menu").title.includes("Ctrl+B")');
+  await evaluate('recordKey("g")');
+  await until('q("#menu").title.includes("Ctrl+G")');
+  await evaluate('q("#reset-shortcuts").click()');
+  await until('q("#menu").title.includes("Ctrl+B")');
+  await evaluate(`q("[data-settings=interface]").click();
+    const transfer = new DataTransfer(); transfer.items.add(new File([theme],"sample.css"));
+    q("#wallpaper-file").files=transfer.files; q("#wallpaper-file").dispatchEvent(new Event("change"))`);
+  await until('q("#chat").classList.contains("has-wallpaper")');
+  assert.ok(await evaluate('writes.at(-1).input === theme && getComputedStyle(document.body).display !== "none" && getComputedStyle(q("#chat"),"::before").backgroundImage.includes("blob:")'));
+  await stageCScreenshots(page, "wallpaper", "#wallpaper-controls");
+  await evaluate('q("#wallpaper-dim").value=55; q("#wallpaper-dim").dispatchEvent(new Event("change"))');
+  await until('writes.at(-1).dim === 55 && !q("#wallpaper-controls").disabled');
+  await evaluate('q("#wallpaper-remove").click()');
+  await until('q("#wallpaper-options").hidden');
+});
+
+test("Stage C hunk selection reloads stale diffs and excludes binary patches", threadBrowser, async t => {
+  const { evaluate, until } = await gitPanelPage(t);
+  await evaluate(`const originalFetch = window.fetch, submissions = [];
+    let reads=0;
+    window.fetch = async (path,opts) => {
+      if (path.startsWith("/api/git/diff?")) {
+        const projectId = new URL(path,location.origin).searchParams.get("projectId");
+        return Response.json({projectId,hash:"revision"+(++reads),binary:reads>2,patch:"@@ -1 +1 @@\\n-old\\n+new\\n"});
+      }
+      if (path === "/api/git/stage-hunks") {
+        submissions.push(JSON.parse(opts.body));
+        return submissions.length===1 ? Response.json({code:"diff_changed"},{status:409}) : Response.json({});
+      }
+      return originalFetch(path,opts);
+    }; q(".wb-git-file .wb-row").click()`);
+  await until('q(".wb-patch button")');
+  await evaluate('q(".wb-patch .wb-plus input").click(); q(".wb-patch button").click()');
+  await until('reads===2 && q(".wb-patch button")');
+  assert.deepEqual(await evaluate('submissions[0].hunks'), [{ index: 0, lines: [1] }]);
+  assert.equal(await evaluate('submissions[0].diffHash'), "revision1");
+  await evaluate('q(".wb-patch button").click()');
+  await until('reads===3 && q(".wb-patch") && !q(".wb-patch button")');
+  assert.deepEqual(await evaluate('submissions[1].hunks'), [{ index: 0 }]);
+});
+
+test("Stage C Git panel stages and unstages a real hunk", threadBrowser, async t => {
+  const { evaluate, until, workspace, git } = await gitPanelPage(t);
+  git("add", "README.md");
+  git("commit", "-qm", "Initial documentation");
+  await writeFile(join(workspace, "README.md"), "# Penguin\n\nSetup\n");
+  await evaluate('q("#diffs-refresh").click()');
+  await until('q(".wb-git-file .wb-row")?.dataset.status === "M"');
+  await evaluate('q(".wb-git-file .wb-row").click()');
+  await until('q(".wb-patch button")?.textContent === "Stage hunk"');
+  await evaluate('q(".wb-patch button").click()');
+  await until('q(".wb-git-file .wb-git-index")?.textContent === "Unstage"');
+  assert.equal(git("show", ":README.md"), "# Penguin\n\nSetup");
+  await evaluate('q(".wb-git-file .wb-row").click()');
+  await until('q(".wb-patch button")?.textContent === "Unstage hunk"');
+  await evaluate('q(".wb-patch button").click()');
+  await until('q(".wb-git-file .wb-git-index")?.textContent === "Stage"');
+  assert.equal(git("show", ":README.md"), "# Penguin");
+});
+
+test("Stage C wallpaper persists an image across reload and removes it", threadBrowser, async t => {
+  const { evaluate, until, reload } = await threadPage(t, async create => { await create("Wallpaper"); });
+  await until('!q("#wallpaper-controls").disabled');
+  await evaluate(`const transfer = new DataTransfer();
+    const canvas = document.createElement("canvas");
+    canvas.getContext("2d").fillRect(0,0,100,100);
+    canvas.toBlob(blob => {
+      transfer.items.add(new File([blob],"sample.png",{type:"image/png"}));
+      q("#wallpaper-file").files=transfer.files;
+      q("#wallpaper-file").dispatchEvent(new Event("change"));
+    })`);
+  await until('q("#chat").classList.contains("has-wallpaper") || q("#wallpaper-status").textContent');
+  assert.equal(await evaluate('q("#wallpaper-status").textContent'), "");
+  await evaluate('q("#wallpaper-blur").value=8; q("#wallpaper-blur").dispatchEvent(new Event("change"))');
+  await until('!q("#wallpaper-controls").disabled');
+  await reload('q("#chat").classList.contains("has-wallpaper")');
+  assert.equal(await evaluate('q("#wallpaper-blur").value'), "8");
+  await evaluate('q("#wallpaper-enabled").click()');
+  await until('!q("#wallpaper-controls").disabled && !q("#chat").classList.contains("has-wallpaper")');
+  await evaluate('q("#wallpaper-remove").click()');
+  await until('q("#wallpaper-options").hidden');
+});
+
+async function stageDScreenshots({ send }, name) {
+  if (!process.env.PENGUIN_STAGE_D_REPORT) return;
+  await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  for (const value of ["light", "dark"]) {
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
+    await delay(350);
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    await writeFile(join(process.env.PENGUIN_STAGE_D_REPORT, `0.6.0-stage-d-${name}-${value}.png`), Buffer.from(data, "base64"));
+  }
+}
+
+const stageDInit = `
+  window.violations = [];
+  document.addEventListener("securitypolicyviolation", e => violations.push(e.violatedDirective));
+  window.mod = key => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+    key, ctrlKey: true, cancelable: true, bubbles: true
+  }));
+`;
+
+test("Stage D terminal opens, searches, reattaches and closes tabs", threadBrowser, async t => {
+  const page = await threadPage(t, async create => { await create("Project shell"); }, undefined, stageDInit);
+  const { evaluate, until, reload, send } = page;
+  await evaluate('mod("j")');
+  await until('q(".xterm-helper-textarea") || q("#panel-terminal .wb-note")?.textContent.includes("installation")');
+  if (!await evaluate('!!q(".xterm-helper-textarea")')) return t.skip("Requires node-pty");
+  assert.equal(await evaluate('q(".terminal-tabs button").title'), page.workspace);
+  await until('document.activeElement.matches(".xterm-helper-textarea")');
+  await send("Input.insertText", { text: "printf '\\033[38;2;48;146;175mpenguin-shell\\033[0m\\n'" });
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await until(`[...document.querySelectorAll(".xterm-rows span")].some(node =>
+    node.style.color === "rgb(48, 146, 175)" && node.textContent.includes("penguin-shell"))`);
+  await evaluate('mod("f")');
+  await until('document.activeElement.matches(".terminal-find input")');
+  await send("Input.insertText", { text: "penguin-shell" });
+  await evaluate('q(".terminal-find button:nth-of-type(2)").click()');
+  await until('q(".xterm-selection")?.children.length');
+  await evaluate('q(".terminal-find button:last-child").click()');
+  await stageDScreenshots(page, "terminal");
+  assert.deepEqual(await evaluate("violations"), []);
+  await reload();
+  await evaluate('if (q("#workbench").hidden || q("#panel-terminal").hidden) mod("j")');
+  await until('q(".xterm-rows")?.textContent.includes("penguin-shell")');
+  await evaluate(`q('[aria-label="New terminal"]').click()`);
+  await until('document.querySelectorAll(".terminal-host").length === 2');
+  await evaluate(`q('[aria-label="New terminal"]').click()`);
+  await until('document.querySelectorAll(".terminal-host").length === 3');
+  await evaluate('q(".terminal-tabs button").click()');
+  await until('q(".terminal-host:not([hidden]) .xterm-rows")?.textContent.includes("penguin-shell")');
+  await evaluate('q(".terminal-tabs .icon").click()');
+  await until('document.querySelectorAll(".terminal-host").length === 2');
+  await evaluate('q(".terminal-tabs .icon").click()');
+  await until('document.querySelectorAll(".terminal-host").length === 1');
+  await evaluate('mod("j")');
+  await until('q("#workbench").hidden');
+});
+
+test("Stage D editor guards unsaved work and resolves file conflicts", threadBrowser, async t => {
+  const page = await threadPage(t, async (create, { workspace }) => {
+    await create("Update greeting");
+    await writeFile(join(workspace, "hello.ts"), 'export function greet(name: string) {\n  return "Hello, " + name;\n}\n');
+  }, undefined, stageDInit);
+  const { evaluate, until, workspace, send } = page;
+  await evaluate('q("#activity-toggle").click(); q("#tab-files").click()');
+  await until('q("#panel-files .wb-row")');
+  await evaluate('q("#panel-files .wb-row").click()');
+  const edit = async () => {
+    await until('q("#panel-files .wb-actions button")?.textContent === "Edit"');
+    await evaluate('q("#panel-files .wb-actions button").click()');
+    await until('q(".cm-content") === document.activeElement');
+    await send("Input.insertText", { text: "// Welcome\n" });
+    await until('q("#panel-files .wb-path").textContent.includes("●")');
+  };
+  await edit();
+  await stageDScreenshots(page, "editor");
+  await evaluate('window.confirm = () => false; q("#files-close").click()');
+  assert.ok(await evaluate('!!q(".cm-content")'));
+  const file = join(workspace, "hello.ts");
+  for (const action of ["Reload", "Overwrite"]) {
+    await writeFile(file, "// disk " + action);
+    await evaluate('q(".cm-content").focus(); mod("s")');
+    await until('q("#dialog").open && q("#confirm").textContent === "Overwrite"');
+    await evaluate(action === "Reload" ? 'press("Reload")' : 'q("#confirm").click()');
+    await until('!q(".cm-content") && q("#panel-files .wb-code")');
+    if (action === "Reload") await edit();
+  }
+  assert.equal(await readFile(file, "utf8"), "// Welcome\n// disk Reload");
+  assert.deepEqual(await evaluate("violations"), []);
+});
+
+test("Stage D background settings save both flags and explain unavailable login", threadBrowser, async t => {
+  const page = await threadPage(t, async create => { await create("Background"); }, undefined, stageDInit + `
+    const original = window.fetch;
+    let prefs = { trayAvailable: true, startAtLoginAvailable: false };
+    window.fetch = async (path, opts) => {
+      if (path === "/api/preferences" && opts.method === "PUT" && JSON.parse(opts.body).kind === "background") {
+        window.saved = JSON.parse(opts.body);
+        Object.assign(prefs, saved);
+        return Response.json({});
+      }
+      const response = await original(path, opts);
+      if (path !== "/api/bootstrap") return response;
+      const data = await response.json();
+      data.native = true; data.background = prefs;
+      return Response.json(data);
+    };
+  `);
+  const { evaluate, until } = page;
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=background]").click()');
+  await until('q("#background-settings").offsetHeight > 0');
+  assert.ok(await evaluate('q("[name=startAtLogin]").disabled && !q("#login-hint").hidden'));
+  await evaluate('q("[name=keepRunning]").click()');
+  await until('window.saved');
+  assert.deepEqual(await evaluate("saved"), { kind: "background", keepRunning: true, startAtLogin: false });
+  await stageDScreenshots(page, "background");
 });

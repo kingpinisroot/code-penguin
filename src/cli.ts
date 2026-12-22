@@ -633,13 +633,8 @@ function makeApprover(
   ctx: Ctx,
   security: RuntimeSecurity,
 ): ToolApprover | undefined {
-  if (boolFlag(ctx.flags, "yes") || security.mode === "bypass") {
-    return async () => true;
-  }
-  if (!ctx.stdin.isTTY || boolFlag(ctx.flags, "json") || boolFlag(ctx.flags, "no-tty")) {
-    return undefined;
-  }
-  return async (request) => {
+  const interactive = ctx.stdin.isTTY && !boolFlag(ctx.flags, "json") && !boolFlag(ctx.flags, "no-tty");
+  const prompt: ToolApprover = async (request) => {
     const preview = JSON.stringify(request.args);
     line(ctx.stderr, "");
     line(ctx.stderr, `Approve ${request.tool}?`);
@@ -647,6 +642,11 @@ function makeApprover(
     const answer = await askLine(ctx, "  [y/N] ", ctx.stderr);
     return /^y(es)?$/i.test(answer.trim());
   };
+  if (boolFlag(ctx.flags, "yes") || security.mode === "bypass") {
+    // A tool that asks every time is never approved by --yes or bypass: without a terminal it does not run.
+    return async (request) => request.always ? Boolean(interactive) && prompt(request) : true;
+  }
+  return interactive ? prompt : undefined;
 }
 
 /* -------------------------------------------------------------------------- */

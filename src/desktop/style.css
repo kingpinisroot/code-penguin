@@ -319,7 +319,8 @@ small, .muted { color: var(--muted); }
   overflow: clip;
 }
 .shell[data-sidebar="rail"] { --navigator: 56px; }
-.shell[data-sidebar="drawer"] { --navigator: 0px; }
+.shell[data-sidebar="hidden"] .sidebar:not(.open) { display: none; }
+.shell[data-sidebar="hidden"], .shell[data-sidebar="drawer"] { --navigator: 0px; }
 .shell > main { grid-area: 2 / 2; }
 #sidebar-splitter {
   position: absolute;
@@ -1974,7 +1975,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .runtime-divider[open] summary > svg:last-child { transform: rotate(180deg); }
 
 /* Chat details shares the right column with the full workbench. */
-[data-shown-view]:not([data-shown-view="chat"]) #activity-toggle { display: none; }
+#git-heading { padding: 5px 8px; }
 #activity-toggle { display: grid; place-items: center; flex: none; color: var(--muted); }
 #activity-toggle[aria-expanded=true] { color: var(--accent); background: var(--accent-surface); }
 #activity-panel { overflow: auto; overscroll-behavior: contain; }
@@ -2102,7 +2103,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .shell.workbench-open main { --gutter: clamp(14px, 1.8vw, 32px); }
 #workbench-toggle, #workbench .icon { display: grid; place-items: center; flex: none; color: var(--muted); }
 #workbench-toggle[aria-expanded="true"] { color: var(--accent); background: var(--accent-surface); }
-#workbench-toggle.browser-running, .wb-top .browser-running { position: relative; }
+#activity-toggle, .wb-top .browser-running { position: relative; }
 .browser-running::after {
   content: "";
   position: absolute;
@@ -2700,7 +2701,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .code-language[data-language=typescript] .icon-svg { background: #2968ae; color: white; }
 
 /* Conversation documents and reviewable project proposals */
-#draft-count:not(:empty), .skill-source {
+.context-count:not(:empty), .skill-source {
   display: inline-block; padding: 2px 6px; border-radius: 6px; color: var(--accent);
   background: var(--accent-surface); font-size: 11px; font-weight: 550;
 }
@@ -2861,16 +2862,10 @@ img.skill-art { padding: 1px; border-radius: 4px; background: #f7f8fa; }
   border-bottom-color: var(--accent);
 }
 #workbench [aria-selected="true"] svg { color: var(--accent); }
-#workbench.details-split {
-  display: grid;
-  grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr) 320px;
-}
-.details-split .wb-top, .details-split #wb-watch { grid-column: 1 / -1; }
-.details-split [role="tabpanel"] { grid-area: 3 / 1; }
-.details-split #activity-panel { grid-column: 2; border-left: 1px solid var(--border); }
 #activity-panel h2 { flex: 1; }
-#details-back, #details-split { background: transparent; border-color: transparent; color: var(--accent); padding-inline: var(--space-1); }
-#details-back:hover, #details-split:hover { background: var(--raised); }
+#details-back { background: transparent; border-color: transparent; color: var(--accent); padding-inline: var(--space-1); }
+#details-back:hover { background: var(--raised); }
+#activity-toggle.has-updates::before { content: ""; position: absolute; bottom: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 #tab-details.has-updates::after { content: ""; width: var(--space-1_5); height: var(--space-1_5); border-radius: 50%; background: var(--accent); }
 .wb-top { flex-wrap: wrap; padding: 6px 8px 0; }
 #workbench-groups { display: flex; flex: 1; min-width: 0; gap: 2px; }
@@ -2888,7 +2883,7 @@ img.skill-art { padding: 1px; border-radius: 4px; background: #f7f8fa; }
   #workbench-groups button, .wb-top [role="tab"] { font-size: 11px; }
 }
 @container (width < 820px) {
-  #workbench #draft-count:not(:empty) { position: absolute; right: 0; top: 0; padding: 0 2px; font-size: 10px; }
+  #workbench .context-count:not(:empty) { position: absolute; right: 0; top: 0; padding: 0 2px; font-size: 10px; }
   :is(#tab-review.review-running, #tab-sidechat.replying)::after { position: absolute; right: 2px; top: 3px; }
 }
 
@@ -4563,3 +4558,349 @@ a.chat-link:hover, .markdown a.chat-link:hover { border-color: var(--accent); ba
 mark.chat-result { background: #ffe083; color: #201600; }
 mark.chat-result.current { background: #ff944d; }
 #chat-find:not([hidden]) ~ .chat-scroll .chat-inner { padding-top: 56px; }
+
+.worktree-badge {
+  display: block;
+  max-width: 20ch;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 11px/1.5 var(--font-mono);
+  color: var(--accent);
+}
+.worktree-badge .icon-svg { display: inline-block; width: 12px; height: 12px; margin-right: 4px; vertical-align: middle; }
+.worktree-badge.missing { color: var(--warn); }
+.session .worktree-badge { max-width: 100%; }
+#chat-worktree { max-width: 36ch; padding: 1px 5px; background: var(--accent-surface); border-radius: 5px; }
+
+.question-options, #wallpaper-controls { min-width: 0; border: 0; margin: 12px 0; padding: 0; }
+.question-options legend { font-weight: 600; }
+.approval .question-options label {
+  display: flex; align-items: center; gap: 10px; cursor: pointer; margin: 6px 0;
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px;
+}
+.question-options label:has(:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.question-options small { display: block; margin-top: 3px; }
+.question-options input[type=text] { width: 100%; }
+.question-options input:is([type=radio], [type=checkbox]), .wb-patch input { width: 16px; height: 16px; accent-color: var(--accent); }
+.wb-patch :is(button,input) { margin-right: 10px; vertical-align: middle; }
+.binding-row { display: grid; grid-template-columns: 1fr minmax(110px,auto) 64px; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.binding-row :is(kbd,small) { justify-self: center; }
+#shortcut-status { position: sticky; top: 0; background: var(--surface); padding-block: 8px; color: var(--muted); z-index: 1; }
+#wallpaper-options label { display: flex; align-items: center; gap: 12px; margin-block: 12px; }
+#wallpaper-options input[type=range] { flex: 1; accent-color: var(--accent); }
+#wallpaper-options output { min-width: 4ch; font-variant-numeric: tabular-nums; }
+#wallpaper-preview { position: relative; isolation: isolate; overflow: hidden; height: 160px; margin-top: 16px; border-radius: 10px; }
+.chat.has-wallpaper { isolation: isolate; overflow: hidden; }
+.chat.has-wallpaper::before, #wallpaper-preview::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background: linear-gradient(rgb(0 0 0 / var(--wallpaper-dim)), rgb(0 0 0 / var(--wallpaper-dim))), var(--wallpaper) center / cover;
+  filter: blur(var(--wallpaper-blur));
+}
+.chat.has-wallpaper::before { opacity: .18; }
+
+#panel-terminal { background: var(--canvas); color: var(--text); border-top-color: var(--accent); }
+#panel-terminal .wb-bar { background: var(--surface); border-bottom: 1px solid var(--hairline); }
+.terminal-tabs { display: flex; flex: 1; min-width: 0; overflow-x: auto; gap: 6px; }
+.terminal-tabs > div { display: flex; align-items: center; }
+.terminal-tabs .wb-action[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
+.terminal-host { flex: 1; min-height: 0; margin: 8px; overflow: hidden; }
+.terminal-host .xterm { height: 100%; }
+.terminal-host .xterm-viewport { background-color: var(--canvas); overflow: hidden; }
+.terminal-find input { flex: 1; min-width: 0; }
+.wb-content .cm-editor { flex: 1; min-height: 0; font-size: 13px; color: var(--text); background: var(--canvas); }
+.wb-content .cm-editor.cm-focused { outline: none; }
+.wb-content .cm-scroller { overflow: auto; font-family: var(--font-mono); }
+.wb-content .cm-gutters, .wb-content .cm-panels { color: var(--muted); background: var(--surface); border-color: var(--hairline); }
+.wb-content .cm-content { caret-color: var(--accent); }
+.wb-content .cm-activeLine { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.wb-content .cm-searchMatch { background: color-mix(in srgb, var(--ember) 28%, transparent); }
+.wb-content .cm-panel .cm-button, .wb-content .cm-panel .cm-textfield { color: var(--text); background: var(--canvas); border-color: var(--stroke); }
+
+/* @xterm/xterm 6.0.0 base styles. The desktop serves a single static stylesheet. */
+/**
+ * Copyright (c) 2014 The xterm.js authors. All rights reserved.
+ * Copyright (c) 2012-2013, Christopher Jeffrey (MIT License)
+ * https://github.com/chjj/term.js
+ * @license MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ *
+ * Originally forked from (with the author's permission):
+ *   Fabrice Bellard's javascript vt100 for jslinux:
+ *   http://bellard.org/jslinux/
+ *   Copyright (c) 2011 Fabrice Bellard
+ *   The original design remains. The terminal itself
+ *   has been extended to include xterm CSI codes, among
+ *   other features.
+ */
+
+/**
+ *  Default styles for xterm.js
+ */
+
+.xterm {
+    cursor: text;
+    position: relative;
+    user-select: none;
+    -ms-user-select: none;
+    -webkit-user-select: none;
+}
+
+.xterm.focus,
+.xterm:focus {
+    outline: none;
+}
+
+.xterm .xterm-helpers {
+    position: absolute;
+    top: 0;
+    /**
+     * The z-index of the helpers must be higher than the canvases in order for
+     * IMEs to appear on top.
+     */
+    z-index: 5;
+}
+
+.xterm .xterm-helper-textarea {
+    padding: 0;
+    border: 0;
+    margin: 0;
+    /* Move textarea out of the screen to the far left, so that the cursor is not visible */
+    position: absolute;
+    opacity: 0;
+    left: -9999em;
+    top: 0;
+    width: 0;
+    height: 0;
+    z-index: -5;
+    /** Prevent wrapping so the IME appears against the textarea at the correct position */
+    white-space: nowrap;
+    overflow: hidden;
+    resize: none;
+}
+
+.xterm .composition-view {
+    /* TODO: Composition position got messed up somewhere */
+    background: #000;
+    color: #FFF;
+    display: none;
+    position: absolute;
+    white-space: nowrap;
+    z-index: 1;
+}
+
+.xterm .composition-view.active {
+    display: block;
+}
+
+.xterm .xterm-viewport {
+    /* On OS X this is required in order for the scroll bar to appear fully opaque */
+    background-color: #000;
+    overflow-y: scroll;
+    cursor: default;
+    position: absolute;
+    right: 0;
+    left: 0;
+    top: 0;
+    bottom: 0;
+}
+
+.xterm .xterm-screen {
+    position: relative;
+}
+
+.xterm .xterm-screen canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+}
+
+.xterm-char-measure-element {
+    display: inline-block;
+    visibility: hidden;
+    position: absolute;
+    top: 0;
+    left: -9999em;
+    line-height: normal;
+}
+
+.xterm.enable-mouse-events {
+    /* When mouse events are enabled (eg. tmux), revert to the standard pointer cursor */
+    cursor: default;
+}
+
+.xterm.xterm-cursor-pointer,
+.xterm .xterm-cursor-pointer {
+    cursor: pointer;
+}
+
+.xterm.column-select.focus {
+    /* Column selection mode */
+    cursor: crosshair;
+}
+
+.xterm .xterm-accessibility:not(.debug),
+.xterm .xterm-message {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    z-index: 10;
+    color: transparent;
+    pointer-events: none;
+}
+
+.xterm .xterm-accessibility-tree:not(.debug) *::selection {
+  color: transparent;
+}
+
+.xterm .xterm-accessibility-tree {
+  font-family: monospace;
+  user-select: text;
+  white-space: pre;
+}
+
+.xterm .xterm-accessibility-tree > div {
+  transform-origin: left;
+  width: fit-content;
+}
+
+.xterm .live-region {
+    position: absolute;
+    left: -9999px;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+}
+
+.xterm-dim {
+    /* Dim should not apply to background, so the opacity of the foreground color is applied
+     * explicitly in the generated class and reset to 1 here */
+    opacity: 1 !important;
+}
+
+.xterm-underline-1 { text-decoration: underline; }
+.xterm-underline-2 { text-decoration: double underline; }
+.xterm-underline-3 { text-decoration: wavy underline; }
+.xterm-underline-4 { text-decoration: dotted underline; }
+.xterm-underline-5 { text-decoration: dashed underline; }
+
+.xterm-overline {
+    text-decoration: overline;
+}
+
+.xterm-overline.xterm-underline-1 { text-decoration: overline underline; }
+.xterm-overline.xterm-underline-2 { text-decoration: overline double underline; }
+.xterm-overline.xterm-underline-3 { text-decoration: overline wavy underline; }
+.xterm-overline.xterm-underline-4 { text-decoration: overline dotted underline; }
+.xterm-overline.xterm-underline-5 { text-decoration: overline dashed underline; }
+
+.xterm-strikethrough {
+    text-decoration: line-through;
+}
+
+.xterm-screen .xterm-decoration-container .xterm-decoration {
+	z-index: 6;
+	position: absolute;
+}
+
+.xterm-screen .xterm-decoration-container .xterm-decoration.xterm-decoration-top-layer {
+	z-index: 7;
+}
+
+.xterm-decoration-overview-ruler {
+    z-index: 8;
+    position: absolute;
+    top: 0;
+    right: 0;
+    pointer-events: none;
+}
+
+.xterm-decoration-top {
+    z-index: 2;
+    position: relative;
+}
+
+
+
+/* Derived from vs/base/browser/ui/scrollbar/media/scrollbar.css */
+
+/* xterm.js customization: Override xterm's cursor style */
+.xterm .xterm-scrollable-element > .scrollbar {
+    cursor: default;
+}
+
+/* Arrows */
+.xterm .xterm-scrollable-element > .scrollbar > .scra {
+	cursor: pointer;
+	font-size: 11px !important;
+}
+
+.xterm .xterm-scrollable-element > .visible {
+	opacity: 1;
+
+	/* Background rule added for IE9 - to allow clicks on dom node */
+	background:rgba(0,0,0,0);
+
+	transition: opacity 100ms linear;
+	/* In front of peek view */
+	z-index: 11;
+}
+.xterm .xterm-scrollable-element > .invisible {
+	opacity: 0;
+	pointer-events: none;
+}
+.xterm .xterm-scrollable-element > .invisible.fade {
+	transition: opacity 800ms linear;
+}
+
+/* Scrollable Content Inset Shadow */
+.xterm .xterm-scrollable-element > .shadow {
+	position: absolute;
+	display: none;
+}
+.xterm .xterm-scrollable-element > .shadow.top {
+	display: block;
+	top: 0;
+	left: 3px;
+	height: 3px;
+	width: 100%;
+	box-shadow: var(--vscode-scrollbar-shadow, #000) 0 6px 6px -6px inset;
+}
+.xterm .xterm-scrollable-element > .shadow.left {
+	display: block;
+	top: 3px;
+	left: 0;
+	height: 100%;
+	width: 3px;
+	box-shadow: var(--vscode-scrollbar-shadow, #000) 6px 0 6px -6px inset;
+}
+.xterm .xterm-scrollable-element > .shadow.top-left-corner {
+	display: block;
+	top: 0;
+	left: 0;
+	height: 3px;
+	width: 3px;
+}
+.xterm .xterm-scrollable-element > .shadow.top.left {
+	box-shadow: var(--vscode-scrollbar-shadow, #000) 6px 0 6px -6px inset;
+}

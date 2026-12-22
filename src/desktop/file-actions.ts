@@ -1,5 +1,5 @@
 // Reveal/open for workspace files, run in the Electron main process. The
-// renderer sends only { projectId, path }; the desktop server's resolver
+// renderer sends only { projectId, path, session? }; the desktop server's resolver
 // applies the workbench path rules and returns the real location.
 import { RequestError } from "./request.js";
 

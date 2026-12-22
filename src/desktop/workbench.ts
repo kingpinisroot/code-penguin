@@ -85,7 +85,9 @@ export type WorkbenchErrorCode =
   | "not_trusted" | "unsafe_repository_config" | "operation_in_progress" | "index_locked" | "detached_head"
   | "signing_required" | "nothing_to_commit" | "identity_missing" | "hook_failed" | "nothing_to_push" | "no_remote"
   | "push_rejected" | "auth_required" | "push_failed" | "same_branch" | "pr_unavailable" | "push_first" | "pr_failed"
-  | "gh_unavailable" | "preview_changed";
+  | "gh_unavailable" | "preview_changed" | "diff_changed" | "patch_failed" | "truncated_diff" | "file_changed" | "save_failed" | "hidden_staged_files"
+  // Worktree chats (worktrees.ts)
+  | "worktree_limit" | "worktree_failed" | "worktree_dirty" | "worktree_unsupported";
 
 export class WorkbenchError extends RequestError {
   constructor(status: number, code: WorkbenchErrorCode, message: string, details?: Record<string, unknown>) {
@@ -299,6 +301,8 @@ export interface FileResponse {
   eol: "lf" | "crlf" | "mixed" | "none";
   lineCount: number;
   content: string;
+  /** sha256 of the file bytes: a save names the version it was edited from. */
+  hash: string;
   limits: { maxBytes: number };
 }
 
@@ -337,7 +341,7 @@ export interface WorkspaceBytes { relative: string; name: string; bytes: Buffer;
  * the text viewer and previews: path validation, symlink resolution, deny
  * list, hard-link refusal and a post-open location check.
  */
-export async function openWorkspaceFile(scope: WorkbenchScope, requestedPath: unknown, limit: number) {
+export async function openWorkspaceFile(scope: WorkbenchScope, requestedPath: unknown, limit: number, writable = false) {
   const relative = normalizeRelativePath(requestedPath, true);
   if (gitSegment(relative)) throw new WorkbenchError(403, "denied", "Git internals are not readable here.");
   const root = await workspaceRoot(scope);
@@ -348,7 +352,7 @@ export async function openWorkspaceFile(scope: WorkbenchScope, requestedPath: un
   try {
     // O_NOFOLLOW: the final component cannot be swapped for a symlink after
     // resolution. O_NONBLOCK: opening a FIFO cannot hang the server.
-    handle = await fs.open(real, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    handle = await fs.open(real, (writable ? fsConstants.O_RDWR : fsConstants.O_RDONLY) | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") throw new WorkbenchError(404, "not_found", "The file does not exist.");
@@ -410,7 +414,69 @@ export async function workspaceFile(scope: WorkbenchScope, requestedPath: unknow
     throw new WorkbenchError(415, "binary_file", "Binary files cannot be shown in the viewer.", { size: bytes.length });
   }
   return { path: relative, name, size: bytes.length, modifiedAt, language: languageFor(name),
-    encoding: "utf-8", ...lineInfo(content), content, limits: { maxBytes: limit } };
+    encoding: "utf-8", ...lineInfo(content), content, hash: createHash("sha256").update(bytes).digest("hex"), limits: { maxBytes: limit } };
+}
+
+/**
+ * Save an edited text file from the editor: an existing regular file inside the workspace, never protected, linked or
+ * hard-linked (the same checks as reading). `baseHash` must name the bytes the edit started from; the content is replaced
+ * in place, so the file keeps its mode and owner.
+ */
+export async function saveWorkspaceFile(scope: WorkbenchScope, input: { path?: unknown; content?: unknown; baseHash?: unknown }) {
+  const limit = WORKBENCH_LIMITS.fileMaxBytes;
+  if (typeof input.content !== "string") throw new WorkbenchError(400, "invalid_parameter", "Send the file content as text.", { parameter: "content" });
+  if (typeof input.baseHash !== "string" || !/^[0-9a-f]{64}$/.test(input.baseHash)) {
+    throw new WorkbenchError(400, "invalid_parameter", "Send the hash of the version you edited.", { parameter: "baseHash" });
+  }
+  const bytes = Buffer.from(input.content, "utf8");
+  if (bytes.length > limit) throw new WorkbenchError(413, "file_too_large", `The file would be larger than ${limit} bytes.`, { size: bytes.length, limit });
+  if (bytes.includes(0)) throw new WorkbenchError(415, "binary_file", "Binary content cannot be saved from the editor.");
+  const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+  const changed = (hash: string) => new WorkbenchError(409, "file_changed", "The file changed on disk since you opened it.", { hash });
+  const { handle, info, relative, real } = await openWorkspaceFile(scope, input.path, limit, true);
+  const replace = async (data: Buffer) => {
+    let written = 0;
+    while (written < data.length) {
+      const { bytesWritten } = await handle.write(data, written, data.length - written, written);
+      if (!bytesWritten) throw new Error("Nothing was written.");
+      written += bytesWritten;
+    }
+    // Shorten last: a write that fails part-way has not dropped the old end of the file.
+    await handle.truncate(data.length);
+  };
+  // Another program may have replaced the file by renaming over it; the open handle then no longer is the file at this path.
+  const inPlace = async () => {
+    const there = await fs.lstat(real).catch(() => undefined);
+    return there?.ino === info.ino && there.dev === info.dev;
+  };
+  try {
+    const buffer = Buffer.alloc(info.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    const current = buffer.subarray(0, length);
+    const now = await handle.stat();
+    if (sha256(current) !== input.baseHash || now.size !== length || now.mtimeMs !== info.mtimeMs || !await inPlace()) {
+      throw changed(sha256((await readWorkspaceBytes(scope, input.path, limit)).bytes));
+    }
+    if (current.includes(0)) throw new WorkbenchError(415, "binary_file", "Binary files cannot be edited here.");
+    try {
+      await replace(bytes);
+      await handle.sync();
+    } catch {
+      const restored = await replace(current).then(() => true, () => false);
+      throw new WorkbenchError(500, "save_failed", restored ? "The file could not be saved, for example because the disk is full. It is unchanged."
+        : "The file could not be saved completely. Keep this editor open and check the disk.");
+    }
+    if (!await inPlace()) throw changed(sha256((await readWorkspaceBytes(scope, input.path, limit)).bytes));
+    const after = await handle.stat();
+    return { path: relative, size: bytes.length, modifiedAt: after.mtime.toISOString(), hash: sha256(bytes) };
+  } finally {
+    await handle.close();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -934,6 +1000,8 @@ export interface GitDiffResponse {
   deletions: number | null;
   /** Unified diff text (`diff --git` headers included); "" when there is no change. */
   patch: string;
+  /** sha256 of `patch`: hunk staging names the diff it was chosen from. */
+  hash: string;
   limits: { maxBytes: number };
 }
 
@@ -1045,7 +1113,7 @@ export async function gitDiff(scope: WorkbenchScope, requestedPath: unknown, sta
   const maxBytes = WORKBENCH_LIMITS.gitDiffMaxBytes;
   const diff = status ? await entryDiff(root, status, staged, maxBytes)
     : { binary: false, truncated: false, additions: 0, deletions: 0, patch: "" };
-  return { path: relative, staged, status, ...diff, limits: { maxBytes } };
+  return { path: relative, staged, status, ...diff, hash: createHash("sha256").update(diff.patch).digest("hex"), limits: { maxBytes } };
 }
 
 // ---------------------------------------------------------------------------

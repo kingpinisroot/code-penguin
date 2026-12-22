@@ -19,6 +19,7 @@ import { delegateMcpLoader } from "./delegate-mcp.js";
 import { EXTERNAL_RUNTIME_IDS, type RuntimeMcpHttpServer, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
 import { runtimeExecutable } from "../runtime/rpc.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync } from "node:fs";
 import { lstat, open as openFile, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -38,7 +39,7 @@ import { modelPreference } from "../llm/model-names.js";
 import { isReasoningMode, reasoningCapabilities, reasoningStatus } from "../llm/reasoning.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, recordCheckpointRestore, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
+import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, recordCheckpointRestore, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, setSessionWorktree, type SessionWorktree, summarizeTokenUsage, updateSessionAttachments, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { findMcpCatalogEntry, mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
@@ -71,7 +72,7 @@ import { RequestError, record } from "./request.js";
 import { checkPastedImagePath, decodeImageDataUrl, discardPastedImage, markPastedImagesUsed, PASTED_IMAGE_LIMITS, PastedImageError,
   prunePastedImages, savePastedImage, takePastedImageRequest } from "./pasted-images.js";
 import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, gitLog, gitStatus, parseCheckpointRestore, parseStagedFlag,
-  parseTreeDepth, resolveWorkspaceEntry, TurnCheckpointRecorder, TurnCheckpointStore, WorkbenchError, workspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
+  parseTreeDepth, resolveWorkspaceEntry, TurnCheckpointRecorder, TurnCheckpointStore, WorkbenchError, workspaceFile, saveWorkspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
 import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-watch.js";
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
   parseRuntimeSelection, providerModels, planRuntimeTurn } from "./runtime-plan.js";
@@ -90,7 +91,7 @@ import { handleHookRoute, hookItems, hookSummary } from "./hooks-api.js";
 export { updateGlobalHooks } from "./hooks-api.js";
 import { handleCatalogRoute, handleThemeRoute, ThemeStore } from "./catalog.js";
 import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog.js";
-import { desktopTools, externalDesktopTools, externalShellTools, type ChatSecrets, type DesktopToolBinding, type ExternalShell } from "./agent-tools.js";
+import { ASK_USER_LIMITS, desktopTools, externalDesktopTools, externalShellTools, type AgentGit, type ChatSecrets, type DesktopToolBinding, type ExternalShell } from "./agent-tools.js";
 import { isSecretName, scrubSecretValue, SECRET_LIMITS, secretValueError, SecretVault } from "./secret-vault.js";
 import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setSkillActivation } from "../skills/activation.js";
 import type { ShadowedSkill } from "../skills/codex.js";
@@ -126,7 +127,11 @@ import { integrationsModel, type IntegrationReason } from "./integrations.js";
 import { isEnvironmentFile, isTraversalQuery, MESSAGE_SEARCH_BUDGET_MS, MESSAGE_SEARCH_MIN_QUERY, parseSearchRequest, rankGroup, scoreFile, scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
 import { ONBOARDING_STEPS, UiStateStore, onboardingProgress, type OnboardingSignals, type OnboardingState } from "./ui-state.js";
 import { searchThreadContent, searchThreads } from "../sessions/threads.js";
-import { gitCommit, gitPullRequest, gitPush, gitStage, gitUnstage, type GitWriteScope } from "./git-write.js";
+import { gitCommit, gitCommitPreview, gitPullRequest, gitPush, gitStage, gitStageHunks, gitUnstage, type GitWriteScope } from "./git-write.js";
+import { WALLPAPER_LIMITS, WallpaperStore } from "./wallpaper.js";
+import { ShortcutStore } from "./shortcuts.js";
+import { TerminalManager } from "./terminals.js";
+import { activeWorktreePath, createWorktree, discardNewWorktree, removeWorktree, worktreeOwner } from "./worktrees.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -468,6 +473,8 @@ export type DesktopBrowser =
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
   defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean; duringRunMode?: "queue" | "steer"; queueAfterRun?: boolean; notifyApprovals?: boolean; notifyFinishedRuns?: boolean; approvalSound?: boolean };
+  /** Electron only: keep running in the tray and start at login (see electron.mjs). */
+  background?: { keepRunning: boolean; startAtLogin: boolean; startAtLoginAvailable?: boolean; trayAvailable?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose" | "lime" | "coral"; density?: "normal" | "compact"; systemColor?: "penguin" | "slate" | "ocean" | "sand" | "grove" | "clay"; palette?: ThemePalette };
   /** Desktop MCP servers this workspace sees: global ones plus legacy workspace-bound ones. */
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
@@ -639,7 +646,18 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   /** Trust forced for every workspace: the launcher option or PENGUIN_TRUST_PROJECT. */
   const trustForced = () => Boolean(settings.trustProject) || trustFromEnvironment();
   /** Effective trust of one workspace: forced, or its folder (or a parent) is on the persistent trust list. */
-  const trustState = (target: string) => projectTrust(penguinHome, target, { forced: Boolean(settings.trustProject) });
+  /**
+   * A chat worktree takes trust, preferences and configuration choices from its project folder.
+   * Other folders answer for themselves.
+   */
+  const projectFolderOf = (target: string) => {
+    const owner = worktreeOwner(target);
+    if (!owner) return target;
+    const prefs = settings.preferences?.get(workspace) ?? {};
+    return projectList(prefs, workspace).find((item) => item.id === owner.projectId)?.workspace ?? target;
+  };
+  const prefsAt = (target: string) => settings.preferences?.get(projectFolderOf(target));
+  const trustState = (target: string) => projectTrust(penguinHome, projectFolderOf(target), { forced: Boolean(settings.trustProject) });
   const trustFor = async (target: string) => (await trustState(target).catch(() => undefined))?.trusted ?? trustForced();
   /** CLI flags of a native run in `target`; trust is decided per workspace. */
   const runFlags = async (target: string) => (await trustFor(target)) ? [...sharedFlags, "--trust-project"] : sharedFlags;
@@ -876,7 +894,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
    */
   /** The latest Git write per workspace: writes to one repository run one after another. */
   const gitWrites = new Map<string, Promise<void>>();
-  const workbenchContext = async (projectParam: string | null, requireActive = false) => {
+  /** Run one Git write after the previous one of the same repository folder. */
+  const serialGitWrite = async <T>(folder: string, write: () => Promise<T>): Promise<T> => {
+    const key = await realpath(folder).catch(() => folder);
+    const previous = gitWrites.get(key) ?? Promise.resolve();
+    const work = previous.catch(() => undefined).then(write);
+    const settled = work.then(() => undefined, () => undefined);
+    gitWrites.set(key, settled);
+    void settled.then(() => { if (gitWrites.get(key) === settled) gitWrites.delete(key); });
+    return work;
+  };
+  /** What the renderer learns about a chat's worktree; `missing` when the chat fell back to its project folder. */
+  const worktreeView = (worktree: SessionWorktree, runWorkspace: string) => ({
+    branch: worktree.branch, base: worktree.base, path: worktree.path, createdAt: worktree.createdAt,
+    ...(runWorkspace !== worktree.path ? { missing: true } : {}),
+  });
+  const workbenchContext = async (projectParam: string | null, requireActive = false, sessionParam?: unknown) => {
     const { prefs, projects, selectedProjectId } = projectState();
     const projectId = projectParam ?? selectedProjectId ?? "";
     if (requireActive && projectId !== selectedProjectId) {
@@ -884,11 +917,19 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     const project = projects.find((item) => item.id === projectId);
     if (!project) throw new RequestError(404, "Project not found.");
-    const runWorkspace = project.workspace || workspace;
-    const config = await chatConfig(runWorkspace, settings.preferences?.get(runWorkspace) ?? prefs);
+    // A chat with its own worktree sees that folder; every other request the project folder.
+    let chat: Awaited<ReturnType<typeof sessionById>> | undefined;
+    if (sessionParam !== undefined && sessionParam !== null && sessionParam !== "") {
+      if (typeof sessionParam !== "string") throw new RequestError(400, "Invalid session ID.");
+      chat = await sessionById(sessionParam);
+      if (chat.projectId && chat.projectId !== projectId) throw new RequestError(409, "This chat belongs to another project.");
+    }
+    const worktree = activeWorktreePath(chat, projectId);
+    const runWorkspace = worktree ?? (project.workspace || workspace);
+    const config = await chatConfig(runWorkspace, prefsAt(runWorkspace) ?? prefs);
     const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
     return { projectId, selectedProjectId, scope: { workspace: runWorkspace, isDenied: (file: string) => sandbox.isPathDenied(file) },
-      denyKey: JSON.stringify(config.sandbox?.denyPaths ?? []) };
+      denyKey: JSON.stringify(config.sandbox?.denyPaths ?? []), sessionId: chat?.id, worktree: Boolean(worktree) };
   };
   /**
    * Workspace-relative file paths of a run workspace (up to 8,000), without
@@ -922,7 +963,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     return entry.ready ?? entry.paths;
   };
   const watchers = new WatcherRegistry();
-  interface EventStream { projectId: string; workspace: string; activeProjectId?: string; send(event: object): void; end(reason?: string): void }
+  /** `sessionId`: the stream follows that chat's worktree. */
+  interface EventStream { projectId: string; workspace: string; sessionId?: string; activeProjectId?: string; send(event: object): void; end(reason?: string): void }
   const streams = new Set<EventStream>();
   /** After a settings change, close streams whose project or workspace changed and announce activation changes. */
   // Managed read-only preview of the active project's files for the workbench
@@ -948,6 +990,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // View state per project and the onboarding checklist (PENGUIN_HOME/desktop-ui-state.json).
   const uiState = new UiStateStore(penguinHome);
   const themes = new ThemeStore(penguinHome);
+  const wallpaper = new WallpaperStore(penguinHome);
+  const shortcuts = new ShortcutStore(penguinHome);
+  const terminals = new TerminalManager();
   // Voice input: speech models, the local speech process and its settings (PENGUIN_HOME/speech).
   const dictation = new DictationService({ ...settings.dictation, penguinHome });
   /** Send an event to every workbench event stream of a project. */
@@ -962,11 +1007,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const draftEvent = (action: "proposed" | "accepted" | "dismissed", draft: MemoryDraft) => ({
     type: "memory_draft_changed", action, draftId: draft.id, status: draft.status, title: draft.title,
   });
-  let previewOwner: { projectId: string; workspace: string } | undefined;
-  const previewScope = async (projectId: string) => {
-    const { scope, selectedProjectId: activeProjectId } = await workbenchContext(projectId, true);
+  let previewOwner: { projectId: string; workspace: string; worktree: boolean } | undefined;
+  const previewScope = async (projectId: string, sessionId?: unknown) => {
+    const { scope, selectedProjectId: activeProjectId, worktree } = await workbenchContext(projectId, true, sessionId);
     if (previewOwner && (previewOwner.projectId !== projectId || previewOwner.workspace !== scope.workspace)) await preview.stop();
-    previewOwner = { projectId: activeProjectId ?? projectId, workspace: scope.workspace };
+    previewOwner = { projectId: activeProjectId ?? projectId, workspace: scope.workspace, worktree };
     return scope;
   };
   const stopPreview = async () => {
@@ -977,7 +1022,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if (!previewOwner) return;
     const { projects, selectedProjectId } = projectState();
     const project = projects.find((item) => item.id === previewOwner!.projectId);
-    if (!project || selectedProjectId !== previewOwner.projectId || (project.workspace || workspace) !== previewOwner.workspace) {
+    // A worktree preview stays while its folder exists; a project preview while the project keeps its folder.
+    const folderChanged = previewOwner.worktree ? !existsSync(previewOwner.workspace) : (project?.workspace || workspace) !== previewOwner.workspace;
+    if (!project || selectedProjectId !== previewOwner.projectId || folderChanged) {
       void stopPreview();
     }
   };
@@ -988,12 +1035,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     for (const stream of streams) {
       const project = projects.find((item) => item.id === stream.projectId);
       if (!project) stream.end("project_removed");
-      else if ((project.workspace || workspace) !== stream.workspace) stream.end("workspace_changed");
+      else if (stream.sessionId ? !existsSync(stream.workspace) : (project.workspace || workspace) !== stream.workspace) stream.end("workspace_changed");
       else if (selectedProjectId !== stream.activeProjectId) {
         stream.activeProjectId = selectedProjectId;
         stream.send({ type: "active_project_changed", activeProjectId: selectedProjectId ?? null });
       }
     }
+  };
+  /** A chat left its worktree: its streams and preview follow the project folder from their next request. */
+  const chatFolderChanged = (sessionId: string, folder: string) => {
+    for (const stream of streams) if (stream.sessionId === sessionId) stream.end("workspace_changed");
+    if (previewOwner?.workspace === folder) void stopPreview();
   };
   /** Validate a reveal/open request for the Electron main process; returns the real path. */
   const resolveFileAction = async (action: "reveal" | "open", request: unknown) => {
@@ -1001,18 +1053,20 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if (typeof input.projectId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(input.projectId)) {
       throw new RequestError(400, "Invalid project ID.", "invalid_parameter", { parameter: "projectId" });
     }
-    const { scope } = await workbenchContext(input.projectId, true);
+    const { scope } = await workbenchContext(input.projectId, true, input.session);
     const entry = await resolveWorkspaceEntry(scope, input.path);
     if (action === "open") assertSafeToOpen(entry);
     return entry;
   };
 
+  // One nonce per start for the <style> elements CodeMirror and xterm create; index.html carries it in a meta tag.
+  const styleNonce = randomBytes(16).toString("base64");
   const serve = async (request: IncomingMessage, response: ServerResponse) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
     response.setHeader("Content-Security-Policy",
-      "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+      `default-src 'none'; script-src 'self'; style-src 'self' 'nonce-${styleNonce}'; connect-src 'self'; img-src 'self' blob:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`);
     if (request.headers.host !== host) throw new RequestError(403, "Invalid local host.");
     const { pathname, searchParams } = new URL(request.url ?? "/", `http://${host}`);
     // External runtimes reach delegation over MCP with their run's bearer token,
@@ -1032,7 +1086,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const [file, type] = asset;
       const data = await readFile(new URL(file, import.meta.url));
       response.writeHead(200, { "Content-Type": type });
-      response.end(data);
+      response.end(file === "index.html"
+        ? data.toString("utf8").replace("<head>", `<head>\n  <meta name="penguin-style-nonce" content="${styleNonce}">`) : data);
       return;
     }
     // OAuth redirect target: the browser has no Penguin token, so this one GET
@@ -1147,9 +1202,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const project = projectById(projectId) ?? (session && historicalProjectId === projectId
         ? { id: projectId, name: "Archived workspace", workspace: session.workspace, sources: [] }
         : requireProject(projectId));
-      const runWorkspace = project.workspace || session?.workspace || workspace;
+      // A chat with a usable worktree runs there; a missing worktree falls back to the project folder.
+      const runWorkspace = activeWorktreePath(session, projectId) ?? (project.workspace || session?.workspace || workspace);
       // `runPrefs` offers only enabled models, plus the one this chat already selected; `savedPrefs` has all of them.
-      const savedPrefs = settings.preferences?.get(runWorkspace) ?? prefs;
+      const savedPrefs = prefsAt(runWorkspace) ?? prefs;
       const runPrefs = offeredPreferences(savedPrefs, session && chatSettings(session.events).model);
       return { project, projectId, runWorkspace, runPrefs, savedPrefs };
     };
@@ -1225,12 +1281,71 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         canChange: !activeRun,
       };
     };
+    if (pathname === "/api/terminals" && request.method === "GET") {
+      const { projectId } = await workbenchContext(searchParams.get("projectId"), false);
+      json(response, { terminals: terminals.list(projectId) });
+      return;
+    }
+    if (pathname === "/api/terminals" && request.method === "POST") {
+      // The user's own shell in the chat's run folder (its worktree or the project folder); not sandboxed.
+      const input = await bodyOf(request);
+      const { projectId, scope, sessionId } = await workbenchContext(typeof input.projectId === "string" ? input.projectId : null, false, input.session);
+      const cwd = await realpath(scope.workspace).catch(() => scope.workspace);
+      json(response, { terminal: await terminals.create({ projectId, sessionId: sessionId ?? null, cwd, cols: input.cols, rows: input.rows }) }, 201);
+      return;
+    }
+    const terminalRoute = pathname.match(/^\/api\/terminals\/([0-9a-f-]{36})(?:\/(stream|input|resize))?$/);
+    if (terminalRoute) {
+      const [, id, action] = terminalRoute;
+      if (action === "stream" && request.method === "GET") {
+        terminals.info(id!); // A closed terminal is a 404, not an empty stream.
+        response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
+        response.flushHeaders();
+        let detach = () => undefined as void;
+        const finish = () => { detach(); if (!response.writableEnded) response.end(); };
+        const send = (event: object) => {
+          if (response.writableEnded || response.destroyed) return;
+          const line = `${JSON.stringify(event)}\n`;
+          // A renderer that stopped reading is cut off; it re-attaches and gets the replay.
+          if (response.writableLength + Buffer.byteLength(line) > STREAM_BUFFER_LIMIT) { finish(); response.destroy(); return; }
+          response.write(line);
+        };
+        try {
+          detach = terminals.attach(id!, (event) => {
+            send(event);
+            if (event.type !== "replay" && event.type !== "output") queueMicrotask(finish);
+          });
+        } catch (error) {
+          send({ type: "error", code: error instanceof RequestError ? error.code : "terminal_failed" });
+          finish();
+          return;
+        }
+        response.once("close", () => detach());
+        return;
+      }
+      if (action === "input" && request.method === "POST") {
+        terminals.input(id!, (await bodyOf(request, 128)).data);
+        json(response, { ok: true });
+        return;
+      }
+      if (action === "resize" && request.method === "POST") {
+        const input = await bodyOf(request);
+        terminals.resize(id!, input.cols, input.rows);
+        json(response, { ok: true });
+        return;
+      }
+      if (!action && request.method === "DELETE") {
+        terminals.close(id!);
+        json(response, { closed: true });
+        return;
+      }
+    }
     if (request.method === "GET" && pathname === "/api/workbench/events") {
-      await openEventStream(request, response, searchParams.get("projectId"));
+      await openEventStream(request, response, searchParams.get("projectId"), searchParams.get("session"));
       return;
     }
     if (request.method === "GET" && pathname === "/api/workspace/preview") {
-      const { projectId, scope } = await workbenchContext(searchParams.get("projectId"));
+      const { projectId, scope } = await workbenchContext(searchParams.get("projectId"), false, searchParams.get("session"));
       const preview = await workspacePreview(scope, searchParams.get("path"));
       // Untrusted bytes: never sniffed, never framed, inert if navigated to.
       response.writeHead(200, {
@@ -1255,16 +1370,25 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       "/api/git/blame": (scope) => gitBlame(scope, { path: searchParams.get("path"), revision: searchParams.get("revision"),
         startLine: searchParams.get("startLine"), lineCount: searchParams.get("lineCount") }),
     };
+    if (request.method === "PUT" && pathname === "/api/workspace/file") {
+      // The user's own edit from the editor: the same scope and checks as reading the file.
+      // JSON can escape one byte as six, so 1 MiB of text needs a larger body; the file limit applies to the content.
+      const input = await bodyOf(request, 6 * 1024 + 64);
+      const { projectId, scope } = await workbenchContext(typeof input.projectId === "string" ? input.projectId : null, false, input.session);
+      json(response, { projectId, ...await saveWorkspaceFile(scope, input) });
+      return;
+    }
     if (request.method === "GET" && Object.hasOwn(workbenchRoutes, pathname)) {
       // Read-only workbench: the run workspace of the active (or requested)
       // project, filtered by the same sandbox deny list as file mentions.
-      const { projectId, scope } = await workbenchContext(searchParams.get("projectId"));
+      const { projectId, scope } = await workbenchContext(searchParams.get("projectId"), false, searchParams.get("session"));
       json(response, { projectId, ...await workbenchRoutes[pathname](scope) });
       return;
     }
     const gitWriteRoutes: Record<string, (scope: GitWriteScope, input: Record<string, unknown>, signal: AbortSignal) => Promise<object>> = {
       "/api/git/stage": gitStage,
       "/api/git/unstage": gitUnstage,
+      "/api/git/stage-hunks": gitStageHunks,
       "/api/git/commit": gitCommit,
       "/api/git/push": gitPush,
       "/api/git/pull-request": gitPullRequest,
@@ -1273,7 +1397,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       // The user's own Git actions: trusted projects only, one write per repository at a time.
       const input = await bodyOf(request);
       const projectParam = typeof input.projectId === "string" ? input.projectId : null;
-      const { projectId, scope } = await workbenchContext(projectParam);
+      const { projectId, scope } = await workbenchContext(projectParam, false, input.session);
       const trusted = await trustFor(scope.workspace);
       const closed = new AbortController();
       const onClose = () => { if (!response.writableEnded) closed.abort(); };
@@ -1861,6 +1985,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         timeline, activity: conversationActivity(timeline, events, subagentTranscripts.presence(session.id)),
         tokenUsage: summarizeTokenUsage(events),
         workspaceFolder: runWorkspace,
+        ...(data.worktree ? { worktree: worktreeView(data.worktree, runWorkspace) } : {}),
       };
     };
     if (request.method === "GET" && pathname === "/api/commands") {
@@ -2544,7 +2669,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const search = parseSearchRequest(searchParams);
       const projectId = search.projectId ?? selectedProjectId ?? "";
       const project = requireProject(projectId);
-      const { runWorkspace, runPrefs } = chatContext(projectId);
+      // Files of a worktree chat come from its folder.
+      const searchSession = searchParams.get("session");
+      const { runWorkspace, runPrefs } = chatContext(projectId, searchSession ? await sessionById(searchSession) : undefined);
       const { terms, limit } = search;
       const empty = (kind: SearchGroup["kind"]): SearchGroup => ({ kind, items: [], total: 0, truncated: false });
       // A closed response (the palette moved on to the next keystroke) stops the search; each source also has a time budget.
@@ -2726,6 +2853,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           }),
           defaults: { ...offeredPrefs.defaults, permissionPreset },
         },
+        ...(prefs.background ? { background: prefs.background } : {}),
         appearance: {
           theme: prefs.appearance?.theme ?? "system",
           accent: prefs.appearance?.accent ?? "green",
@@ -2953,9 +3081,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         await handleReviewRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           penguinHome, sessionById, body: bodyOf, json,
           projectOf: (session) => chatContext(undefined, session).projectId,
-          reviewScope: async (projectId) => {
-            const { projectId: id, scope } = await workbenchContext(projectId);
-            const config = await chatConfig(scope.workspace, settings.preferences?.get(scope.workspace) ?? prefs);
+          reviewScope: async (projectId, sessionId) => {
+            const { projectId: id, scope } = await workbenchContext(projectId, false, sessionId);
+            const config = await chatConfig(scope.workspace, prefsAt(scope.workspace) ?? prefs);
             // `plan` makes the sandbox read-only with network blocked.
             return { projectId: id, scope, projectContext: readRuntimeSettings(config.agent, config.projectContext).project,
               sandbox: createRuntimeSandbox(config.sandbox, scope.workspace, penguinHome, true) };
@@ -2983,6 +3111,41 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       try { return await action(); } finally { deleting = false; }
     };
     if (pathname.startsWith("/api/themes") && await handleThemeRoute(request, response, pathname, { themes, body: bodyOf, json, exclusive })) return;
+    if (pathname === "/api/wallpaper/image" && request.method === "GET") {
+      const stored = await wallpaper.image();
+      if (!stored) throw new RequestError(404, "No wallpaper is set.", "not_found");
+      // Only a checked image type, never sniffed, inert if navigated to.
+      response.writeHead(200, { "Content-Type": stored.type, "Content-Length": stored.image.length, "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox", "Cross-Origin-Resource-Policy": "same-origin", "Cache-Control": "no-cache" });
+      response.end(stored.image);
+      return;
+    }
+    if (pathname === "/api/shortcuts") {
+      if (request.method === "GET") { json(response, { bindings: await shortcuts.get() }); return; }
+      if (request.method === "PUT") {
+        const input = await bodyOf(request, 64);
+        json(response, { bindings: await exclusive(() => shortcuts.set(input.bindings)) });
+        return;
+      }
+    }
+    if (pathname === "/api/wallpaper") {
+      if (request.method === "GET") { json(response, { wallpaper: await wallpaper.get() }); return; }
+      if (request.method === "PUT") {
+        const input = await bodyOf(request, WALLPAPER_LIMITS.inputBytes / 1024);
+        json(response, { wallpaper: await exclusive(() => wallpaper.set(input.input)) });
+        return;
+      }
+      if (request.method === "PATCH") {
+        const input = await bodyOf(request);
+        json(response, { wallpaper: await exclusive(() => wallpaper.update(input)) });
+        return;
+      }
+      if (request.method === "DELETE") {
+        await exclusive(() => wallpaper.remove());
+        json(response, { wallpaper: null });
+        return;
+      }
+    }
     if (pathname.startsWith("/api/catalog") && await handleCatalogRoute(request, response, pathname, {
       themes, body: bodyOf, json, exclusive, nextRun,
       state: async () => ({
@@ -3171,9 +3334,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             try { return await action(); } finally { deleting = false; }
           },
           sessionById, body: bodyOf, json,
-          projectScope: async (projectId) => {
-            const { scope } = await workbenchContext(projectId);
-            const config = await chatConfig(scope.workspace, settings.preferences?.get(scope.workspace) ?? prefs);
+          projectScope: async (projectId, sessionId) => {
+            const { scope } = await workbenchContext(projectId, false, sessionId);
+            const config = await chatConfig(scope.workspace, prefsAt(scope.workspace) ?? prefs);
             return { ...scope, loadInstructionFiles: readRuntimeSettings(config.agent, config.projectContext).project.loadInstructionFiles !== false };
           },
           compactionDefaults: async (session) => {
@@ -3199,10 +3362,73 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const projectId = typeof input.projectId === "string" ? input.projectId : selectedProjectId ?? "";
       const project = requireProject(projectId);
       const sessionWorkspace = project.workspace ?? workspace;
+      if (input.worktree !== undefined && typeof input.worktree !== "boolean") {
+        throw new RequestError(400, "worktree must be true or false.", "invalid_parameter", { parameter: "worktree" });
+      }
+      if (input.worktreeBase !== undefined && (input.worktree !== true || typeof input.worktreeBase !== "string")) {
+        throw new RequestError(400, "worktreeBase names a branch for a worktree chat.", "invalid_parameter", { parameter: "worktreeBase" });
+      }
+      if (input.worktree === true && !project.workspace) {
+        throw new WorkbenchError(409, "worktree_unsupported", "Choose a project folder before starting a worktree chat.");
+      }
       const attachments = input.attachments === undefined ? [] : await normalizeSources(input.attachments, 16, 1024);
       const session = await createSession({ workspace: sessionWorkspace, penguinHome, title, model, projectId, attachments });
+      if (input.worktree === true) {
+        // The chat exists first, so its ID names the folder and branch; it is removed again if Git fails.
+        try {
+          const { scope } = await workbenchContext(projectId);
+          const trusted = await trustFor(scope.workspace);
+          // Folders of deleted chats stay on disk but do not count towards the limit.
+          const live = (chatId: string) => loadSession({ id: chatId, penguinHome })
+            .then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+          const worktree = await serialGitWrite(scope.workspace, () => createWorktree({
+            scope: { ...scope, trusted }, projectId, chatId: session.id, base: input.worktreeBase as string | undefined, live }));
+          try { await setSessionWorktree(session, worktree); }
+          catch (error) {
+            // A worktree no chat records would hold a branch and a slot: nothing in it is the user's work yet.
+            await serialGitWrite(scope.workspace, () => discardNewWorktree({ ...scope, trusted }, projectId, session.id)).catch(() => undefined);
+            throw error;
+          }
+        } catch (error) {
+          await deleteSession({ id: session.id, penguinHome }).catch(() => undefined);
+          throw error;
+        }
+      }
       await markPastedImagesUsed(attachments.map((source) => source.path));
-      json(response, { id: session.id, projectId, workspace: sessionWorkspace, attachments: session.attachments }, 201);
+      json(response, { id: session.id, projectId, workspace: session.workspace, attachments: session.attachments,
+        ...(session.worktree ? { worktree: worktreeView(session.worktree, session.workspace) } : {}) }, 201);
+      return;
+    }
+    const worktreeRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/worktree\/remove$/i);
+    if (worktreeRoute && request.method === "POST") {
+      const input = await bodyOf(request);
+      if (input.force !== undefined && typeof input.force !== "boolean") {
+        throw new RequestError(400, "force must be true or false.", "invalid_parameter", { parameter: "force" });
+      }
+      const id = worktreeRoute[1];
+      sessionGuard(id);
+      let payload: unknown;
+      deleting = true;
+      try {
+        // The lease keeps a run of this chat (in any window) from starting while its folder goes away.
+        const release = await claimSession(id, randomUUID());
+        try {
+          const session = await sessionById(id);
+          const worktree = session.worktree;
+          if (!worktree) throw new WorkbenchError(409, "worktree_failed", "This chat has no worktree.");
+          const project = session.projectId ? projectById(session.projectId) : undefined;
+          if (!project?.workspace) throw new WorkbenchError(409, "worktree_failed", "The chat's project folder is gone, so Git cannot remove its worktree.");
+          const { scope } = await workbenchContext(project.id);
+          const trusted = await trustFor(scope.workspace);
+          // Queue on the worktree too, so no Git write in it runs while its folder goes away.
+          const result = await serialGitWrite(worktree.path, () => serialGitWrite(scope.workspace, () => removeWorktree({
+            scope: { ...scope, trusted }, projectId: project.id, chatId: id, force: input.force === true })));
+          await setSessionWorktree(session, undefined, project.workspace);
+          chatFolderChanged(id, worktree.path);
+          payload = { ...result, session: sessionPayload(session) };
+        } finally { await release(); }
+      } finally { deleting = false; }
+      json(response, payload);
       return;
     }
     const sourcesRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/sources$/i);
@@ -3808,7 +4034,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if (pathname === "/api/preview/start" && request.method === "POST") {
       const input = await bodyOf(request);
       const projectId = typeof input.projectId === "string" ? input.projectId : selectedProjectId ?? "";
-      const scope = await previewScope(projectId);
+      const scope = await previewScope(projectId, input.session);
       try {
         const status = await preview.start(scope);
         const url = typeof input.path === "string" && input.path ? await preview.urlFor(scope, input.path) : undefined;
@@ -4118,7 +4344,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const browserLabel = requestedSession?.title || prompt;
     const browserOptions: BrowserBindOptions = {
       preview: { urlFor: async (file) => {
-        try { return await preview.urlFor(await previewScope(projectId), file); }
+        try { return await preview.urlFor(await previewScope(projectId, requestedSession?.id), file); }
         catch (error) {
           if (error instanceof RequestError) throw new Error(error.message);
           throw error;
@@ -4353,7 +4579,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         return pending;
       };
       const approve = async (request: ToolApprovalRequest): Promise<boolean> => {
-        const key = approvalCache.key(request);
+        // An always-ask tool is never answered from the cache and cannot be remembered.
+        const key = request.always ? undefined : approvalCache.key(request);
         if (key && approvalCache.has(key)) return true;
         const reply = await interact({ ...request, canRemember: Boolean(key) });
         if (reply.allow && reply.remember && key) approvalCache.remember(key);
@@ -4522,7 +4749,98 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           if (!duplicate) broadcast(projectId, draftEvent("proposed", draft));
         },
       };
-      const hostTools = isChatRun && runtime.id === defaultRuntime.id ? desktopTools({ ...toolBinding, orchestrator }) : undefined;
+      // ask_user: the questions card, which never counts as an approval and asks in every mode.
+      const askUser = async (args: Record<string, unknown>, signal?: AbortSignal) => {
+        const fail = (message: string): never => { throw new Error(`ask_user: ${message}`); };
+        const text = (value: unknown, limit: number, what: string, required = true) => {
+          const clean = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+          if ((required && !clean) || clean.length > limit) fail(`${what} must have ${required ? 1 : 0} to ${limit} characters.`);
+          return clean;
+        };
+        const items = Array.isArray(args.questions) ? args.questions : [];
+        if (!items.length || items.length > ASK_USER_LIMITS.questions) fail(`ask 1 to ${ASK_USER_LIMITS.questions} questions.`);
+        const questions = items.map((item, index) => {
+          const question = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+          const options = Array.isArray(question.options) ? question.options : [];
+          if (options.length < 2 || options.length > ASK_USER_LIMITS.options) fail(`give each question 2 to ${ASK_USER_LIMITS.options} options.`);
+          return {
+            id: `q${index + 1}`,
+            header: text(question.header, ASK_USER_LIMITS.header, "header"),
+            question: text(question.question, ASK_USER_LIMITS.question, "question"),
+            options: options.map((option) => {
+              const { label, description } = (option && typeof option === "object" ? option : {}) as Record<string, unknown>;
+              const detail = text(description, ASK_USER_LIMITS.description, "an option description", false);
+              return { label: text(label, ASK_USER_LIMITS.label, "an option label"), ...(detail ? { description: detail } : {}) };
+            }),
+            multiSelect: question.multiSelect === true,
+            isOther: true,
+          };
+        });
+        const reason = text(args.reason, ASK_USER_LIMITS.reason, "reason", false) || "The agent has a question.";
+        const reply = await interact({ kind: "input", form: "questions", tool: "Question", turn: 1, reason, canRemember: false,
+          args: { questions } } as ToolApprovalRequest);
+        signal?.throwIfAborted();
+        if (!reply.allow) return { skipped: true, note: "The user skipped these questions. Continue with your best judgment, or say what you still need." };
+        return { answers: questions.map(({ id, header, question, multiSelect }) => {
+          const given = (reply.answers?.[id] ?? []).filter((value): value is string => typeof value === "string")
+            .map((value) => value.trim().slice(0, 2000)).filter(Boolean);
+          return { header, question, answers: multiSelect ? given.slice(0, ASK_USER_LIMITS.options + 1) : given.slice(0, 1) };
+        }) };
+      };
+      // Git for Penguin's own agent, in this run's folder; consequential steps ask through the loop (confirm).
+      const agentGit: AgentGit | undefined = project.workspace ? (() => {
+        const gitScope = async (): Promise<GitWriteScope> => {
+          const { scope } = await workbenchContext(projectId, false, active.sessionId);
+          const [current, run] = await Promise.all([realpath(scope.workspace).catch(() => scope.workspace), realpath(runWorkspace).catch(() => runWorkspace)]);
+          if (current !== run) throw new WorkbenchError(409, "workspace_changed", "This chat's folder changed during the run. Send a new message to continue there.");
+          return { ...scope, trusted: await trustFor(scope.workspace) };
+        };
+        const declined = (what: string) => ({ done: false, note: `The user declined this ${what}. Do not retry it unless they ask.` });
+        return {
+          async commit(args, { signal, confirm }) {
+            const message = typeof args.message === "string" ? args.message.trim() : "";
+            if (!message) throw new WorkbenchError(400, "invalid_parameter", "Write a commit message.", { parameter: "message" });
+            const paths = args.paths === undefined ? undefined : args.paths;
+            const scope = await gitScope();
+            const preview = await gitCommitPreview(scope, { paths }, signal);
+            if (!preview.stat.files) throw new WorkbenchError(409, "nothing_to_commit", "Nothing to commit: pass the changed files in paths, or stage them first.");
+            if (!await confirm?.({ reason: "Commit these changes?", args: { message, branch: preview.branch, files: preview.files, stat: preview.stat } })) {
+              return declined("commit");
+            }
+            return serialGitWrite(scope.workspace, async () => {
+              // The user approved these files: refuse when they changed while the card was open.
+              const now = await gitCommitPreview(scope, { paths }, signal);
+              if (JSON.stringify(now) !== JSON.stringify(preview)) {
+                throw new WorkbenchError(409, "preview_changed", "The changes moved while the approval was open. Call git_commit again.");
+              }
+              if (paths !== undefined) await gitStage(scope, { paths }, signal);
+              return gitCommit(scope, { message }, signal);
+            });
+          },
+          async push(_args, { signal, confirm }) {
+            const scope = await gitScope();
+            const { preview } = await gitPush(scope, {}, signal) as { preview: { remote: string; url: string; branch: string; remoteBranch: string;
+              setsUpstream: boolean; sha: string; ahead: number; behind: number; commits: unknown[] } };
+            if (!preview.ahead && !preview.setsUpstream) return { pushed: false, note: "The remote already has every commit of this branch." };
+            const { sha, ...shown } = preview;
+            if (!await confirm?.({ always: true, reason: "Push this branch? This sends your commits to the remote.", args: shown })) return declined("push");
+            return serialGitWrite(scope.workspace, () => gitPush(scope, { confirm: true, sha, remote: preview.remote, remoteBranch: preview.remoteBranch }, signal));
+          },
+          async pullRequest(args, { signal, confirm }) {
+            const scope = await gitScope();
+            const input = { title: args.title, body: args.body, base: args.base };
+            const { preview } = await gitPullRequest(scope, input, signal) as { preview: { via: string; base: string; head: string; sha: string;
+              title: string; body: string; needsPush: boolean; commits: number; compareUrl?: string } };
+            if (preview.needsPush) throw new WorkbenchError(409, "push_first", "Push this branch first (git_push), then open the pull request.");
+            const { sha, needsPush: _needsPush, ...shown } = preview;
+            if (!await confirm?.({ always: true, reason: "Open this pull request?", args: shown })) return declined("pull request");
+            return serialGitWrite(scope.workspace, () => gitPullRequest(scope,
+              { confirm: true, sha, title: preview.title, body: preview.body, base: preview.base, via: preview.via }, signal));
+          },
+        } satisfies AgentGit;
+      })() : undefined;
+      const hostTools = isChatRun && runtime.id === defaultRuntime.id
+        ? desktopTools({ ...toolBinding, orchestrator, ask: askUser, ...(agentGit ? { git: agentGit } : {}) }) : undefined;
       if (orchestrator && runtime.id !== defaultRuntime.id) {
         orchestrator.attachTools?.(externalDesktopTools(toolBinding, shellPermissions(), abort.signal,
           await penguinShellFor(runtime.id, approve)));
@@ -4664,17 +4982,18 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   };
 
   let openingStreams = 0;
-  const openEventStream = async (request: IncomingMessage, response: ServerResponse, projectParam: string | null) => {
+  const openEventStream = async (request: IncomingMessage, response: ServerResponse, projectParam: string | null, sessionParam: string | null) => {
     // Count streams still being set up, so concurrent requests cannot pass the cap together.
     if (streams.size + openingStreams >= WATCH_LIMITS.maxStreams) {
       throw new WorkbenchError(429, "too_many_streams", "Too many workbench event streams are open.", { limit: WATCH_LIMITS.maxStreams });
     }
     openingStreams++;
-    try { await startEventStream(request, response, projectParam); }
+    try { await startEventStream(request, response, projectParam, sessionParam); }
     finally { openingStreams--; }
   };
-  const startEventStream = async (request: IncomingMessage, response: ServerResponse, projectParam: string | null) => {
-    const { projectId, selectedProjectId, scope, denyKey } = await workbenchContext(projectParam);
+  const startEventStream = async (request: IncomingMessage, response: ServerResponse, projectParam: string | null, sessionParam: string | null) => {
+    const { projectId, selectedProjectId, scope, denyKey, sessionId: chatId, worktree } = await workbenchContext(projectParam, false, sessionParam);
+    const sessionId = worktree ? chatId : undefined;
     const root = await realpath(scope.workspace).catch(() => {
       throw new WorkbenchError(404, "not_found", "The workspace folder no longer exists.");
     });
@@ -4708,7 +5027,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       streams.delete(stream);
       response.end();
     };
-    const stream: EventStream = { projectId, workspace: scope.workspace, activeProjectId: selectedProjectId, send, end };
+    const stream: EventStream = { projectId, workspace: scope.workspace, ...(sessionId ? { sessionId } : {}), activeProjectId: selectedProjectId, send, end };
     streams.add(stream);
     const unsubscribe = lease.watcher.subscribe((event) => {
       if (event.type === "closed") end(event.reason);
@@ -4770,8 +5089,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
    * servers, then stop proxied stdio MCP servers, side chats and the preview,
    * and close the HTTP server. Idempotent; never rejects.
    */
+  // Terminals end with the server, also when a test closes it without a shutdown.
+  server.once("close", () => terminals.closeAll());
   const shutdown = (timeoutMs = 10_000) => shuttingDown ??= (async () => {
     for (const stream of [...streams]) stream.end("shutdown");
+    terminals.closeAll();
     const bounded = <T>(work: Promise<T>, fallback: T) => Promise.race([work.catch(() => fallback),
       new Promise<T>((resolve) => { setTimeout(() => resolve(fallback), timeoutMs).unref?.(); })]);
     const [runsStopped] = await Promise.all([

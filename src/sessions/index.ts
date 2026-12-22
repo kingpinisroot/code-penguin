@@ -156,11 +156,38 @@ export interface SessionTokenUsage {
   availability: "available" | "unavailable";
 }
 
+/**
+ * A chat that works in its own Git worktree. `Session.workspace` is then the worktree folder; trust, preferences and
+ * configuration resolve through `projectWorkspace`.
+ */
+export interface SessionWorktree {
+  /** Absolute worktree folder; equals Session.workspace. */
+  path: string;
+  /** Local branch of the worktree. */
+  branch: string;
+  /** Branch or commit the worktree started from. */
+  base: string;
+  /** The project folder the worktree belongs to. */
+  projectWorkspace: string;
+  createdAt: string;
+}
+
+/** A stored worktree record, or undefined when the header holds none or a malformed one. */
+export function sessionWorktree(value: unknown): SessionWorktree | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const { path: folder, branch, base, projectWorkspace, createdAt } = value;
+  if ([folder, branch, base, projectWorkspace, createdAt].some((item) => typeof item !== "string" || !item || item.length > 4096)) return undefined;
+  if (!path.isAbsolute(folder as string) || !path.isAbsolute(projectWorkspace as string)) return undefined;
+  return { path: folder as string, branch: branch as string, base: base as string, projectWorkspace: projectWorkspace as string,
+    createdAt: createdAt as string };
+}
+
 export interface SessionMeta {
   id: string;
   createdAt: string;
   updatedAt: string;
   workspace: string;
+  worktree?: SessionWorktree;
   projectId?: string;
   model: string;
   title?: string;
@@ -209,6 +236,7 @@ export interface Session {
   createdAt: string;
   updatedAt: string;
   workspace: string;
+  worktree?: SessionWorktree;
   projectId?: string;
   parentSessionId?: string;
   branchType?: "fork" | "edit" | "regenerate";
@@ -950,8 +978,9 @@ export async function createSessionBranch(options: CreateSessionBranchOptions): 
         : !Number.isInteger(branchFromEventIndex) || branchFromEventIndex < 0 || branchFromEventIndex >= sourceEvents.length)) {
     throw new Error("Invalid session branch position.");
   }
+  // A branch never shares the source's worktree: it starts in the project folder.
   const branch = await createSession({
-    workspace: source.workspace,
+    workspace: source.worktree?.projectWorkspace ?? source.workspace,
     model: source.model,
     penguinHome,
     title: title ?? `${source.title || "Conversation"} (${branchType})`.slice(0, 100),
@@ -985,6 +1014,22 @@ export async function updateSessionAttachments(
   await exclusively(file, async () => {
     await patchSessionHeader(file, (meta) => redactEvent({ ...meta, attachments } as unknown as SessionEvent));
     session.attachments = [...attachments];
+  });
+}
+
+/** Move a chat into its worktree, or back to the project folder when `worktree` is undefined. */
+/** Record or clear a chat's worktree; cleared, the chat runs in `projectWorkspace` (the project's current folder). */
+export async function setSessionWorktree(session: Session, worktree: SessionWorktree | undefined, projectWorkspace?: string): Promise<void> {
+  const file = session.filePath;
+  const workspace = worktree?.path ?? projectWorkspace ?? session.worktree?.projectWorkspace ?? session.workspace;
+  await exclusively(file, async () => {
+    await patchSessionHeader(file, (meta) => {
+      const { worktree: _previous, ...rest } = meta as Record<string, unknown>;
+      return { ...rest, workspace, ...(worktree ? { worktree } : {}), updatedAt: nowIso() } as typeof meta;
+    });
+    session.workspace = workspace;
+    if (worktree) session.worktree = worktree;
+    else delete session.worktree;
   });
 }
 
@@ -1294,6 +1339,7 @@ export async function loadSession(options: LoadSessionOptions): Promise<Session>
     createdAt: String(meta.createdAt ?? ""),
     updatedAt: String(meta.updatedAt ?? ""),
     workspace: resolvedWorkspace,
+    ...(sessionWorktree(meta.worktree) ? { worktree: sessionWorktree(meta.worktree) } : {}),
     projectId: typeof meta.projectId === "string"
       ? String(meta.projectId)
       : undefined,
@@ -1345,7 +1391,9 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
     try {
       const { header: meta } = await readSessionHeader(file);
       const id = name.slice(0, -".jsonl".length);
-      if (workspace && (meta as Record<string, unknown>).workspace !== workspace) {
+      const worktree = sessionWorktree((meta as Record<string, unknown>).worktree);
+      // A worktree chat belongs to its project folder too.
+      if (workspace && (meta as Record<string, unknown>).workspace !== workspace && worktree?.projectWorkspace !== workspace) {
         continue;
       }
       const metaWorkspace = String((meta as Record<string, unknown>).workspace ?? "");
@@ -1359,6 +1407,7 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
         createdAt: String(meta.createdAt ?? ""),
         updatedAt: String(meta.updatedAt ?? ""),
         workspace: String((meta as Record<string, unknown>).workspace ?? ""),
+        ...(worktree ? { worktree } : {}),
         projectId: metaProjectId,
         parentSessionId: typeof meta.parentSessionId === "string" ? meta.parentSessionId : undefined,
         branchType: ["fork", "edit", "regenerate"].includes(String(meta.branchType))

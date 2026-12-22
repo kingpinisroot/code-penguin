@@ -151,20 +151,21 @@ export function mountActivityPanel(options) {
   const tab = $("tab-details");
   let entries = 0;
   function markRead() {
+    toggle.classList.remove("has-updates");
     tab.classList.remove("has-updates");
     tab.removeAttribute("aria-description");
   }
   function layout() {
     const count = (current?.agents.size ?? 0) + (current?.sources.size ?? 0) + Number(!changes.node.hidden);
-    if (count > entries && panel.hidden) {
+    if (count > entries && panel.closest("[hidden]")) {
+      toggle.classList.add("has-updates");
       tab.classList.add("has-updates");
       tab.setAttribute("aria-description", "New chat details");
     } else if (!count) markRead();
     entries = count;
-    toggle.hidden = !panel.querySelector(".panel-section:not([hidden])");
-    empty.hidden = !toggle.hidden;
+    $("details-count").textContent = count || "";
+    empty.hidden = Boolean(panel.querySelector(".panel-section:not([hidden])"));
   }
-  toggle.onclick = () => panel.hidden ? reveal("details") : closeDetails();
   $("activity-close").onclick = closeDetails;
 
   function section(symbol, title, tab) {
@@ -219,6 +220,7 @@ export function mountActivityPanel(options) {
     try {
       const status = await request("/api/git/status?" + new URLSearchParams({ projectId: id }));
       if (check !== generation) return;
+      options.repositoryChanged?.(id, status.repository);
       changes.node.hidden = !status.repository || !status.files.length;
       if (!changes.node.hidden) {
         repo.textContent = status.repoName || project.name || project.workspace;

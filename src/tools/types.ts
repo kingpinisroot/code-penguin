@@ -4,6 +4,11 @@ export interface ToolSpec {
   name: string;
   description: string;
   inputSchema: object;
+  /**
+   * "always": every call asks the user, whatever the approval mode (Full Access included) or allow rules,
+   * and the answer is never remembered. Deny rules still deny. For consequential actions such as a push.
+   */
+  approval?: "always";
 }
 
 /** The project whose saved conversations conversationSearch may read. */
