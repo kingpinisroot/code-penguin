@@ -1,22 +1,75 @@
-const phrases = {
+/// <reference lib="es2023.array" />
+import type { SubagentDisplay, ToolDisplay } from "../core/tool-display.js";
+import type { ToolSource } from "../core/tool-sources.js";
+
+type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
+type CreateIcon = (name: string) => SVGElement;
+type FormatDuration = (ms: number | undefined) => string;
+
+type TranscriptEntry =
+  | { kind: "task" | "assistant"; text: string }
+  | { kind: "tool"; toolCallId: string; name: string; display: ToolDisplay };
+
+/** A subagent as the renderer tracks it: the saved record plus what live events add. */
+export interface HelperAgent extends Partial<Omit<SubagentDisplay, "id" | "status">> {
+  id: string;
+  /** The saved states, and "running" while live. */
+  status: string;
+  /** The phase while `status` is "running". */
+  state?: string;
+  activity?: string;
+  lastActivityAt?: number;
+  turnId?: string;
+  parentToolCallId?: string;
+  startedAt?: string | number;
+  finishedAt?: string | number;
+  providerLabel?: string;
+  hasTranscript?: boolean;
+  canStop?: boolean;
+  toolRevision?: number;
+  truncated?: boolean;
+  errorTruncated?: boolean;
+  entries?: TranscriptEntry[];
+}
+
+/** The fields of all live events that change a conversation's activity. */
+interface ActivityEvent extends Partial<HelperAgent> {
+  prompt?: string;
+  success?: boolean;
+  text?: string;
+  event?: { type: string; data: { id: string; name: string; display?: ToolDisplay } };
+  display?: Pick<ToolDisplay, "sources">;
+}
+
+interface SavedActivity {
+  sources?: ToolSource[];
+  subagents?: HelperAgent[];
+  truncated?: { sources?: boolean; subagents?: boolean };
+  limits?: { sources?: number };
+}
+
+interface HelperOutcome { id: string; status?: string; summary?: string; error?: string }
+type DiffLine = [mark: " " | "-" | "+", text: string];
+
+const phrases: Record<string, string> = {
   command: "Ran commands", read: "Read files", search: "Searched files", edit: "Edited files",
   web: "Searched the web", browser: "Used the browser", agent: "Ran helpers", memory: "Used memory",
   mcp: "Used tools", other: "Used tools",
 };
 
-export const activityIcons = {
+export const activityIcons: Record<string, string> = {
   command: "terminal", read: "file", search: "search", edit: "edit", web: "globe", browser: "globe",
   mcp: "mcp", agent: "reason", memory: "memory", other: "plugin",
 };
 
-export function activityTitle(categories) {
-  return [...new Set(categories.map(category => phrases[category] ?? phrases.other))]
+export function activityTitle(categories: Array<string | undefined>) {
+  return [...new Set(categories.map(category => phrases[category!] ?? phrases.other))]
     .map((phrase, index) => index ? phrase.toLowerCase() : phrase).join(", ");
 }
 
 // Keep the original display state (including approval and timeout labels)
 // separate from the five lifecycle states shared by all runtimes.
-export function toolLifecycle(state) {
+export function toolLifecycle(state: string) {
   if (/queued|pending|waiting/.test(state)) return "pending";
   if (/running|started|progress/.test(state)) return "running";
   if (/stopped|cancel|interrupt/.test(state)) return "cancelled";
@@ -28,7 +81,7 @@ export function toolLifecycle(state) {
 // In particular, OSC hyperlinks never become clickable or inject markup.
 const controls = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 // Progress bars repaint one line with carriage returns. Keep the last state.
-export function repainted(text) {
+export function repainted(text: string) {
   if (!text.includes("\r")) return text;
   return text.split("\n").map(line => {
     let end = line.length;
@@ -36,11 +89,11 @@ export function repainted(text) {
     return line.slice(end ? line.lastIndexOf("\r", end - 1) + 1 : 0, end);
   }).join("\n");
 }
-export function ansiOutput(source, el) {
+export function ansiOutput(source: string, el: CreateElement) {
   const text = repainted(source);
   const pre = el("pre", undefined, "tool-result");
   let bold = false, color = "", start = 0, count = 0;
-  function write(value) {
+  function write(value: string) {
     if (!value) return;
     if (bold || color) pre.append(el("span", value, [bold && "ansi-bold", color].filter(Boolean).join(" ")));
     else pre.append(value);
@@ -67,8 +120,8 @@ export function ansiOutput(source, el) {
 
 // "1.5s", "0.75 s" or "1m 2s".
 const timeSpan = "(?:[\\d.]+[ \\t]*(?:ms|[hms])(?![a-z])[ \\t]*)+";
-const timeUnits = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
-function milliseconds(span) {
+const timeUnits: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+function milliseconds(span: string | undefined) {
   if (!span) return;
   return [...span.matchAll(/([\d.]+)\s*(ms|[hms])/gi)]
     .reduce((total, [, value, unit]) => total + Number(value) * timeUnits[unit.toLowerCase()], 0);
@@ -76,19 +129,19 @@ function milliseconds(span) {
 
 // Match runner totals, never individual test names or suite counts. Covers
 // node:test, Vitest, Jest, pytest, cargo, Bun, Mocha and Playwright.
-export function testSummary(output) {
+export function testSummary(output: string) {
   const text = repainted(output).replace(controls, "");
-  const result = (passed, failed, skipped, duration) => ({
+  const result = (passed?: string | number, failed?: string | number, skipped?: string | number, duration?: string) => ({
     passed: Number(passed ?? 0), failed: Number(failed ?? 0),
     ...(Number(skipped) ? { skipped: Number(skipped) } : {}),
     durationMs: milliseconds(duration),
   });
-  const line = (pattern, source = text) => source.match(pattern) ?? [];
-  const node = name => line(new RegExp("^(?:#|ℹ)\\s+" + name + "\\s+([\\d.]+)\\s*$", "m"))[1];
+  const line = (pattern: RegExp, source = text): Array<string | undefined> => source.match(pattern) ?? [];
+  const node = (name: string) => line(new RegExp("^(?:#|ℹ)\\s+" + name + "\\s+([\\d.]+)\\s*$", "m"))[1];
   if (node("pass") && node("fail")) return result(node("pass"), node("fail"), node("skipped"), node("duration_ms") && node("duration_ms") + "ms");
 
   const cargo = [...text.matchAll(/^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;(?:.*finished in ([\d.]+)s)?/gm)];
-  const sum = index => cargo.reduce((total, match) => total + Number(match[index] ?? 0), 0);
+  const sum = (index: number) => cargo.reduce((total, match) => total + Number(match[index] ?? 0), 0);
   // A crate without tests still prints a passing total.
   if (sum(1) || sum(2)) {
     return result(sum(1), sum(2), sum(3), cargo.some(match => match[4]) ? sum(4) + "s" : undefined);
@@ -97,11 +150,11 @@ export function testSummary(output) {
   const summary = text.match(/^\s*Tests:?\s+([^\n]*(?:passed|failed)[^\n]*)$/im)
     ?? text.match(/^=*\s*((?:\d+ (?:failed|passed|skipped|warnings?|deselected|errors?|xfailed|xpassed)(?:, )?)+) in [\d.]+s\b/m);
   const totals = summary?.[1];
-  const count = name => totals?.match(new RegExp("(\\d+)\\s+" + name + "\\b", "i"))?.[1];
+  const count = (name: string) => totals?.match(new RegExp("(\\d+)\\s+" + name + "\\b", "i"))?.[1];
   if (count("passed") || count("failed")) {
     // Vitest and Jest print the time below the totals, pytest in the same line.
-    const duration = line(new RegExp("^\\s*(?:Duration|Time:)\\s+(" + timeSpan + ")", "im"), text.slice(summary.index))[1]
-      ?? line(new RegExp("\\bin (" + timeSpan + ")", "i"), summary[0])[1];
+    const duration = line(new RegExp("^\\s*(?:Duration|Time:)\\s+(" + timeSpan + ")", "im"), text.slice(summary!.index))[1]
+      ?? line(new RegExp("\\bin (" + timeSpan + ")", "i"), summary![0])[1];
     return result(count("passed"), count("failed"), count("skipped"), duration);
   }
 
@@ -116,15 +169,15 @@ export function testSummary(output) {
   }
 }
 
-export function formatDuration(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return "";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${Math.floor(ms / 1000)} s`;
-  return `${Math.floor(ms / 60_000)}m ${Math.floor((ms % 60_000) / 1000)}s`;
+export function formatDuration(ms: number | undefined) {
+  if (!Number.isFinite(ms) || ms! < 0) return "";
+  if (ms! < 1000) return `${Math.round(ms!)} ms`;
+  if (ms! < 60_000) return `${Math.floor(ms! / 1000)} s`;
+  return `${Math.floor(ms! / 60_000)}m ${Math.floor((ms! % 60_000) / 1000)}s`;
 }
 
 // Displays describe a call in the past tense, also while it still runs.
-const present = {
+const present: Record<string, string> = {
   Applied: "Applying", Called: "Calling", Checked: "Checking", Clicked: "Clicking", Created: "Creating",
   Delegated: "Delegating", Edited: "Editing", Fetched: "Fetching", Filled: "Filling", Found: "Finding", Listed: "Listing",
   Loaded: "Loading", Navigated: "Navigating", Opened: "Opening", Previewed: "Previewing", Proposed: "Proposing", Ran: "Running",
@@ -132,39 +185,39 @@ const present = {
   Used: "Using", Waited: "Waiting", Went: "Going", Wrote: "Writing",
 };
 const ongoing = new Set(Object.values(present));
-export function presentTense(label) {
+export function presentTense(label: string) {
   const verb = label.split(" ", 1)[0];
   return present[verb] ? present[verb] + label.slice(verb.length) : label;
 }
-function currentAction(row) {
-  if (row.dataset.state.startsWith("waiting")) return "Waiting for approval";
-  const label = presentTense(row.querySelector(".tool-label").textContent.replace(/\s+/g, " ").trim());
+function currentAction(row: HTMLElement) {
+  if (row.dataset.state!.startsWith("waiting")) return "Waiting for approval";
+  const label = presentTense(row.querySelector(".tool-label")!.textContent!.replace(/\s+/g, " ").trim());
   return ongoing.has(label.split(" ", 1)[0]) ? label : "Running " + label;
 }
 
 // One disclosure holds the reasoning and tool calls between two visible
 // responses. Plugin markers, approvals and a response without text do not end it.
-export function openActivity(block, el, icon, before) {
+export function openActivity(block: Element, el: CreateElement, icon: CreateIcon, before?: Element | null) {
   let last = before ? before.previousElementSibling : block.lastElementChild;
   while (last?.matches(".plugin-inclusions, .document-cards, #approval, .assistant-response.pending:not(.answering)")) last = last.previousElementSibling;
-  if (last?.classList.contains("tool-group")) return last;
+  if (last?.classList.contains("tool-group")) return last as HTMLDetailsElement;
   const group = el("details", undefined, "tool-group");
   const heading = el("summary");
   heading.append(icon("right"), el("span", undefined, "activity-title"), el("small", undefined, "activity-elapsed"),
     el("small", undefined, "activity-count"), el("small", undefined, "activity-failed"), el("small", undefined, "activity-stopped"));
-  heading.querySelector(".activity-elapsed").setAttribute("aria-hidden", "true");
+  heading.querySelector(".activity-elapsed")!.setAttribute("aria-hidden", "true");
   group.append(heading);
   if (last) last.after(group);
   else block.prepend(group);
-  group.parentElement.classList.add("has-activity");
+  group.parentElement!.classList.add("has-activity");
   return group;
 }
 
 // Keep each row and its listeners intact as queued calls acquire their display and finish.
-export function appendActivity(block, row, el, icon, open = false) {
+export function appendActivity(block: Element, row: HTMLElement & { open?: boolean }, el: CreateElement, icon: CreateIcon, open = false) {
   const group = openActivity(block, el, icon);
   // Verbose rows arrive open. Later rows never reopen a group the reader closed.
-  if (!group.querySelector(".tool-status")) group.open ||= open || row.open;
+  if (!group.querySelector(".tool-status")) group.open ||= (open || row.open) as boolean;
   group.append(row);
   refreshActivity(row, el, icon);
   return group;
@@ -172,7 +225,7 @@ export function appendActivity(block, row, el, icon, open = false) {
 
 // Documents stay reachable while the activity that wrote them is collapsed.
 // A turn shows each document once, at its latest change.
-export function placeDocument(row, id, card) {
+export function placeDocument(row: Element, id: string, card: HTMLElement) {
   const group = row.closest(".tool-group");
   if (!group) return;
   let last = group;
@@ -184,33 +237,33 @@ export function placeDocument(row, id, card) {
     last.after(list);
   }
   card.dataset.documentId = id;
-  const previous = [...(group.closest(".chat-turn") ?? list).querySelectorAll(".document-card")]
+  const previous = [...(group.closest(".chat-turn") ?? list).querySelectorAll<HTMLElement>(".document-card")]
     .find(item => item.dataset.documentId === id);
   if (previous?.parentElement === list) return previous.replaceWith(card);
   previous?.remove();
   list.append(card);
 }
 
-export function appendReasoning(group, details) {
+export function appendReasoning(group: HTMLDetailsElement, details: HTMLDetailsElement) {
   if (details.open && !group.querySelector(".reasoning")) group.open = true;
   group.append(details);
   renderActivity(group);
 }
 
-function renderActivity(group) {
+function renderActivity(group: HTMLElement) {
   // Older runtimes saved one text summary per run. That is not a tool call.
-  const rows = [...group.querySelectorAll(".tool-status:not([data-recorded])")];
+  const rows = [...group.querySelectorAll<HTMLElement>(".tool-status:not([data-recorded])")];
   const { startedAt, action } = group.dataset;
   const live = startedAt !== undefined;
   let active = 0, running = 0, failed = 0, stopped = 0;
-  let waiting, lastRunning;
+  let waiting: HTMLElement | undefined, lastRunning: HTMLElement | undefined;
   for (const row of rows) {
     const { lifecycle, state } = row.dataset;
     if (lifecycle === "error") failed++;
     if (lifecycle === "cancelled") stopped++;
     if (lifecycle === "running" || lifecycle === "pending") {
       active++;
-      if (state.startsWith("waiting")) waiting ??= row;
+      if (state!.startsWith("waiting")) waiting ??= row;
       if (lifecycle === "running") {
         running++;
         lastRunning = row;
@@ -218,20 +271,20 @@ function renderActivity(group) {
     }
   }
   const duration = group.dataset.untimed === undefined ? formatDuration(elapsedTime(group)) : "";
-  let title;
+  let title: string;
   if (live || active) {
     title = waiting ? currentAction(waiting) : running
-      ? currentAction(lastRunning) + (running > 1 ? " and " + (running - 1) + " more" : "")
+      ? currentAction(lastRunning!) + (running > 1 ? " and " + (running - 1) + " more" : "")
       : action || "Working…";
   } else if (duration) title = (rows.length ? "Worked for " : "Thought for ") + duration;
   else title = rows.length ? activityTitle(rows.map(row => row.dataset.category)) : "Reasoning";
-  const set = (part, text) => {
-    const node = group.firstElementChild.querySelector(".activity-" + part);
+  const set = (part: string, text: string) => {
+    const node = group.firstElementChild!.querySelector(".activity-" + part)!;
     if (node.textContent !== text) node.textContent = text;
   };
   set("title", title);
-  group.firstElementChild.title = title;
-  set("elapsed", live && duration && elapsedTime(group) >= 1000 ? " · " + duration : "");
+  (group.firstElementChild as HTMLElement).title = title;
+  set("elapsed", live && duration && elapsedTime(group)! >= 1000 ? " · " + duration : "");
   set("count", rows.length ? " · " + rows.length + (rows.length === 1 ? " tool call" : " tool calls") : "");
   set("failed", failed ? " · " + failed + " failed" : "");
   set("stopped", stopped ? " · " + stopped + " stopped" : "");
@@ -241,21 +294,21 @@ function renderActivity(group) {
 }
 
 // A live activity has a start, a settled one its measured time.
-export function startActivity(group, action, startedAt = Date.now() - (elapsedTime(group) ?? 0)) {
+export function startActivity(group: HTMLElement, action?: string, startedAt = Date.now() - (elapsedTime(group) ?? 0)) {
   delete group.dataset.closing;
   group.dataset.startedAt ??= String(startedAt);
   if (action) group.dataset.action = action;
   renderActivity(group);
 }
 
-export function settleActivity(group) {
+export function settleActivity(group: HTMLElement | null | undefined) {
   if (!group || group.dataset.closing !== undefined) return;
   group.dataset.closing = "";
   closeActivity(group);
 }
 
 // A call can outlast the text that follows it. The last one stops the timer.
-function closeActivity(group) {
+function closeActivity(group: HTMLElement) {
   if (group.childElementCount === 1) {
     const block = group.parentElement;
     group.remove();
@@ -264,7 +317,7 @@ function closeActivity(group) {
   }
   if (group.dataset.startedAt !== undefined &&
       !group.querySelector('.tool-status:is([data-lifecycle="pending"], [data-lifecycle="running"])')) {
-    group.dataset.elapsedMs = elapsedTime(group);
+    group.dataset.elapsedMs = elapsedTime(group) as unknown as string;
     group.dataset.measured = "";
     delete group.dataset.startedAt;
   }
@@ -272,30 +325,30 @@ function closeActivity(group) {
 }
 
 // Saved messages only carry the time they were committed.
-export function addActivityTime(group, ms) {
-  if (Number.isFinite(ms) && ms >= 0) group.dataset.elapsedMs = Number(group.dataset.elapsedMs ?? 0) + ms;
+export function addActivityTime(group: HTMLElement, ms: number | undefined) {
+  if (Number.isFinite(ms) && ms! >= 0) group.dataset.elapsedMs = (Number(group.dataset.elapsedMs ?? 0) + ms!) as unknown as string;
   else group.dataset.untimed = "";
   renderActivity(group);
 }
 
-export function updateActivityTimers(root) {
+export function updateActivityTimers(root: ParentNode) {
   // Tool transitions already update the summary. A clock tick only changes elapsed time.
-  for (const group of root.querySelectorAll(".tool-group[data-started-at]")) {
+  for (const group of root.querySelectorAll<HTMLElement>(".tool-group[data-started-at]")) {
     const elapsed = elapsedTime(group);
-    const label = group.firstElementChild.querySelector(".activity-elapsed");
-    const text = group.dataset.untimed === undefined && elapsed >= 1000 ? " · " + formatDuration(elapsed) : "";
+    const label = group.firstElementChild!.querySelector(".activity-elapsed")!;
+    const text = group.dataset.untimed === undefined && elapsed! >= 1000 ? " · " + formatDuration(elapsed) : "";
     if (label.textContent !== text) label.textContent = text;
   }
 }
 
-const repeats = { command: "commands", mcp: "MCP calls", read: "file reads", search: "file searches", web: "web searches" };
+const repeats: Record<string, string> = { command: "commands", mcp: "MCP calls", read: "file reads", search: "file searches", web: "web searches" };
 
-export function refreshActivity(row, el, icon) {
-  const group = row.closest(".tool-group");
+export function refreshActivity(row: HTMLElement, el: CreateElement, icon: CreateIcon) {
+  const group = row.closest<HTMLElement>(".tool-group");
   if (!group) return;
   // Helpers stay visible when the surrounding tool history is collapsed.
   if (row.classList.contains("helper-worker")) {
-    let last = group;
+    let last: Element = group;
     while (last.nextElementSibling?.matches(".helper-worker")) last = last.nextElementSibling;
     last.after(row);
   }
@@ -307,14 +360,14 @@ export function refreshActivity(row, el, icon) {
 
   // Only fold completed runs. Never bury a pending approval or failure.
   if (row.dataset.state !== "completed" || row.parentElement !== group) return;
-  const kind = row.dataset.repeat;
+  const kind = row.dataset.repeat!;
   if (!repeats[kind]) return;
-  const similar = item => item?.dataset.repeat === kind && item.dataset.state === "completed";
+  const similar = (item: Element | null): item is HTMLElement => (item as HTMLElement | null)?.dataset.repeat === kind && (item as HTMLElement).dataset.state === "completed";
   let first = row;
   while (similar(first.previousElementSibling)) first = first.previousElementSibling;
-  const run = [];
-  for (let item = first; similar(item); item = item.nextElementSibling) run.push(item);
-  let batch = first.previousElementSibling;
+  const run: HTMLElement[] = [];
+  for (let item: Element | null = first; similar(item); item = item.nextElementSibling) run.push(item);
+  let batch = first.previousElementSibling as HTMLDetailsElement | null;
   if (!batch?.classList.contains("tool-batch") || batch.dataset.repeat !== kind) {
     if (run.length < 5) return;
     batch = el("details", undefined, "tool-batch");
@@ -324,37 +377,37 @@ export function refreshActivity(row, el, icon) {
     batch.append(summary);
     first.before(batch);
   }
-  const focus = run.find(item => item.matches(":focus-within"))?.querySelector(":focus");
-  if (focus || run.some(item => item.open)) batch.open = true;
+  const focus = run.find(item => item.matches(":focus-within"))?.querySelector<HTMLElement>(":focus");
+  if (focus || run.some(item => (item as HTMLDetailsElement).open)) batch.open = true;
   batch.append(...run);
-  batch.querySelector("summary span").textContent = (batch.childElementCount - 1) + " " + repeats[kind];
+  batch.querySelector("summary span")!.textContent = (batch.childElementCount - 1) + " " + repeats[kind];
   focus?.focus({ preventScroll: true });
 }
 
 // A running timer has a start, a paused one (waiting for approval) its time so far.
-export function elapsedTime(timer) {
+export function elapsedTime(timer: HTMLElement) {
   const { startedAt, elapsedMs } = timer.dataset;
   return startedAt ? Date.now() - Number(startedAt) : elapsedMs ? Number(elapsedMs) : undefined;
 }
 
 // A final session fetch rebuilds the transcript. Scope keys to turns since
 // runtime item IDs can repeat in later runs.
-export function activityDisclosures(root) {
-  const entries = function* () {
-    const positions = new Map();
-    for (const node of root.querySelectorAll(".tool-group, .tool-batch, .tool-status, .helper-worker, .turn-summary, .helper-collapsible[data-collapse-key], .helper-delivery")) {
+export function activityDisclosures(root: ParentNode) {
+  const entries = function* (): Generator<[key: string, node: HTMLDetailsElement]> {
+    const positions = new Map<string | undefined, number>();
+    for (const node of root.querySelectorAll<HTMLDetailsElement>(".tool-group, .tool-batch, .tool-status, .helper-worker, .turn-summary, .helper-collapsible[data-collapse-key], .helper-delivery")) {
       if (node.classList.contains("turn-summary")) {
-        yield [JSON.stringify([node.closest(".chat-turn").dataset.turnId, "turn-summary"]), node];
+        yield [JSON.stringify([node.closest<HTMLElement>(".chat-turn")!.dataset.turnId, "turn-summary"]), node];
         continue;
       }
       if (node.dataset.collapseKey) {
-        const turnId = node.closest(".chat-turn")?.dataset.turnId ?? "";
-        const callId = node.closest("[data-call-id]")?.dataset.callId ?? "";
+        const turnId = node.closest<HTMLElement>(".chat-turn")?.dataset.turnId ?? "";
+        const callId = node.closest<HTMLElement>("[data-call-id]")?.dataset.callId ?? "";
         yield [JSON.stringify([turnId, callId, "helper", node.dataset.collapseKey]), node];
         continue;
       }
-      const turnId = node.closest(".chat-turn")?.dataset.turnId;
-      const id = node.dataset.callId || node.querySelector("[data-call-id]")?.dataset.callId;
+      const turnId = node.closest<HTMLElement>(".chat-turn")?.dataset.turnId;
+      const id = node.dataset.callId || node.querySelector<HTMLElement>("[data-call-id]")?.dataset.callId;
       if (id) yield [JSON.stringify([turnId, id, node.classList[0]]), node];
       if (!node.classList.contains("tool-group")) continue;
       // Reasoning has no call ID, so its activity is known by its place in the turn.
@@ -363,9 +416,10 @@ export function activityDisclosures(root) {
       if (!id) yield [JSON.stringify([turnId, "activity", position]), node];
     }
   };
-  const saved = new Map();
+  const saved = new Map<string, { open: boolean; measured?: string | false; elapsed?: string | false | null; spent?: number;
+    at: number; focused: boolean }>();
   for (const [key, node] of entries()) {
-    const timer = node.classList.contains("tool-status") && node.querySelector(".tool-elapsed");
+    const timer = node.classList.contains("tool-status") && node.querySelector<HTMLElement>(".tool-elapsed");
     saved.set(key, { open: node.open, measured: node.dataset.measured !== undefined && node.dataset.elapsedMs, elapsed: timer && timer.textContent, spent: timer ? elapsedTime(timer) : undefined,
       at: Date.now(), focused: node.firstElementChild === document.activeElement });
   }
@@ -380,19 +434,19 @@ export function activityDisclosures(root) {
         delete node.dataset.untimed;
         renderActivity(node);
       }
-      const elapsed = previous.elapsed && node.querySelector(".tool-elapsed");
+      const elapsed = previous.elapsed && node.querySelector<HTMLElement>(".tool-elapsed");
       const { lifecycle } = node.dataset;
-      const active = elapsed && previous.spent !== undefined && ["pending", "running"].includes(lifecycle);
+      const active = elapsed && previous.spent !== undefined && ["pending", "running"].includes(lifecycle!);
       // A rebuilt row of an active call would count from zero again.
-      if (active && lifecycle === "running") elapsed.dataset.startedAt = previous.at - previous.spent;
-      else if (active) elapsed.dataset.elapsedMs = previous.spent;
-      if (elapsed && (active || !elapsed.textContent)) elapsed.textContent = previous.elapsed;
-      if (previous.focused) node.firstElementChild.focus({ preventScroll: true });
+      if (active && lifecycle === "running") elapsed.dataset.startedAt = (previous.at - previous.spent!) as unknown as string;
+      else if (active) elapsed.dataset.elapsedMs = previous.spent as unknown as string;
+      if (elapsed && (active || !elapsed.textContent)) elapsed.textContent = previous.elapsed as string;
+      if (previous.focused) (node.firstElementChild as HTMLElement).focus({ preventScroll: true });
     }
   };
 }
 
-export function sourceLink(el, source) {
+export function sourceLink(el: CreateElement, source: { url: string; title?: string; host?: string }) {
   const link = el("a", undefined, "activity-source");
   link.append(el("strong", source.title || source.host), el("span", source.url));
   if (/^https?:\/\//i.test(source.url)) {
@@ -405,26 +459,26 @@ export function sourceLink(el, source) {
 
 // What a working subagent does. The saved states (completed, failed, stopped)
 // stay in `status`; while that is "running", `state` tells the difference.
-const helperStates = { queued: "queued", running: "working", waiting_approval: "waiting for approval", stopping: "stopping" };
-export const helperState = agent => agent.status === "running" ? helperStates[agent.state] ?? "working" : agent.status;
+const helperStates: Record<string, string> = { queued: "queued", running: "working", waiting_approval: "waiting for approval", stopping: "stopping" };
+export const helperState = (agent: HelperAgent) => agent.status === "running" ? helperStates[agent.state!] ?? "working" : agent.status;
 
-export function ago(ms) {
+export function ago(ms: number) {
   const seconds = Math.floor(ms / 1000);
   return !(seconds >= 2) ? "just now" : seconds < 60 ? seconds + "s ago" : Math.floor(seconds / 60) + "m ago";
 }
 
 /** "grep · 12s ago": the tool or phase, and when the subagent last did anything. Waiting states need neither. */
-export function helperActivity(agent, now) {
+export function helperActivity(agent: HelperAgent, now: number) {
   if (agent.status !== "running" || (agent.state ?? "running") !== "running") return "";
   const activity = agent.activity?.startsWith("mcp__") ? agent.activity.slice(5).replace("__", " / ") : agent.activity;
-  return [activity, Number.isFinite(agent.lastActivityAt) && ago(now - agent.lastActivityAt)].filter(Boolean).join(" · ");
+  return [activity, Number.isFinite(agent.lastActivityAt) && ago(now - agent.lastActivityAt!)].filter(Boolean).join(" · ");
 }
 
 /** One line for all working subagents. A waiting approval comes first, then whoever moved last. */
-export function helperStatus(agents, now) {
+export function helperStatus(agents: HelperAgent[], now: number) {
   const active = agents.filter(agent => agent.status === "running");
   if (!active.length) return "";
-  const rank = { waiting_approval: 3, running: 2, stopping: 1, queued: 0 };
+  const rank: Record<string, number> = { waiting_approval: 3, running: 2, stopping: 1, queued: 0 };
   const lead = active.reduce((best, agent) => {
     const order = rank[agent.state ?? "running"] - rank[best.state ?? "running"];
     return order > 0 || (!order && (agent.lastActivityAt ?? 0) > (best.lastActivityAt ?? 0)) ? agent : best;
@@ -433,7 +487,7 @@ export function helperStatus(agents, now) {
   return [(same > 1 ? same + " subagents " : "Subagent ") + helperState(lead), helperActivity(lead, now)].filter(Boolean).join(" · ");
 }
 
-export function helperTarget(el, agent) {
+export function helperTarget(el: CreateElement, agent: HelperAgent) {
   const host = agent.providerLabel || (agent.runtime === "penguin" && agent.provider) ||
     agent.runtimeLabel || agent.provider || agent.runtime;
   // Keep the model ID intact, including any provider namespace used for routing.
@@ -444,13 +498,13 @@ export function helperTarget(el, agent) {
   return badge;
 }
 
-export function helperMetadata(el, agent, formatDuration, status) {
-  const metadata = [status, Number.isInteger(agent.turns) && agent.turns + (agent.turns === 1 ? " turn" : " turns"),
+export function helperMetadata(el: CreateElement, agent: HelperAgent, formatDuration: FormatDuration, status?: string) {
+  const metadata = [status, Number.isInteger(agent.turns) && agent.turns! + (agent.turns === 1 ? " turn" : " turns"),
     formatDuration(agent.durationMs), agent.toolsUsed?.join(", ")].filter(Boolean).join(" · ");
-  return [helperTarget(el, agent), metadata].filter(Boolean);
+  return [helperTarget(el, agent), metadata].filter(Boolean) as Array<HTMLElement | string>;
 }
 
-export function backgroundDelivery({ taskIds, outcomes = [] }, agents) {
+export function backgroundDelivery({ taskIds, outcomes = [] }: { taskIds: string[]; outcomes?: HelperOutcome[] }, agents: Map<string, HelperAgent>) {
   const count = taskIds.length;
   const label = `Code Penguin delivered ${count} helper result${count === 1 ? "" : "s"}`;
   const results = taskIds.map(id => {
@@ -463,16 +517,16 @@ export function backgroundDelivery({ taskIds, outcomes = [] }, agents) {
   return { label, results };
 }
 
-function collapsiblePreview(text) {
+function collapsiblePreview(text: string) {
   return text.replace(/\s+/g, " ").trim().slice(0, 100);
 }
 
-export function helperDetail(el, agent, formatDuration) {
+export function helperDetail(el: CreateElement, agent: HelperAgent, formatDuration: FormatDuration) {
   const body = el("div", undefined, "helper-detail");
   const meta = el("small", undefined, "helper-meta");
   meta.append(...helperMetadata(el, agent, formatDuration, agent.status));
   body.append(meta);
-  for (const [key, label] of [["task", "Task"], ["summary", "Result"], ["error", "Error"]]) {
+  for (const [key, label] of [["task", "Task"], ["summary", "Result"], ["error", "Error"]] as const) {
     const value = agent[key];
     if (!value || (key === "summary" && agent.summary === agent.error)) continue;
     const isLong = key !== "error" && (value.length > 400 || value.split("\n").length > 6);
@@ -489,18 +543,18 @@ export function helperDetail(el, agent, formatDuration) {
     } else {
       body.append(el("h3", label), el("p", value, key === "error" ? "danger" : undefined));
     }
-    if (agent[key + "Truncated"]) body.append(el("small", label + " shortened"));
+    if (agent[(key + "Truncated") as `${typeof key}Truncated`]) body.append(el("small", label + " shortened"));
   }
   return body;
 }
 
-export function conversationActivity(saved) {
+export function conversationActivity(saved?: SavedActivity) {
   const sources = new Map(saved?.sources?.map(source => [source.id, source]));
   const agents = new Map(saved?.subagents?.map(agent => [agent.id, agent]));
   const truncated = { ...saved?.truncated };
-  function receive(type, data, at) {
+  function receive(type: string, data: ActivityEvent, at?: number) {
     if (type === "agent_status") {
-      const agent = agents.get(data.id);
+      const agent = agents.get(data.id!);
       if (agent?.status !== "running") return false;
       if (Number.isFinite(at)) agent.lastActivityAt = at;
       // Nothing but the end follows a stop.
@@ -510,25 +564,25 @@ export function conversationActivity(saved) {
       return true;
     }
     if (type === "agent_delta" || type === "agent_event") {
-      const agent = agents.get(data.id);
+      const agent = agents.get(data.id!);
       if (agent?.status !== "running" || agent.turnId !== data.turnId) return false;
-      const entries = agent.entries;
+      const entries = agent.entries!;
       if (Number.isFinite(at)) agent.lastActivityAt = at;
       if (type === "agent_delta") {
         agent.activity = "writing";
         if (entries.at(-1)?.kind !== "assistant") entries.push({ kind: "assistant", text: "" });
-        const entry = entries.at(-1);
-        entry.text += data.text;
+        const entry = entries.at(-1) as Extract<TranscriptEntry, { text: string }>;
+        entry.text += data.text!;
         if (entry.text.length > 100000) {
           entry.text = entry.text.slice(-100000);
           agent.truncated = true;
         }
       } else {
-        const { type: kind, data: call } = data.event;
+        const { type: kind, data: call } = data.event!;
         if (["tool_start", "tool_end", "tool_error"].includes(kind)) agent.activity = kind === "tool_start" ? call.name : "thinking";
         if (!["tool_start", "tool_end", "tool_error"].includes(kind) || !call.display) return false;
-        agent.toolRevision++;
-        const row = entries.find(item => item.kind === "tool" && item.toolCallId === call.id);
+        agent.toolRevision!++;
+        const row = entries.find((item): item is Extract<TranscriptEntry, { kind: "tool" }> => item.kind === "tool" && item.toolCallId === call.id);
         if (row) row.display = call.display;
         else entries.push({ kind: "tool", toolCallId: call.id, name: call.name, display: call.display });
       }
@@ -540,14 +594,14 @@ export function conversationActivity(saved) {
     }
     if (type === "agent_started" || type === "agent_finished") {
       // Merge only display fields. Finishes may omit the target and task, or include raw output.
-      const { id } = data;
+      const { id } = data as { id: string };
       const starting = type === "agent_started";
-      const agent = starting ? { id, status: "running", state: data.status === "queued" ? "queued" : "running", canStop: data.canStop === true,
-        activity: data.status === "queued" ? undefined : "starting", lastActivityAt: at, toolRevision: 0 } : { ...agents.get(id), id };
+      const agent: HelperAgent = starting ? { id, status: "running", state: data.status === "queued" ? "queued" : "running", canStop: data.canStop === true,
+        activity: data.status === "queued" ? undefined : "starting", lastActivityAt: at, toolRevision: 0 } : { ...agents.get(id)!, id };
       for (const key of ["name", "turnId", "parentToolCallId", "startedAt", "finishedAt", "runtime", "runtimeLabel",
         "model", "provider", "providerLabel", "effort", "background", "delegated", "taskTruncated", "summary", "summaryTruncated",
-        "error", "turns", "toolsUsed", "durationMs", "hasTranscript"]) {
-        if (data[key] != null) agent[key] = data[key];
+        "error", "turns", "toolsUsed", "durationMs", "hasTranscript"] as const) {
+        if (data[key] != null) (agent as Partial<Record<typeof key, unknown>>)[key] = data[key];
       }
       const task = data.task ?? agent.task ?? data.prompt;
       if (task != null) {
@@ -556,7 +610,7 @@ export function conversationActivity(saved) {
       }
       if (starting) {
         agent.startedAt ??= at;
-        agent.entries = [{ kind: "task", text: agent.task }];
+        agent.entries = [{ kind: "task", text: agent.task! }];
       } else agent.status = data.status ?? (agent.error || data.success === false ? "failed" : "completed");
       agents.set(id, agent);
       return true;
@@ -575,11 +629,11 @@ export function conversationActivity(saved) {
 
 // A bounded line diff. For very long answers show the changed middle as a
 // replacement instead of allocating a quadratic table in the renderer.
-export function responseDiff(before, after) {
+export function responseDiff(before: string, after: string) {
   if (before === after) return [];
   const left = before.split("\n");
   const right = after.split("\n");
-  const lines = [];
+  const lines: DiffLine[] = [];
   let i = 0, j = 0, m = left.length, n = right.length;
   while (i < m && j < n && left[i] === right[j]) {
     lines.push([" ", left[i++]]);

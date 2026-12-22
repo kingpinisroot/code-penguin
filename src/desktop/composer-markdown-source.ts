@@ -1,3 +1,4 @@
+/// <reference lib="es2023.array" />
 // Live Markdown for the chat composer. The textarea keeps the Markdown source at
 // all times. This editor is a view of it: every edit turns the DOM into a list of
 // items, changes that list, writes Markdown, and patches only the nodes that differ.
@@ -8,23 +9,68 @@ const LINK = /\[((?:\\.|[^[\]\\])+)\]\((https?:\/\/[^\s()<>\uFFFC]+(?:\([^\s()<>
 const BARE_URL = /https?:\/\/[^\s<>*~`()[\]\uFFFC]+/iy;
 const MAX_NESTING = 6;
 
-const isSpace = char => char === undefined || /\s/.test(char);
-const isPunctuation = char => char !== undefined && char !== CHIP && PUNCTUATION.test(char);
-const isWord = char => char !== undefined && char !== CHIP && /[\p{L}\p{N}_]/u.test(char);
-export const indentWidth = indent => indent.replaceAll("\t", "    ").length;
+/** The composer keeps more on a token. This module only needs its text and place. */
+export interface ChipToken { text: string; at: number }
+export interface Chip { token: ChipToken; node?: Node }
 
-function safeUrl(value) {
+/** The block format of a line, as its Markdown marker says. */
+export type LineFormat = { raw?: boolean } & (
+  | { type: "P" | "HR" | "QUOTE" }
+  | { type: "H"; level: number }
+  | { type: "LI"; ordered: true; indent: string; number: number; delimiter: string }
+  | { type: "LI"; ordered: false; indent: string; number?: undefined; delimiter?: undefined }
+  | { type: "PRE"; fence: string; info: string });
+type ParsedLine = LineFormat & { prefix: number };
+export type SourceLine = ParsedLine & { text: string; start: number; end: number; lead: number };
+
+interface TextNode { text: string; chip?: undefined; tag?: undefined; data?: undefined }
+interface ChipNode { chip: Chip; text?: undefined; tag?: undefined; data?: undefined }
+interface ElementData {
+  open?: string;
+  close?: string;
+  href?: string;
+  indent?: string;
+  delimiter?: string;
+  start?: number;
+  fence?: string;
+  info?: string;
+}
+export interface ElementNode { tag: string; data: ElementData; kids: TreeNode[]; key?: string; text?: undefined; chip?: undefined }
+export type TreeNode = TextNode | ChipNode | ElementNode;
+
+/** One entry of the flat list that editing works on. See `isContent` for the kinds. */
+export interface EditorItem {
+  line?: LineFormat;
+  text?: string;
+  chip?: Chip;
+  open?: string;
+  close?: string;
+  code?: boolean;
+  /** The same object on both ends of a format. */
+  id?: object;
+  mark?: string;
+}
+
+interface Span { tag: string; open: string; close: string; href?: string; from: number; to: number }
+type TakeChip = () => Chip;
+
+const isSpace = (char: string | undefined) => char === undefined || /\s/.test(char);
+const isPunctuation = (char: string | undefined) => char !== undefined && char !== CHIP && PUNCTUATION.test(char);
+const isWord = (char: string | undefined) => char !== undefined && char !== CHIP && /[\p{L}\p{N}_]/u.test(char);
+export const indentWidth = (indent: string) => indent.replaceAll("\t", "    ").length;
+
+function safeUrl(value: string) {
   try { return ["http:", "https:"].includes(new URL(value).protocol); } catch { return false; }
 }
 
-function runLength(text, index) {
+function runLength(text: string, index: number) {
   let end = index;
   while (text[end] === text[index]) end++;
   return end - index;
 }
 
 /** The code span or link that starts at `index`, if there is one. */
-function atomAt(text, index, end, dead) {
+function atomAt(text: string, index: number, end: number, dead: Set<string>): Span | undefined {
   if (text[index] === "`") {
     const size = runLength(text, index);
     if (dead.has("`" + size)) return;
@@ -47,7 +93,7 @@ function atomAt(text, index, end, dead) {
   return { tag: "A", open: "[", close: "](" + match[2] + ")", href: match[2], from: index + 1, to: index + 1 + match[1].length };
 }
 
-function canOpen(text, index, size) {
+function canOpen(text: string, index: number, size: number) {
   const before = text[index - 1], after = text[index + size];
   if (isSpace(after) || before === "/") return false;
   if (isPunctuation(after) && !isSpace(before) && !isPunctuation(before)) return false;
@@ -56,14 +102,14 @@ function canOpen(text, index, size) {
   return text[index] !== "_" || !isWord(before);
 }
 
-function canClose(text, index, size) {
+function canClose(text: string, index: number, size: number) {
   const before = text[index - 1], after = text[index + size];
   if (isSpace(before) || after === "/") return false;
   if (isPunctuation(before) && !isSpace(after) && !isPunctuation(after)) return false;
   return text[index] !== "_" || !isWord(after);
 }
 
-function closingAt(text, mark, from, end, dead) {
+function closingAt(text: string, mark: string, from: number, end: number, dead: Set<string>): number | undefined {
   const char = mark[0];
   for (let at = from; at < end; at++) {
     if (text[at] === "\\") { at++; continue; }
@@ -86,7 +132,7 @@ function closingAt(text, mark, from, end, dead) {
   dead.add(mark);
 }
 
-function emphasisAt(text, index, end, dead) {
+function emphasisAt(text: string, index: number, end: number, dead: Set<string>): Span | undefined {
   const char = text[index];
   const size = runLength(text, index);
   if (size > 3 || (char === "~" && size !== 2) || !canOpen(text, index, size)) return;
@@ -100,9 +146,9 @@ function emphasisAt(text, index, end, dead) {
 }
 
 /** Inline Markdown as a tree. Anything outside the supported set stays literal text. */
-function parseInline(text, takeChip, from = 0, end = text.length, depth = 0, inLink = false) {
-  const nodes = [];
-  const dead = new Set();
+function parseInline(text: string, takeChip: TakeChip, from = 0, end = text.length, depth = 0, inLink = false): TreeNode[] {
+  const nodes: TreeNode[] = [];
+  const dead = new Set<string>();
   let literal = "";
   function flush() {
     if (literal) nodes.push({ text: literal });
@@ -148,21 +194,21 @@ function parseInline(text, takeChip, from = 0, end = text.length, depth = 0, inL
   return nodes;
 }
 
-function parsePlain(text, takeChip) {
-  return text.split(CHIP).flatMap((part, index) => [
+function parsePlain(text: string, takeChip: TakeChip): TreeNode[] {
+  return text.split(CHIP).flatMap((part, index): TreeNode[] => [
     ...(index ? [{ chip: takeChip() }] : []), ...(part ? [{ text: part }] : []),
   ]);
 }
 
 /** Markdown needs an empty line here, or the next line joins the block before it. */
-function needsBlankLine(previous, next) {
+function needsBlankLine(previous: LineFormat & { text: string }, next: LineFormat & { text: string }) {
   if (next.type === "P") return ["LI", "QUOTE"].includes(previous.type) && /^\S/.test(next.text);
   return previous.type === "P" && previous.text !== "" &&
     (next.type === "HR" || (next.type === "LI" && next.ordered && next.number !== 1));
 }
 
-function parseLine(row, previous, inList, last, edited) {
-  let match;
+function parseLine(row: string, previous: SourceLine | undefined, inList: boolean, last: boolean, edited: boolean): ParsedLine {
+  let match: RegExpExecArray | null;
   if (!last && !edited && /^ {0,3}([-*_])[ \t]*(?:\1[ \t]*){2,}$/.test(row)) return { type: "HR", prefix: row.length };
   if ((match = /^ {0,3}(#{1,6})[ \t]+/.exec(row))) return { type: "H", level: match[1].length, prefix: match[0].length };
   if ((match = /^([ \t]*)(?:[-*+]|(\d{1,9})([.)]))[ \t]+/.exec(row)) && (inList || indentWidth(match[1]) < 4)) {
@@ -185,17 +231,17 @@ function parseLine(row, previous, inList, last, edited) {
  * are offsets in that source. They come back as a line number and an offset into
  * the line's own content.
  */
-export function parseBlocks(source, chips = [], carets = []) {
-  const rows = [];
+export function parseBlocks(source: string, chips: Chip[] = [], carets: number[] = []) {
+  const rows: Array<{ text: string; start: number }> = [];
   let offset = 0;
   for (const text of source.split("\n")) {
     rows.push({ text, start: offset });
     offset += text.length + 1;
   }
-  const touches = row => carets.some(caret => caret >= row.start && caret <= row.start + row.text.length);
-  const lines = [];
+  const touches = (row: { text: string; start: number }) => carets.some(caret => caret >= row.start && caret <= row.start + row.text.length);
+  const lines: SourceLine[] = [];
   let chip = 0, inList = false;
-  function add(line, row, lead = 0) {
+  function add(line: ParsedLine & { text: string }, row: { text: string; start: number }, lead = 0) {
     lines.push({ ...line, start: row.start, lead, end: row.start + row.text.length });
     chip += line.text.split(CHIP).length - 1;
   }
@@ -244,11 +290,11 @@ export function parseBlocks(source, chips = [], carets = []) {
   return { lines: kept, points };
 }
 
-export function buildTree(lines, chips) {
+export function buildTree(lines: Array<LineFormat & { text: string }>, chips: Chip[]) {
   let used = 0;
   const takeChip = () => chips[used++];
-  const blocks = [];
-  let group;
+  const blocks: ElementNode[] = [];
+  let group: ElementNode | undefined;
   for (const line of lines) {
     const { type, text } = line;
     const kids = type === "PRE" || line.raw ? parsePlain(text, takeChip) : parseInline(text, takeChip);
@@ -261,10 +307,10 @@ export function buildTree(lines, chips) {
         group = { key, tag: ordered ? "OL" : "UL", data: { indent, delimiter, start: ordered ? number : undefined }, kids: [] };
         blocks.push(group);
       }
-      group.kids.push({ tag: "LI", data: {}, kids });
+      group!.kids.push({ tag: "LI", data: {}, kids });
     } else if (type === "QUOTE") {
       if (group?.key !== "QUOTE") blocks.push(group = { key: "QUOTE", tag: "BLOCKQUOTE", data: {}, kids: [] });
-      group.kids.push({ tag: "P", data: {}, kids });
+      group!.kids.push({ tag: "P", data: {}, kids });
     } else {
       group = undefined;
       blocks.push(type === "HR" ? { tag: "HR", data: {}, kids: [] }
@@ -276,17 +322,17 @@ export function buildTree(lines, chips) {
 }
 
 /** `rich`: formatting that plain text cannot show. `any` also counts fenced code. */
-export function formatsOf(source, chips = []) {
+export function formatsOf(source: string, chips: Chip[] = []) {
   if (!/[#*_~`>[\]-]|^\s*\d+[.)]/m.test(source)) return { rich: false, any: false };
   const { lines } = parseBlocks(source, chips);
-  const inline = nodes => nodes.some(node => node.data?.open);
+  const inline = (nodes: TreeNode[]) => nodes.some(node => node.data?.open);
   const rich = lines.some(line => !["P", "PRE"].includes(line.type) ||
-    (line.type === "P" && !line.raw && inline(parseInline(line.text, () => ({})))));
+    (line.type === "P" && !line.raw && inline(parseInline(line.text, () => ({}) as Chip))));
   return { rich, any: rich || lines.some(line => line.type === "PRE") };
 }
 
 /** Whether a paste is one code snippet, rather than prose or a Markdown document. */
-export function isCodePaste(text) {
+export function isCodePaste(text: string) {
   const rows = text.trim().split("\n");
   if (rows.length < 2 || text.trim().startsWith("```")) return false;
   const syntax = /^\s*(?:import |export |(?:async )?(?:def|function) |class |(?:const|let|var) |#include |#!|SELECT |CREATE TABLE |<\/?[a-z]+[ >]|[\[{]\s*$)|(?:[;{}]|=>)\s*$/i;
@@ -303,16 +349,16 @@ export function isCodePaste(text) {
 
 // Editing works on a flat list of items: { line }, { text }, { chip }, the pair
 // { open, id } and { close, id } around a format, and { mark } for the selection.
-export const isContent = item => item.text !== undefined || item.chip !== undefined;
-export const markAt = (items, name) => items.findIndex(item => item.mark === name);
-const lineBefore = (items, index) => items.findLastIndex((item, at) => at <= index && item.line);
-function lineAfter(items, index) {
+export const isContent = (item: EditorItem) => item.text !== undefined || item.chip !== undefined;
+export const markAt = (items: EditorItem[], name: string) => items.findIndex(item => item.mark === name);
+const lineBefore = (items: EditorItem[], index: number) => items.findLastIndex((item, at) => at <= index && item.line);
+function lineAfter(items: EditorItem[], index: number) {
   const next = items.findIndex((item, at) => at > index && item.line);
   return next < 0 ? items.length : next;
 }
 
 /** Drop empty formats, and move spaces at their edges outside, where Markdown allows them. */
-export function tidy(source) {
+export function tidy(source: EditorItem[]) {
   const items = source.filter(item => item.text !== "");
   for (let index = 0; index < items.length;) {
     const item = items[index];
@@ -328,7 +374,7 @@ export function tidy(source) {
     } else {
       const space = !item.code && neighbor?.text !== undefined && (step < 0 ? /\s+$/ : /^\s+/).exec(neighbor.text)?.[0];
       if (!space) { index++; continue; }
-      const rest = step < 0 ? neighbor.text.slice(0, -space.length) : neighbor.text.slice(space.length);
+      const rest = step < 0 ? neighbor.text!.slice(0, -space.length) : neighbor.text!.slice(space.length);
       const kept = rest ? [{ text: rest }] : [];
       if (step < 0) items.splice(near, index - near + 1, ...kept, item, { text: space }, ...items.slice(near + 1, index));
       else items.splice(index, near - index + 1, ...items.slice(index + 1, near), { text: space }, item, ...kept);
@@ -341,24 +387,24 @@ export function tidy(source) {
 }
 
 /** Canonical Markdown for the items, still folded, with the place of each line and mark. */
-export function toSource(items) {
-  const rows = [];
+export function toSource(items: EditorItem[]) {
+  const rows: Array<LineFormat & { items: EditorItem[]; text: string }> = [];
   for (const item of items) {
     if (item.line) rows.push({ ...item.line, items: [], text: "" });
     else {
-      rows.at(-1).items.push(item);
-      if (isContent(item)) rows.at(-1).text += item.text ?? CHIP;
+      rows.at(-1)!.items.push(item);
+      if (isContent(item)) rows.at(-1)!.text += item.text ?? CHIP;
     }
   }
   let source = "";
-  const chips = [], marks = {}, lines = [], counters = new Map();
+  const chips: Chip[] = [], marks: Record<string, number> = {}, lines: Array<{ start: number; end: number }> = [], counters = new Map<number, number>();
   rows.forEach((row, index) => {
     if (row.type === "LI") {
       const width = indentWidth(row.indent);
       for (const key of counters.keys()) if (key > width) counters.delete(key);
       if (!row.ordered) counters.delete(width);
       else {
-        if (counters.has(width)) row.number = counters.get(width) + 1;
+        if (counters.has(width)) row.number = counters.get(width)! + 1;
         counters.set(width, row.number);
       }
     } else if (/^\S/.test(row.text) || row.type !== "P") counters.clear();
@@ -385,7 +431,7 @@ export function toSource(items) {
 }
 
 /** Replace the text of every chip with one character, so that it is edited as a unit. */
-export function fold(text, tokens, positions = []) {
+export function fold(text: string, tokens: ChipToken[], positions: number[] = []) {
   let source = "", end = 0;
   const folded = positions.slice();
   for (const token of tokens) {
@@ -399,10 +445,10 @@ export function fold(text, tokens, positions = []) {
   return { source: source + text.slice(end).replaceAll(CHIP, " "), positions: folded };
 }
 
-export function unfold({ source, chips }, positions = []) {
+export function unfold({ source, chips }: { source: string; chips: Chip[] }, positions: number[] = []) {
   const parts = source.split(CHIP);
   let text = parts[0], at = parts[0].length;
-  const tokens = [];
+  const tokens: ChipToken[] = [];
   const unfolded = positions.slice();
   chips.forEach((chip, index) => {
     const { token } = chip;
@@ -415,7 +461,7 @@ export function unfold({ source, chips }, positions = []) {
 }
 
 /** Remove everything between the marks. Whole lines disappear, partial ones join. */
-export function removeSelection(items) {
+export function removeSelection(items: EditorItem[]) {
   const start = markAt(items, "start");
   let end = markAt(items, "end");
   // A triple click ends at the start of the next line without including it.
@@ -430,8 +476,8 @@ export function removeSelection(items) {
 }
 
 /** Formats that are open at `index`, outermost first. */
-function openFormats(items, index) {
-  const open = [];
+function openFormats(items: EditorItem[], index: number) {
+  const open: EditorItem[] = [];
   for (const item of items.slice(lineBefore(items, index), index)) {
     if (item.open) open.push(item);
     else if (item.close) {
@@ -441,12 +487,12 @@ function openFormats(items, index) {
   }
   return open;
 }
-const closing = open => open.map(({ id, open, close, code }) => ({ id, close: close ?? open, code })).reverse();
+const closing = (open: EditorItem[]): EditorItem[] => open.map(({ id, open, close, code }) => ({ id, close: close ?? open, code })).reverse();
 
-export function insertText(items, text) {
+export function insertText(items: EditorItem[], text: string) {
   let caret = markAt(items, "start");
   const at = lineBefore(items, caret);
-  const { type } = items[at].line;
+  const { type } = items[at].line!;
   if (type === "HR") {
     items.splice(caret, 0, { line: { type: "P" } }, { text });
     return items;
@@ -464,18 +510,18 @@ export function insertText(items, text) {
   return items;
 }
 
-export function insertNewline(items) {
+export function insertNewline(items: EditorItem[]) {
   const caret = markAt(items, "start");
   const at = lineBefore(items, caret);
-  const { line } = items[at];
+  const { line } = items[at] as { line: LineFormat };
   const until = lineAfter(items, caret);
-  const plain = { line: { type: "P" } };
+  const plain: EditorItem = { line: { type: "P" } };
   if (line.type === "HR") items.splice(caret, 0, plain);
   else if (line.type === "PRE") {
     const last = items.slice(at, caret).findLast(isContent);
     // A second empty line at the end leaves the code block.
     if (last?.text?.endsWith("\n") && !items.slice(caret, until).some(isContent)) {
-      last.text = last.text.slice(0, -1);
+      last.text = last.text!.slice(0, -1);
       items.splice(caret, 0, plain);
     } else items.splice(caret, 0, { text: "\n" });
   } else if (line.type !== "P" && line.type !== "H" && !items.slice(at, until).some(isContent)) items[at] = plain;
@@ -487,49 +533,49 @@ export function insertNewline(items) {
 }
 
 /** Backspace at the start of a line. Returns nothing when there is a character to delete. */
-export function mergeBackward(items) {
+export function mergeBackward(items: EditorItem[]) {
   const caret = markAt(items, "start");
   const at = lineBefore(items, caret);
   if (items.slice(at, caret).some(isContent)) return;
-  const { type } = items[at].line;
+  const { type } = items[at].line!;
   const empty = !items.slice(at, lineAfter(items, caret)).some(isContent);
   if (type !== "P" && (type !== "PRE" || empty)) items[at] = { line: { type: "P" } };
   else if (at > 0) {
     const above = lineBefore(items, at - 1);
     const blank = !items.slice(above, at).some(isContent);
-    if (items[above].line.type === "HR" || (type === "PRE" && blank)) items.splice(above, at - above);
+    if (items[above].line!.type === "HR" || (type === "PRE" && blank)) items.splice(above, at - above);
     else if (type !== "PRE") items.splice(at, 1);
   }
   return items;
 }
 
-export function mergeForward(items) {
+export function mergeForward(items: EditorItem[]) {
   const caret = markAt(items, "end");
   const next = lineAfter(items, caret);
   if (items.slice(caret, next).some(isContent)) return;
   if (next < items.length) {
     const own = lineBefore(items, caret);
-    if (items[own].line.type === "HR") items[own] = { line: { type: "P" } };
-    else if (items[next].line.type !== "PRE") items.splice(next, 1);
+    if (items[own].line!.type === "HR") items[own] = { line: { type: "P" } };
+    else if (items[next].line!.type !== "PRE") items.splice(next, 1);
   }
   return items;
 }
 
-export function removeCharacter(items, step) {
+export function removeCharacter(items: EditorItem[], step: number) {
   const from = markAt(items, step < 0 ? "start" : "end");
   let index = from + step;
   while (items[index] && !isContent(items[index])) index += step;
   const item = items[index];
   if (item?.chip) items.splice(index, 1);
   else if (item) {
-    const letters = [...new Intl.Segmenter().segment(item.text)].map(part => part.segment);
+    const letters = [...new Intl.Segmenter().segment(item.text!)].map(part => part.segment);
     letters.splice(step < 0 ? -1 : 0, 1);
     item.text = letters.join("");
   }
   return items;
 }
 
-export function toggleFormat(items, open) {
+export function toggleFormat(items: EditorItem[], open: string) {
   const start = markAt(items, "start"), end = markAt(items, "end");
   if (items.slice(start, end).some(item => item.line) || !items.slice(start, end).some(isContent)) return;
   const until = openFormats(items, end);
@@ -542,11 +588,11 @@ export function toggleFormat(items, open) {
 }
 
 /** The Markdown of the selected part, with complete formats and line markers. */
-export function selectedItems(items) {
+export function selectedItems(items: EditorItem[]) {
   const start = markAt(items, "start"), end = markAt(items, "end");
   const first = lineBefore(items, start);
   const keepsMarker = !items.slice(first, start).some(isContent) && end >= lineAfter(items, start) - 1;
-  return items.slice(first, lineAfter(items, end)).flatMap((item, index) => {
+  return items.slice(first, lineAfter(items, end)).flatMap((item, index): EditorItem[] => {
     const at = first + index;
     if (item.line) return at === first && !keepsMarker ? [{ line: { type: "P" } }] : at <= end ? [item] : [];
     return isContent(item) && (at < start || at > end) ? [] : [item];
