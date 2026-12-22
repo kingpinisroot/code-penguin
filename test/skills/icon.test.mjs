@@ -135,7 +135,7 @@ test("the catalog, slash commands and icon route show a discovered skill's icon 
   assert.match(entries["repo-skill"].iconUrl, /^\/api\/skills\/repo-skill\/icon\?v=[a-f0-9]{16}&projectId=project-1$/);
   assert.deepEqual([entries.plain.iconUrl, entries.hidden.iconUrl], [undefined, undefined], "initials stay for skills without an icon");
   // The renderer accepts exactly these URLs.
-  const source = await readFile(new URL("../../src/desktop/app.js", import.meta.url), "utf8");
+  const source = await readFile(new URL("../../src/desktop/app.ts", import.meta.url), "utf8");
   const pattern = new RegExp(/const pluginIconPattern = \/(.+)\/;/.exec(source)[1]);
   for (const url of [iconUrl, entries["repo-skill"].iconUrl, "/api/plugins/icon?id=kit&path=a.svg", "/api/plugins/claude-local/icon?key=a%40b"]) assert.match(url, pattern);
   for (const url of [`https://example.com${iconUrl}`, "/api/skills/../x/icon?v=1", "/api/skills/a/b/icon?v=1", "/api/skills/mine?v=1", `${iconUrl}#x`]) assert.doesNotMatch(url, pattern);
