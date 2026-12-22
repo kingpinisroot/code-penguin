@@ -25,6 +25,10 @@ Each section lists what changed in that release. Releases go up in steps of 0.0.
 - Fixes: a running background helper no longer shows as queued, `bash -c -- …` is checked like `bash -c …`, `/export` creates folders and never overwrites, MCP resources are cut at whole characters, and the terminal app no longer reloads the chat while an answer streams.
 - Models quick setup offers Claude Opus 5.6 and Claude Sonnet 5.6.
 - The README download link is a badge, and releases publish the Debian package automatically.
+- The chat composer formats headings, lists, quotes, rules, code blocks and inline Markdown as you type or paste, with a toggle back to raw Markdown.
+- Workbench browser tabs stay scoped to their project, return when you switch back, and idle tabs (the primary included) can be closed individually.
+- The subagent transcript dialog is centered with adaptive height, a blurred backdrop, model logos, task cards and a copy button per reply.
+- Fixes: error alerts dismiss automatically while pausing on hover, focus or background windows; code blocks chain vertical wheel scrolling immediately at their edges; the composer model picker stays clear of Steer and Stop; and Settings buttons under Usage & Limits no longer touch.
 
 ## 0.5.9
 
