@@ -1,9 +1,9 @@
 // Delegation targets of a run's orchestrator (see orchestrator.ts): argument
 // validation, the capability listing and the resolution of a delegate_task
 // call to one runtime, provider and model. Nothing here starts a delegate.
-import { AsyncLocalStorage } from "node:async_hooks";
 import { EXTERNAL_RUNTIME_IDS, type ExternalRuntimeId, type RuntimeId, type RuntimeModel } from "../runtime/agent.js";
 import type { SubagentDef } from "../subagents/index.js";
+import { insideDelegate, withTimeout } from "./orchestrator-exec.js";
 import { ORCHESTRATOR_LIMITS, plain } from "./orchestrator-mcp.js";
 import type { NativeProvider, OrchestratorOptions } from "./orchestrator.js";
 
@@ -27,14 +27,6 @@ export interface ResolvedTarget {
   modelName?: string;
   effort?: string;
   agent?: SubagentDef;
-}
-
-/** Marks the async context of a running delegate: anything it calls cannot delegate again. */
-export const delegateScope = new AsyncLocalStorage<string>();
-
-/** True inside a delegated task's async context. */
-export function insideDelegate(): boolean {
-  return delegateScope.getStore() !== undefined;
 }
 
 const RUNTIME_SET = new Set<string>(["penguin", ...EXTERNAL_RUNTIME_IDS]);
@@ -139,14 +131,6 @@ function unknownModel(model: string, where: string, names: readonly string[]): E
   return new Error(`Model ${JSON.stringify(model)} is not available for ${where}.` +
     (close.length ? ` Close matches: ${close.join(", ")}.` : "") +
     " Call orchestrator_capabilities for the exact model IDs. No other model was used.");
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([promise, new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), ms);
-    timer.unref?.();
-  })]).finally(() => clearTimeout(timer));
 }
 
 /** What target resolution uses of its run. */
