@@ -1,9 +1,16 @@
-export function mountChatFind(bar, viewport) {
-  const input = bar.querySelector("input");
-  const count = bar.querySelector("output");
+export interface ChatFind {
+  close(): void;
+  /** Show the bar. `query` replaces the search text and `target` is the message to select a match in. */
+  open(query?: string, target?: Node): void;
+}
+
+export function mountChatFind(bar: HTMLElement, viewport: HTMLElement): ChatFind {
+  const input = bar.querySelector("input")!;
+  const count = bar.querySelector("output")!;
   const [previous, next, dismiss] = bar.querySelectorAll("button");
-  let native;
-  let results = [], index = 0, timer, restore;
+  // The CSS Custom Highlight API marks ranges. Without it, matches are wrapped in <mark> elements.
+  let native: typeof Highlight | undefined;
+  let results: (Range | HTMLElement)[] = [], index = 0, timer: ReturnType<typeof setTimeout> | undefined, restore: HTMLElement | null | undefined;
   const observer = new MutationObserver(() => {
     if (!timer && input.value) schedule(false);
   });
@@ -16,8 +23,8 @@ export function mountChatFind(bar, viewport) {
       CSS.highlights.delete("chat-results");
       CSS.highlights.delete("chat-current");
     } else {
-      const parents = new Set();
-      for (const mark of results) {
+      const parents = new Set<ParentNode>();
+      for (const mark of results as HTMLElement[]) {
         if (!mark.parentNode) continue;
         parents.add(mark.parentNode);
         mark.replaceWith(...mark.childNodes);
@@ -27,15 +34,15 @@ export function mountChatFind(bar, viewport) {
     results = [];
   }
 
-  function select(step, scroll = true) {
-    if (!native) results[index]?.classList.remove("current");
+  function select(step: number, scroll = true) {
+    if (!native) (results[index] as HTMLElement | undefined)?.classList.remove("current");
     index = results.length ? (index + step + results.length) % results.length : 0;
     previous.disabled = next.disabled = !results.length;
     count.textContent = input.value ? (results.length ? index + 1 : 0) + " of " + results.length : "";
     const current = results[index];
     if (!current) return;
-    if (native) CSS.highlights.set("chat-current", new Highlight(current));
-    else current.classList.add("current");
+    if (native) CSS.highlights.set("chat-current", new Highlight(current as Range));
+    else (current as HTMLElement).classList.add("current");
     if (!scroll) return;
     const rect = current.getBoundingClientRect();
     const bounds = viewport.getBoundingClientRect();
@@ -44,8 +51,8 @@ export function mountChatFind(bar, viewport) {
     }
   }
 
-  function search(reset, target) {
-    const messages = viewport.querySelector("#messages");
+  function search(reset: boolean, target?: Node) {
+    const messages = viewport.querySelector("#messages")!;
     clear();
     if (reset) index = 0;
     if (input.value) {
@@ -53,38 +60,38 @@ export function mountChatFind(bar, viewport) {
       const walker = document.createTreeWalker(messages, NodeFilter.SHOW_TEXT);
       const highlights = native && new Highlight();
       while (walker.nextNode()) {
-        const node = walker.currentNode;
-        if (!node.parentElement.closest(".chat-text, .markdown, .code-block pre, .markdown-source") ||
-            node.parentElement.closest("button, [hidden], .sr-only, [aria-hidden=true]")) continue;
+        const node = walker.currentNode as Text;
+        if (!node.parentElement!.closest(".chat-text, .markdown, .code-block pre, .markdown-source") ||
+            node.parentElement!.closest("button, [hidden], .sr-only, [aria-hidden=true]")) continue;
         for (const match of node.data.matchAll(pattern)) {
           const range = new Range();
           range.setStart(node, match.index);
           range.setEnd(node, match.index + match[0].length);
           results.push(range);
-          if (native) highlights.add(range);
+          if (native) highlights!.add(range);
         }
       }
-      if (native) CSS.highlights.set("chat-results", highlights);
+      if (native) CSS.highlights.set("chat-results", highlights!);
       else {
         for (let i = results.length - 1; i >= 0; i--) {
           const mark = document.createElement("mark");
           mark.className = "chat-result";
-          results[i].surroundContents(mark);
+          (results[i] as Range).surroundContents(mark);
           results[i] = mark;
         }
       }
     }
-    const targetIndex = target ? results.findIndex(match => target.contains(native ? match.startContainer : match)) : -1;
+    const targetIndex = target ? results.findIndex(match => target.contains(native ? (match as Range).startContainer : match as HTMLElement)) : -1;
     if (targetIndex >= 0) index = targetIndex;
     select(0, reset && (!target || targetIndex >= 0));
     observer.observe(messages, { childList: true, characterData: true, subtree: true });
   }
 
-  function schedule(reset) {
+  function schedule(reset: boolean) {
     clearTimeout(timer);
     timer = setTimeout(() => search(reset), 140);
   }
-  function move(step) {
+  function move(step: number) {
     if (timer) search(true);
     select(step);
   }
@@ -110,7 +117,7 @@ export function mountChatFind(bar, viewport) {
       const opening = bar.hidden;
       if (opening) {
         native = CSS.highlights && window.Highlight;
-        restore = document.activeElement;
+        restore = document.activeElement as HTMLElement | null;
         bar.hidden = false;
       }
       if (query !== undefined) input.value = query;
