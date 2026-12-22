@@ -32,8 +32,10 @@ export interface ApiClientDeps<Project, View extends StreamView> {
 
 /** Resolves to the parsed JSON body, or to the untouched response when `raw` is true. */
 export interface ApiRequest {
-  <T = unknown>(path: string, method?: string, data?: object, raw?: false, signal?: AbortSignal): Promise<T>;
-  (path: string, method: string, data: object | undefined, raw: true, signal?: AbortSignal): Promise<Response>;
+  <T = unknown>(path: string, method?: string, data?: unknown, raw?: false, signal?: AbortSignal): Promise<T>;
+  (path: string, method: string | undefined, data: unknown, raw: true, signal?: AbortSignal): Promise<Response>;
+  /** Modules that pass `raw` as a plain boolean. */
+  (path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal): Promise<unknown>;
 }
 
 export interface ApiClient<View extends StreamView> {
@@ -62,24 +64,25 @@ export function mountApiClient<Project, View extends StreamView>(deps: ApiClient
   }
   const token = sessionStorage.getItem("penguin-token") ?? "";
 
-  function request<T = unknown>(path: string, method?: string, data?: object, raw?: false, signal?: AbortSignal): Promise<T>;
-  function request(path: string, method: string, data: object | undefined, raw: true, signal?: AbortSignal): Promise<Response>;
-  async function request(path: string, method = "GET", data?: object, raw = false, signal?: AbortSignal): Promise<unknown> {
+  function request<T = unknown>(path: string, method?: string, data?: unknown, raw?: false, signal?: AbortSignal): Promise<T>;
+  function request(path: string, method: string | undefined, data: unknown, raw: true, signal?: AbortSignal): Promise<Response>;
+  function request(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal): Promise<unknown>;
+  async function request(path: string, method = "GET", data?: unknown, raw = false, signal?: AbortSignal): Promise<unknown> {
     const session = sessionInProject(activeProject())?.id;
     if (session && /^\/api\/(workspace|git|workbench|search|review|preview)(?:[/?]|$)/.test(path)) {
       if (method === "GET") {
         const url = new URL(path, location.origin);
         if (!url.searchParams.has("session")) url.searchParams.set("session", session);
         path = url.pathname + url.search;
-      } else data = { session, ...data };
+      } else data = { session, ...data as object };
     }
     return sendRequest(path, method, data, raw, signal);
   }
 
-  function sendRequest<T = unknown>(path: string, method?: string, data?: object, raw?: false, signal?: AbortSignal): Promise<T>;
-  function sendRequest(path: string, method: string, data: object | undefined, raw: true, signal?: AbortSignal): Promise<Response>;
-  function sendRequest(path: string, method: string, data: object | undefined, raw: boolean, signal?: AbortSignal): Promise<unknown>;
-  async function sendRequest(path: string, method = "GET", data?: object, raw = false, signal?: AbortSignal): Promise<unknown> {
+  function sendRequest<T = unknown>(path: string, method?: string, data?: unknown, raw?: false, signal?: AbortSignal): Promise<T>;
+  function sendRequest(path: string, method: string | undefined, data: unknown, raw: true, signal?: AbortSignal): Promise<Response>;
+  function sendRequest(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal): Promise<unknown>;
+  async function sendRequest(path: string, method = "GET", data?: unknown, raw = false, signal?: AbortSignal): Promise<unknown> {
     const headers: Record<string, string> = { "X-Penguin-Token": token };
     if (data !== undefined) headers["Content-Type"] = "application/json";
     const body = data === undefined ? undefined : JSON.stringify(data);

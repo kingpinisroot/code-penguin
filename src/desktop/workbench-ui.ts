@@ -80,8 +80,8 @@ export interface Workbench {
   /** Hides the workbench while Settings are open. Returns whether that changed anything. */
   suspend(value: boolean): boolean;
   readonly route: WorkbenchRoute;
-  /** An unknown or missing name closes the workbench. */
-  restore(name: string | undefined, path?: string): void;
+  /** An unknown or missing name closes the workbench. Routes also pass their `details` flag, which is ignored. */
+  restore(name: string | undefined, path?: string, details?: boolean): void;
   setProject(next: WorkbenchProject | undefined): void;
   activity: ActivityPanel;
   syncChat(id: string | undefined, locked: boolean, conversation: PanelActivity, path: string | undefined): void;
