@@ -13,7 +13,7 @@ Implementation:
 - `src/cli.ts`: persistence.
 - `src/desktop/runtime-chat.ts`: turn events.
 - `src/desktop/chat.ts`: `turnId` in history replay.
-- `src/desktop/server.ts`: API routes and `guidance` events; runtime handoff guards.
+- `src/desktop/server.ts` and `src/desktop/runs-api.ts`: API routes and `guidance` events; runtime handoff guards.
 - `src/desktop/handoff.ts`: handoff text. Tests: `test/desktop/handoff-run.test.mjs`.
 
 ## Identifiers

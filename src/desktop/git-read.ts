@@ -928,4 +928,3 @@ export async function gitBlame(scope: WorkbenchScope, query: { path: string | nu
   return { path: target.relative, revision: oid, startLine, lines: page, commits,
     nextStartLine: (more || result.truncated) && last !== undefined ? last + 1 : null, truncated: result.truncated, limits };
 }
-

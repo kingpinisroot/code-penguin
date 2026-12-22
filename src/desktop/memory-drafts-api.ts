@@ -7,7 +7,7 @@
 //
 // Only these user routes can accept a draft; the agent can only propose.
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { MEMORY_DRAFT_LIMITS, MEMORY_DRAFTS_API_VERSION, draftContent, noteName, type MemoryDraft, type MemoryDraftStore, type MemoryDraftStatus } from "./memory-drafts.js";
+import { MEMORY_DRAFT_LIMITS, MEMORY_DRAFTS_API_VERSION, draftContent, noteName, type MemoryDraft, type MemoryDraftStore } from "./memory-drafts.js";
 import { RequestError, record } from "./request.js";
 
 export interface MemoryDraftProject {

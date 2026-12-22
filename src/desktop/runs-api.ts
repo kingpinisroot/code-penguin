@@ -990,10 +990,6 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
         return true;
       } catch { return false; }
     };
-    // Claude Code and OpenCode have no working OS sandbox of their own here, and Antigravity asks for
-    // every command: in a chat and in its delegates their shell is replaced by Penguin's, which runs
-    // in the same sandbox as a Penguin run. Without a fully enforced sandbox they keep their own
-    // shell, which asks for every command.
     // Secrets the user enters for this chat (request_secret, src/desktop/secret-vault.ts). They are kept
     // under the run until the conversation has an ID. Every form of a value joins the run's scrub lists.
     const secretRunKey = `run:${id}`;
@@ -1059,6 +1055,10 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
       environment: (names) => secretVault.environment(secretChat(), names),
       scrub: (value) => scrubSecretValue(value, secretVault.values(secretChat())),
     } : undefined;
+    // Claude Code and OpenCode have no working OS sandbox of their own here, and Antigravity asks for
+    // every command: in a chat and in its delegates their shell is replaced by Penguin's, which runs
+    // in the same sandbox as a Penguin run. Without a fully enforced sandbox they keep their own
+    // shell, which asks for every command.
     const penguinShellFor = async (runtimeId: string, approveShell: ExternalShell["approve"]): Promise<ExternalShell | undefined> => {
       if (!PENGUIN_SHELL_RUNTIMES.has(runtimeId) || policy === "full-access") return undefined;
       const shellSandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, policy === "read-only", "workspace-write");

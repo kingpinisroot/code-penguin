@@ -45,7 +45,8 @@ When delegation is requested, use the agreed roles when available.
 
 Follow `.editorconfig` with two spaces, LF, UTF-8 and a final newline. Use strict TypeScript, ESM imports with `.js` suffixes, descriptive camelCase names and PascalCase types and classes. Match surrounding file names.
 
-- For model logos, update the SVG symbols in `src/desktop/index.html` and family matching in `src/desktop/app.js`. Prefer the model family over its hosting provider. Check fallback behavior and light and dark themes.
+- Keep source modules around 15–35 KB (~300–700 lines) with one clear responsibility. Do not add new features or route groups to files over 50 KB without extracting a focused module first. Keep existing exports via re-exports when splitting, and keep the runtime import graph acyclic.
+- For model logos, update the SVG symbols in `src/desktop/partials/icons.svg` (bundled into `dist/desktop/index.html`) and family matching in `src/desktop/runtime-picker-ui.js`. Prefer the model family over its hosting provider. Check fallback behavior and light and dark themes.
 - For catalog plugins, verify the upstream manifest, install path, supported components, author and license. Update `src/plugins/catalog.ts`, add safe SVGs under `src/desktop/plugin-logos/` and register them in both `build.js` and `src/desktop/server.ts`. Check catalog filters and installation metadata.
 
 ## Build and verification
@@ -58,7 +59,7 @@ Desktop workbench tests import the built server from `dist/`. Rebuild after sour
 
 ```sh
 npm run build
-PENGUIN_TEST_BROWSER=/usr/bin/brave-browser npx tsx --test --test-name-pattern='Plugins catalog filters' test/desktop/workbench.test.mjs
+PENGUIN_TEST_BROWSER=/usr/bin/brave-browser npx tsx --test --test-name-pattern='Plugins catalog filters' test/desktop/browser-catalog-plugins.test.mjs
 ```
 
 Before finishing, run `npm run typecheck` and `npm test -- --test-reporter=dot` once. The test script rebuilds first. Leave `PENGUIN_TEST_BROWSER` unset for the routine suite and report skipped tests separately. Reserve full browser runs for release verification. When changing package contents, inspect `npm pack --dry-run --ignore-scripts`.

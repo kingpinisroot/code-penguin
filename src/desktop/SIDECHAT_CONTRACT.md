@@ -9,7 +9,7 @@ Side Chat is the `sidechat` leaf of Tools. Its tab, the Chat Details section and
 Implementation:
 - `src/desktop/sidechat.ts`: limits, snapshot, store, run manager and model call.
 - `src/desktop/sidechat-api.ts`: routes.
-- `src/desktop/server.ts`: model selection, wiring, deletion and shutdown.
+- `src/desktop/server.ts` and `src/desktop/sessions-api.ts`: model selection, wiring, deletion and shutdown.
 
 Tests: `test/desktop/sidechat.test.mjs` and `test/desktop/sidechat-run.test.mjs`.
 

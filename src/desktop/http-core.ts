@@ -105,7 +105,6 @@ export async function withDeadline<T>(work: Promise<T>, ms: number, message: str
   finally { clearTimeout(timer); }
 }
 
-/** An HTTP response as a run stream sink. */
 /**
  * Bytes a stream may hold unsent for a slow or stalled client. Past it the
  * stream is cut instead of buffering without bound; a run stream's client can
@@ -113,6 +112,7 @@ export async function withDeadline<T>(work: Promise<T>, ms: number, message: str
  */
 export const STREAM_BUFFER_LIMIT = 16 * 1024 * 1024;
 
+/** An HTTP response as a run stream sink. */
 export function responseSink(response: ServerResponse): RunEventSink {
   return {
     write: (line) => {

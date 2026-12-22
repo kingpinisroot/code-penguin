@@ -1,6 +1,6 @@
 # Desktop workbench contract
 
-This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions and an embedded browser. There is no terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `electron.mjs` and `preload.cjs`.
+This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions and an embedded browser. There is no terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts` (facade over `workbench-fs.ts`, `git-read.ts` and `turn-checkpoints.ts`), `src/desktop/workbench-api.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `electron.mjs` (plus `electron/browser-view.mjs`, `electron/ipc.mjs`, `electron/keyring.mjs`, `electron/window.mjs`) and `preload.cjs`.
 
 ## Renderer layout
 
@@ -543,7 +543,7 @@ Same body as the read routes. `details.output` is a redacted tail of Git's or `g
 
 ### Agent Git tools
 
-Penguin's own agent gets `git_commit { message, paths? }`, `git_push {}` and `git_pull_request { title?, body?, base? }` in chat runs. Code: `GIT_*_TOOL_SPEC` in `agent-tools.ts`, `agentGit` in `server.ts`, `confirmHostStep` in `core/loop.ts`. External runtimes, delegates and helpers do not get them in 0.6.0.
+Penguin's own agent gets `git_commit { message, paths? }`, `git_push {}` and `git_pull_request { title?, body?, base? }` in chat runs. Code: `GIT_*_TOOL_SPEC` in `agent-tools.ts`, `agentGit` in `runs-api.ts`, `confirmHostStep` in `core/tool-runner.ts`. External runtimes, delegates and helpers do not get them in 0.6.0.
 
 - The tools use the same functions as the routes above, in the chat's run folder (its worktree or the project folder). They require a trusted project, and their writes queue with the user's.
 - Each tool computes what it will do, then asks through the approval card:

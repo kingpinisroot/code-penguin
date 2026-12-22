@@ -8,7 +8,7 @@ Implementation:
 - `src/skills/activation.ts`: the global activation store and its migration.
 - `src/desktop/skill-catalog.ts`: precedence, merging, the catalog and the profile migration.
 - `src/desktop/skills-api.ts`: routes.
-- `src/desktop/server.ts`: wiring and runtime resolution.
+- `src/desktop/server.ts` and `src/desktop/extensions-api.ts`: wiring, imports and runtime resolution.
 - `src/cli.ts`: the CLI applies the same choices.
 
 Tests: `test/desktop/skills-api.test.mjs`, `test/skills/codex.test.mjs`, `test/skills/icon.test.mjs` and `test/runtime/capabilities.test.mjs`.

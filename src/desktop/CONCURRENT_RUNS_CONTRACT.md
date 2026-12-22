@@ -6,7 +6,7 @@ queue, approvals and provider/model selection. Sidechat is a separate feature
 (`SIDECHAT_CONTRACT.md`) and does not count toward the limits below.
 
 Implementation: `src/desktop/run-registry.ts` (registry and limits) and
-`src/desktop/server.ts` (routes). Tests: `test/desktop/concurrent-runs.test.mjs`
+`src/desktop/runs-api.ts` and `src/desktop/server.ts` (routes and wiring). Tests: `test/desktop/concurrent-runs.test.mjs`
 and `test/desktop/run-registry.test.mjs`.
 
 ## Limits

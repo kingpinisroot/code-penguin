@@ -16,7 +16,7 @@
 //   PATCH  /api/sessions/:id/permission               save the chat's permission preset
 //   GET    /api/sessions/:id                          also PATCH (rename) and DELETE; GET /api/sessions/:id/export
 //
-// Artifacts, sidechats and threads have their own modules. POST /api/sessions/:id/regenerate starts a run and stays in server.ts.
+// Artifacts, sidechats and threads have their own modules. POST /api/sessions/:id/regenerate starts a run and stays in runs-api.ts.
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";

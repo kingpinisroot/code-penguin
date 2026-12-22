@@ -514,11 +514,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     return { prefs, projects, selectedProjectId };
   };
   /**
-   * Workbench scope for a project: its run workspace (the launch workspace
-   * when it has none) and the sandbox deny list. Shared by the HTTP routes,
-   * the event stream and the Electron file actions.
+   * The latest Git write per workspace: writes to one repository run one after another.
    */
-  /** The latest Git write per workspace: writes to one repository run one after another. */
   const gitWrites = new Map<string, Promise<void>>();
   /** Run one Git write after the previous one of the same repository folder. */
   const serialGitWrite = async <T>(folder: string, write: () => Promise<T>): Promise<T> => {
@@ -535,6 +532,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     branch: worktree.branch, base: worktree.base, path: worktree.path, createdAt: worktree.createdAt,
     ...(runWorkspace !== worktree.path ? { missing: true } : {}),
   });
+  /**
+   * Workbench scope for a project: its run workspace (the launch workspace
+   * when it has none) and the sandbox deny list. Shared by the HTTP routes,
+   * the event stream and the Electron file actions.
+   */
   const workbenchContext = async (projectParam: string | null, requireActive = false, sessionParam?: unknown) => {
     const { prefs, projects, selectedProjectId } = projectState();
     const projectId = projectParam ?? selectedProjectId ?? "";
@@ -592,7 +594,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   /** `sessionId`: the stream follows that chat's worktree. */
   interface EventStream { projectId: string; workspace: string; sessionId?: string; activeProjectId?: string; send(event: object): void; end(reason?: string): void }
   const streams = new Set<EventStream>();
-  /** After a settings change, close streams whose project or workspace changed and announce activation changes. */
   // Managed read-only preview of the active project's files for the workbench
   // browser. Stopped when its project stops being active and on shutdown.
   const preview = new WorkspacePreview();
@@ -654,6 +655,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       void stopPreview();
     }
   };
+  /** After a settings change, close streams whose project or workspace changed and announce activation changes. */
   const revalidateStreams = () => {
     revalidatePreview();
     if (!streams.size) return;
