@@ -1,0 +1,130 @@
+name: CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - name: Enable the Bubblewrap sandbox for the tests
+        # Ubuntu 24.04 blocks unprivileged user namespaces, which Bubblewrap needs.
+        # This only relaxes the disposable runner. Keep it in step with release.yml.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap ripgrep
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --ro-bind / / true
+          # The sandbox sees /usr (without /usr/local) but not the tool cache, so Node moves to /usr/lib.
+          sudo mkdir -p /usr/lib/ci-node
+          sudo cp -a "$(dirname "$(dirname "$(command -v node)")")"/. /usr/lib/ci-node/
+          sudo ln -sf /usr/lib/ci-node/bin/node /usr/bin/node
+          echo /usr/lib/ci-node/bin >> "$GITHUB_PATH"
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Check the syntax of unbundled JavaScript
+        # node --check reads only its first file argument.
+        run: |
+          for file in electron.mjs electron/*.mjs preload.cjs build.js bin/*.js; do
+            echo "$file"
+            node --check "$file"
+          done
+      - run: npm run build
+      - name: Run the routine tests with coverage
+        # Calls tsx directly: npm test would build again. Browser tests skip here and run in desktop-browser.
+        # Baseline on 2026-12-22 (Node 24.24.0, no browser): 84.57% lines, 82.70% branches, 81.26% functions.
+        # Each threshold sits 4 to 5 points lower. That absorbs differences between machines (installed
+        # CLIs, timing) but still catches a sizeable untested change. Raise them as coverage grows.
+        # Only src files that a test loads are counted.
+        run: |
+          npx tsx --test --experimental-test-coverage \
+            --test-coverage-include='src/**' \
+            --test-coverage-lines=80 \
+            --test-coverage-branches=78 \
+            --test-coverage-functions=77 \
+            --test-reporter=spec "test/**/*.test.mjs"
+      - name: Check the npm package contents
+        run: |
+          npm pack --dry-run --ignore-scripts --json > "$RUNNER_TEMP/pack.json"
+          node --input-type=module - "$RUNNER_TEMP/pack.json" <<'NODE'
+          import { readFileSync } from "node:fs";
+          // npm 11 prints an array, npm 12 an object keyed by package name.
+          const [pack] = Object.values(JSON.parse(readFileSync(process.argv[2], "utf8")));
+          const paths = pack.files.map(file => file.path);
+          const leaked = paths.filter(path => /^(site|\.local|\.github)\//.test(path));
+          const missing = ["dist/penguin.mjs", "dist/desktop/server.mjs", "bin/penguin.js"].filter(path => !paths.includes(path));
+          console.log(`${paths.length} files, ${pack.size} bytes packed`);
+          if (leaked.length) console.error("Must not be published:", leaked);
+          if (missing.length) console.error("Missing from the package:", missing);
+          process.exitCode = leaked.length || missing.length ? 1 : 0;
+          NODE
+      - name: Check the terminal interface
+        working-directory: tui
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+
+  desktop-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Find Chrome or Chromium
+        run: |
+          find_browser() { command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser; }
+          if ! browser=$(find_browser); then
+            curl -fsSL -o "$RUNNER_TEMP/chrome.deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get update
+            sudo apt-get install -y "$RUNNER_TEMP/chrome.deb"
+            browser=$(find_browser)
+          fi
+          "$browser" --version
+          echo "PENGUIN_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run build
+      - name: Run the browser tests one file at a time
+        # Finds every test file that uses the browser, so new ones cannot be left out.
+        run: |
+          mapfile -t files < <(grep -lE 'PENGUIN_TEST_BROWSER|threadBrowser' test/desktop/*.test.mjs; ls test/desktop/browser-*.test.mjs)
+          mapfile -t files < <(printf '%s\n' "${files[@]}" | sort -u)
+          failed=()
+          for file in "${files[@]}"; do
+            echo "::group::$file"
+            npx tsx --test --test-reporter=spec "$file" || failed+=("$file")
+            echo "::endgroup::"
+          done
+          if (( ${#failed[@]} )); then
+            printf '::error::Browser tests failed: %s\n' "${failed[*]}"
+            exit 1
+          fi
+          echo "${#files[@]} browser test files passed"
