@@ -155,7 +155,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
   let showing = false, visibilityGeneration = 0;
   // Another project's slot is active in the pool: its view stays hidden behind an empty browser.
   let foreignActive = false, restoring, known = false;
-  let nativeMenu = false;
+  let nativeMenus = 0;
   let frame = 0;
   let currentUrl = "";
   let emptyPanel;
@@ -275,7 +275,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
   }
   function covered() {
-    return foreignActive || nativeMenu || document.hidden || !host.visible() || !viewport.isConnected ||
+    return foreignActive || nativeMenus || document.hidden || !host.visible() || !viewport.isConnected ||
       viewport.closest("[hidden], [inert], .resizing") || Boolean(document.querySelector("dialog[open], :popover-open")) || $("sidebar").classList.contains("open") ||
       menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], details.artifact-menu[open], #alert:not([hidden])") ||
       document.querySelector("#toasts:not([hidden]) > :not([hidden])") ||
@@ -366,12 +366,12 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     },
     hide,
     async withMenu(show) {
-      nativeMenu = true;
+      nativeMenus++;
       try {
         await layout();
         await show();
       } finally {
-        nativeMenu = false;
+        nativeMenus--;
         layout();
       }
     },

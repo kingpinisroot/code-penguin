@@ -31,6 +31,7 @@ import { mountChatRenderer } from "./chat-renderer.js";
 import { mountRuntimePicker } from "./runtime-picker-ui.js";
 import { mountPermissionsTrust } from "./permissions-trust-ui.js";
 import { mountComposer } from "./composer-ui.js";
+import { mountContextMenu } from "./context-menu.js";
 import { mountSidebar } from "./sidebar-ui.js";
 import { mountRunCockpit } from "./run-cockpit-ui.js";
 import { mountNotices } from "./notices-ui.js";
@@ -2870,25 +2871,8 @@ const workbench = mountWorkbench({ $, modal, syncModalBackground, el, button, st
   },
 });
 
-document.addEventListener("contextmenu", (event) => {
-  const showMenu = window.penguinDesktop?.showContextMenu;
-  if (!showMenu || !(event.target instanceof Element)) return;
-  const field = event.target.closest("textarea, input");
-  const textField = field && !field.disabled && (field instanceof HTMLTextAreaElement ||
-    ["text", "search", "url", "tel", "email", "password", "number"].includes(field.type));
-  const editable = (textField && !field.readOnly) || event.target.isContentEditable;
-  const roles = editable ? ["cut", "copy", "paste", "selectAll"] : ["copy", "selectAll"];
-  const actions = roles.map((role) => ({ role }));
-  event.preventDefault();
-  if (textField) field.focus();
-  let { clientX: x, clientY: y } = event;
-  if (!x && !y) {
-    const bounds = event.target.getBoundingClientRect();
-    x = bounds.left;
-    y = bounds.bottom;
-  }
-  void workbench.withMenu(() => showMenu({ x, y, actions })).catch((error) => notice(error.message));
-});
+mountContextMenu({ notice, copyText, chatKey: composerKey, focusComposer, selectMention, replaceRange, workbench,
+  canAttach: () => Boolean(activeProject() && !state.picking && !codeComposer.open && runtimeInfo()?.features.localTools) });
 
 // Keep only cursors and the focused run across a reload. Approval arguments,
 // typed answers and uncommitted text remain in memory.

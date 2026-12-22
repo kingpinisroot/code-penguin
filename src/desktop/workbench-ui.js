@@ -3,6 +3,7 @@ import { editFile } from "./workbench-editor.js";
 import { mountTerminals } from "./workbench-terminal.js";
 import { destinations, destinationOf } from "./commands.js";
 import { gitControls } from "./workbench-git.js";
+import { workspaceFileActions } from "./workbench-file-actions.js";
 import { mountActivityPanel } from "./activity-panel.js";
 import { mountDocuments } from "./workbench-documents.js";
 import { mountSidechat } from "./workbench-sidechat.js";
@@ -279,6 +280,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
   let fullscreen = false;
   const fullscreenButton = $("browser-fullscreen");
   let project, stopWatch, chatId, worktreePath;
+  const fileActions = workspaceFileActions({ notice, context: () => ({ projectId: project.id, ...(chatId ? { session: chatId } : {}) }) });
   const terminals = mountTerminals({ $, el, button, request, notice, context: () => ({ projectId: project?.id, session: chatId }) });
   const closeQuickOpen = quickOpen({ $, el, request, choose: openFile, currentProject: () => project });
   function openFile(path, deleted = false) {
@@ -597,23 +599,6 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
     function action(label, handler) {
       actions.append(button(label, handler, "wb-action"));
     }
-    function fileActions(path) {
-      const desktop = window.penguinDesktop;
-      const bridge = desktop?.workbench;
-      for (const [method, label] of [["revealFile", "Reveal"], ["openFile", "Open externally"]]) {
-        if (bridge?.[method]) action(label, async () => {
-          const result = await bridge[method]({ projectId: project.id, path, ...(chatId ? { session: chatId } : {}) });
-          if (!result.ok) notice(result.error);
-        });
-      }
-      if (desktop?.copyCode || navigator.clipboard?.writeText) action("Copy path", async () => {
-        try {
-          if (desktop?.copyCode) await desktop.copyCode(path);
-          else await navigator.clipboard.writeText(path);
-          notice("Workspace-relative path copied.", "success");
-        } catch { notice("Could not copy the path."); }
-      });
-    }
     function navigate(view, force = false) {
       if (!force && editor && !editor.canLeave()) return;
       const { path, kind, staged } = view;
@@ -643,7 +628,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
         if (kind !== "blame" && !/\.(png|jpe?g|gif|webp|avif|bmp|ico|pdf)$/i.test(path)) {
           action("Blame", () => inspect("blame"));
         }
-        fileActions(path);
+        for (const { label, run } of fileActions()) action(label, () => run(path));
       }
       if (kind === "turn") {
         showList(false);
@@ -816,6 +801,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
           const row = button("", () => preview(row, file.path, staged), "wb-row");
           if (current?.path === file.path && current.staged === staged) row.setAttribute("aria-current", "true");
           row.title = file.origPath ? `${file.origPath} → ${file.path}` : file.path;
+          row.dataset.path = file.path;
           row.dataset.status = file.conflicted ? "U" : staged ? file.index : file.worktree;
           row.append(icon("file"), el("span", row.title), el("b", row.dataset.status));
           const line = el("div", undefined, "wb-git-file");
@@ -972,7 +958,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
       if (!panel.hidden && active === "terminal") setOpen(false);
       else setOpen(true, { name: "terminal" });
     },
-    reveal, openFile, dismissOverlay, resize: stageWidth.resize,
+    reveal, openFile, fileActions, dismissOverlay, resize: stageWidth.resize,
     suspend(value) {
       if (value === suspended) return false;
       for (const key of Object.keys(destinations)) trigger(key).disabled = value;

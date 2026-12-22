@@ -754,6 +754,15 @@ Other failures are reported as `action_failed` with a generic message. The rende
 
 IPC channels, for reference: `workbench:reveal-file` and `workbench:open-file` (invokes).
 
+## Native context menus (Electron)
+
+`window.penguinDesktop.showContextMenu({ x, y, actions })` opens a native menu at CSS pixel coordinates and resolves once it has closed. Types are in `ipc-types.ts`; the renderer's menus are built in `context-menu.ts`.
+
+- An action is an edit role (`cut`, `copy`, `paste`, `selectAll`), a separator, or `{ id, label, disabled? }`. IDs are strings of 1–128 characters. Labels become one line of at most 80 characters.
+- The main process (`electron/context-menu.mjs`) drops invalid rows and needless separators, and refuses more than 20 actions.
+- `onContextMenuAction(callback)` reports the chosen `id` and returns an unsubscribe function. The event can arrive just before or just after the menu closes, so `context-menu.ts` gives every menu its own ID prefix and runs one action per menu.
+- Open the menu inside `workbench.withMenu()`, which keeps the embedded browser hidden until the menu has closed.
+
 ## Embedded browser (Electron)
 
 The browser is a pool of Electron `WebContentsView`s layered over the renderer: the primary slot, plus one slot per concurrent native run that uses the browser (`BrowserPool`, `src/browser/pool.ts`). Only the active slot is ever visible. The main process owns the views, and the renderer controls them through `window.penguinDesktop.browser`. `webviewTag` stays disabled.

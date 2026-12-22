@@ -14,6 +14,16 @@ const fileRequest = (request) => ({
   // A worktree chat's files live in its worktree; the server resolves the folder from the chat ID.
   ...(typeof request?.session === "string" && /^[a-z0-9][a-z0-9-]{0,127}$/i.test(request.session) ? { session: request.session } : {}),
 });
+// Only the documented fields of a menu row cross. electron/context-menu.mjs validates them again.
+const menuAction = (action) => action?.type === "separator" ? { type: "separator" }
+  : typeof action?.role === "string" ? { role: action.role }
+  : plainId(action?.id) && typeof action.label === "string"
+    ? { id: action.id, label: action.label.slice(0, 300), disabled: Boolean(action.disabled) } : null;
+const menuOptions = (options) => ({
+  x: options?.x, y: options?.y,
+  actions: Array.isArray(options?.actions) ? options.actions.slice(0, 20).map(menuAction).filter(Boolean) : [],
+});
+// Types: PenguinDesktopBridge in src/desktop/ipc-types.ts.
 contextBridge.exposeInMainWorld("penguinDesktop", {
   chooseWorkspace: () => ipcRenderer.invoke("choose-workspace"),
   chooseSources: (kind, multiple, defaultPath) => ipcRenderer.invoke("choose-sources", kind, multiple, defaultPath),
@@ -42,8 +52,14 @@ contextBridge.exposeInMainWorld("penguinDesktop", {
     }
     return paths;
   },
-  showContextMenu: (options) => ipcRenderer.invoke("show-context-menu", options),
-  onContextMenuAction: (callback) => ipcRenderer.on("context-menu-action", (_event, actionId) => callback(actionId)),
+  // Resolves once the menu has closed.
+  showContextMenu: (options) => ipcRenderer.invoke("show-context-menu", menuOptions(options)),
+  // The `id` of the chosen custom row. Returns an unsubscribe function.
+  onContextMenuAction: (callback) => {
+    const listener = (_event, actionId) => callback(actionId);
+    ipcRenderer.on("context-menu-action", listener);
+    return () => ipcRenderer.removeListener("context-menu-action", listener);
+  },
   // A click on an OS notification (approval needed, run finished or failed):
   // { kind, runId, sessionId, projectId }. Returns an unsubscribe function.
   onFocusRun: (callback) => {
