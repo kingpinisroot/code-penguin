@@ -1,0 +1,256 @@
+@layer tokens, base, components, utilities;
+
+/* Arctic Instrument. Keep first paint in sync with themeColors, which supplies
+   the resolved semantic colors independently on the app and its live preview. */
+@layer tokens.primitives {
+  :root {
+    --ice-0: #080b0d;
+    --ice-1: #0b0f12;
+    --ice-2: #12171b;
+    --ice-3: #1a2126;
+    --ice-4: #1f272d;
+    --ice-5: #26323a;
+    --ice-6: #3a4953;
+    --ice-7: #687984;
+    --ice-8: #9aabb5;
+    --ice-9: #e9eff3;
+    --aurora: light-dark(#007568, #5fe3c6);
+    --glacier: light-dark(#0b6a8a, #7fd4f0);
+    --twilight: light-dark(#5c3fb8, #b9a4ff);
+    --ember: light-dark(#9a5200, #ffc072);
+    --rose: light-dark(#b02a55, #ffa1b8);
+
+    --space-0_5: 2px;
+    --space-1: 4px;
+    --space-1_5: 6px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+    --space-8: 32px;
+    --space-10: 40px;
+    --space-12: 48px;
+    --space-16: 64px;
+
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 10px;
+    --radius-xl: 12px;
+    --radius-2xl: 16px;
+    --radius-full: 999px;
+
+    --font-sans: Geist, system-ui, sans-serif;
+    --font-mono: "Geist Mono", monospace;
+    --weight-regular: 400;
+    --weight-medium: 500;
+    --weight-semibold: 560;
+    --weight-bold: 650;
+
+    --dur-1: var(--reduced-duration, 90ms);
+    --dur-2: var(--reduced-duration, 140ms);
+    --dur-3: var(--reduced-duration, 200ms);
+    --dur-4: var(--reduced-duration, 260ms);
+    --dur-5: var(--reduced-duration, 360ms);
+    --dur-6: var(--reduced-duration, 600ms);
+    --ease-standard: cubic-bezier(.2, 0, 0, 1);
+    --ease-enter: cubic-bezier(0, 0, 0, 1);
+    --ease-exit: cubic-bezier(.3, 0, 1, 1);
+    --ease-emphasized: cubic-bezier(.05, .7, .1, 1);
+    --ease-spring: var(--ease-enter);
+  }
+  @supports (transition-timing-function: linear(0, 1)) {
+    :root {
+      --ease-spring: linear(0, .006, .025 2.8%, .101 6.1%, .539 18.9%, .721 25.3%,
+        .849 31.5%, .937 38.1%, .968 41.8%, .991 45.7%, 1.006 50.1%, 1.015 55%,
+        1.017 63.9%, 1.001 85.9%, 1);
+    }
+  }
+  :root[data-motion="reduced"] { --reduced-duration: 1ms; --motion-iterations: 1; }
+  @media (prefers-reduced-motion: reduce) {
+    :root { --reduced-duration: 1ms; --motion-iterations: 1; }
+  }
+}
+
+@layer tokens.semantic {
+  [data-theme="light"] { color-scheme: light; }
+  [data-theme="dark"] { color-scheme: dark; }
+  [data-theme="system"] { color-scheme: light dark; }
+
+  :root, [data-accent="green"] { --accent: var(--aurora); --accent-ink: light-dark(#fff, #04211b); }
+  [data-accent="blue"] { --accent: var(--glacier); --accent-ink: light-dark(#fff, #06222a); }
+  [data-accent="purple"] { --accent: var(--twilight); --accent-ink: light-dark(#fff, #1e1433); }
+  [data-accent="orange"] { --accent: var(--ember); --accent-ink: light-dark(#fff, #2e1a02); }
+  [data-accent="lime"] { --accent: light-dark(#49670a, #b9e878); --accent-ink: light-dark(#fff, #162508); }
+  [data-accent="coral"] { --accent: light-dark(#aa3b29, #ffab91); --accent-ink: light-dark(#fff, #33150e); }
+  [data-accent="rose"] { --accent: var(--rose); --accent-ink: light-dark(#fff, #331019); }
+  [data-accent] { --ink: var(--accent-ink); }
+
+  :root, #appearance-preview {
+    --canvas: light-dark(#f6f8f9, var(--ice-1));
+    --sidebar: light-dark(#edf1f3, var(--ice-0));
+    --surface: light-dark(#fff, var(--ice-2));
+    --raised: light-dark(#e9eef1, var(--ice-3));
+    --overlay: light-dark(#fff, var(--ice-4));
+    --scrim: rgb(8 9 11 / .72);
+    --border: light-dark(#d5dee3, var(--ice-5));
+    --border-strong: light-dark(#a9b8c0, var(--ice-6));
+    --border-control: light-dark(#74848e, var(--ice-7));
+    --hairline: color-mix(in srgb, var(--border) 70%, transparent);
+    --text: light-dark(#0d1418, var(--ice-9));
+    --text-muted: light-dark(#4e606b, var(--ice-8));
+    --text-faint: light-dark(#6e808b, #6b7c86);
+    --accent-surface: color-mix(in srgb, var(--accent) 12%, var(--surface));
+    --accent-hover: color-mix(in srgb, var(--accent) 88%, var(--text));
+    --success: light-dark(#0e6e45, #86d9a7);
+    --warning: light-dark(#7a5200, #f0c97e);
+    --danger: light-dark(#ab2430, #ff9c96);
+    --info: light-dark(#1b5fa8, #7cc8ff);
+    --neutral: var(--text-muted);
+
+    --syntax-keyword: var(--twilight);
+    --syntax-string: var(--success);
+    --syntax-number: var(--warning);
+    --syntax-function: var(--glacier);
+    --syntax-comment: var(--text-muted);
+    --syntax-identifier: var(--text);
+    --diff-add-text: var(--success);
+    --diff-del-text: var(--danger);
+    --diff-add-bg: color-mix(in srgb, var(--success) 14%, var(--surface));
+    --diff-del-bg: color-mix(in srgb, var(--danger) 14%, var(--surface));
+    --diff-add-word: color-mix(in srgb, var(--success) 22%, var(--surface));
+    --diff-del-word: color-mix(in srgb, var(--danger) 22%, var(--surface));
+    --diff-rail-add: 2px solid var(--success);
+    --diff-rail-del: 2px solid var(--danger);
+
+    --focus-outer: var(--accent);
+    --focus-inner: var(--surface);
+    --focus-width: 2px;
+    --focus-offset: 2px;
+    --focus-inset: -4px;
+    --selection-bg: color-mix(in srgb, var(--accent) 28%, var(--surface));
+
+    --glint: inset 0 1px 0 rgb(255 255 255 / .05);
+    --elev-1: var(--glint);
+    --elev-2: 0 16px 40px -8px light-dark(rgb(18 30 38 / .14), rgb(0 0 0 / .50)),
+      0 2px 6px light-dark(rgb(18 30 38 / .06), transparent), 0 0 0 1px var(--border);
+    --elev-3: 0 28px 80px -12px light-dark(rgb(18 30 38 / .20), rgb(0 0 0 / .60)),
+      0 0 0 1px var(--border);
+
+    /* Compatibility bridge for the existing stylesheet. */
+    --stroke: var(--border);
+    --control-stroke: var(--border-control);
+    --muted: var(--text-muted);
+    --action-hover: var(--accent-hover);
+    --ok: var(--success);
+    --warn: var(--warning);
+    --bad: var(--danger);
+    --added: var(--diff-add-text);
+    --removed: var(--diff-del-text);
+    --keyword: var(--syntax-keyword);
+    --identifier: var(--syntax-identifier);
+    --elevation: var(--elev-2);
+  }
+
+  :root {
+    --type-display: var(--weight-bold) clamp(28px, 3.2vw, 38px)/1.08 var(--font-sans);
+    --type-title: var(--weight-semibold) 22px/28px var(--font-sans);
+    --type-heading: var(--weight-semibold) 16px/22px var(--font-sans);
+    --type-subheading: var(--weight-semibold) 14px/20px var(--font-sans);
+    --type-body: var(--weight-regular) 13.5px/20px var(--font-sans);
+    --type-body-lg: var(--weight-regular) 15px/22px var(--font-sans);
+    --type-small: var(--weight-medium) 12px/16px var(--font-sans);
+    --type-micro: var(--weight-semibold) 10.5px/13px var(--font-mono);
+    --type-code: var(--weight-regular) 12px/18px var(--font-mono);
+    --type-data: var(--weight-medium) 12px/16px var(--font-mono);
+    --tracking-display: -.035em;
+    --tracking-title: -.02em;
+    --tracking-heading: -.015em;
+    --tracking-subheading: -.01em;
+    --tracking-micro: .08em;
+    --tracking-data: .01em;
+    --prose-leading: 1.75;
+
+    --gutter: clamp(var(--space-4), 4vw, var(--space-12));
+    --content: 780px;
+    --row: 34px;
+    --tree-row: 28px;
+    --turn-gap: var(--space-6);
+    --prose: 15px;
+    --composer-min: 40px;
+    --card-padding: var(--space-4);
+    --rail: 44px;
+    --icon-small: var(--space-4);
+    --icon-medium: var(--space-5);
+    --icon-large: var(--space-6);
+    --control-radius: var(--radius-md);
+
+    --dur-instant: var(--dur-1);
+    --dur-fast: var(--dur-2);
+    --dur-base: var(--dur-3);
+    --dur-slow: var(--dur-4);
+    --dur-deliberate: var(--dur-6);
+    --z-rail: 10;
+    --z-drawer: 30;
+    --z-popover: 40;
+    --z-dialog: 50;
+    --z-palette: 60;
+    --z-toast: 80;
+    --z-tooltip: 90;
+  }
+  [data-density="compact"] {
+    --row: 30px;
+    --tree-row: 24px;
+    --turn-gap: var(--space-4);
+    --prose: 14px;
+    --composer-min: 34px;
+    --card-padding: var(--space-3);
+  }
+}
+
+@layer tokens.components {
+  :root {
+    /* The window backing and existing double ring retain their original colors
+       while the shell and new controls use canvas and the semantic focus pair. */
+    --window-bg: light-dark(#fafbfc, #121315);
+    --control-focus-outer: #fff;
+    --control-focus-inner: #101114;
+    --composer-bg: var(--surface);
+    --composer-radius: var(--radius-xl);
+    --composer-padding: var(--space-3);
+    --thinking-duration: var(--reduced-duration, 1.2s);
+    --thinking-delay: var(--reduced-duration, 150ms);
+    --agent-pulse-duration: var(--reduced-duration, 1.6s);
+    --spinner-duration: var(--reduced-duration, 800ms);
+  }
+}
+
+@font-face {
+  font-family: Geist;
+  src: url("/geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/geist-mono.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@layer base {
+  :root {
+    color: var(--text);
+    background: var(--window-bg);
+    font: 14px/1.5 var(--font-sans);
+  }
+  body { background: var(--canvas); }
+  *, *::before, *::after { box-sizing: border-box; }
+  * { scrollbar-width: thin; scrollbar-color: transparent transparent; }
+  :is(:hover, :focus-within, .scrolling) { scrollbar-color: var(--control-stroke) transparent; }
+  @media (hover: none), (forced-colors: active) { * { scrollbar-color: auto; } }
+  body, h1, h2, h3, p, dl, dd, pre { margin: 0; }
+  [hidden] { display: none !important; }
+}
