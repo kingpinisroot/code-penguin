@@ -150,6 +150,9 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       search.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".session-row .session span")].map((node) => node.textContent)`), ["Workbench fixture"]);
+    // A collapsed sidebar has no visible row, so the pending search refresh would drop the preview.
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
+    await waitFor(() => evaluate(`document.querySelector(".session-row .session")?.getClientRects().length > 0`), "visible chat row");
     await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseenter"))`);
     await waitFor(() => evaluate(`document.querySelector(".session-preview")?.textContent.includes("Original answer.")`), "session hover preview");
     const preview = await evaluate(`(() => {
@@ -1316,9 +1319,12 @@ test("Git and Tools keep independent tabs, keyboard resizing and reduced motion"
       const tabs = [...document.querySelectorAll("#workbench [role=tab]")];
       const list = q("#workbench [role=tablist]");
       const visible = tabs.filter(tab => !tab.hidden);
-      return tabs.length === 8 && visible.length === 3 &&
-        new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 8 &&
-        tabs.every(tab => tab.ariaLabel === tab.title) &&
+      return tabs.length === 9 && visible.length === 3 &&
+        new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 9 &&
+        // The keymap adds its shortcut to the Terminal tooltip.
+        tabs.every(tab => tab.id === "tab-terminal"
+          ? tab.ariaLabel === "Terminal" && tab.title === "Toggle terminal (Ctrl+J)"
+          : tab.ariaLabel === tab.title) &&
         visible.every(tab => tab.offsetWidth >= 24 && tab.scrollWidth <= tab.clientWidth + 1) &&
         list.scrollWidth <= list.clientWidth + 1 &&
         q(".wb-top").scrollWidth <= q(".wb-top").clientWidth;

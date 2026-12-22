@@ -1,0 +1,79 @@
+name: Bug report
+description: Something does not work as expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerability?** Do not report it here. Use the [private form](https://github.com/kingpinisroot/code-penguin/security/advisories/new).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI
+        - Desktop / Workbench
+        - Sandbox / Permissions
+        - Runtimes / Providers
+        - Extensions / MCP / Plugins
+        - Packaging / Docs
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Code Penguin version
+      description: Run `penguin version`, or look in the desktop settings.
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: For runtime or sandbox problems, add the runtime, its CLI version, the permission preset and the output of `penguin doctor`.
+      value: |
+        - Linux distribution and version:
+        - Node.js version (`node --version`):
+        - Electron version (if you run the desktop app from source):
+        - Installed from (.deb, CLI installer, source):
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open …
+        2. Run …
+        3. See …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and screenshots
+      description: "Issues are public. Remove API keys, tokens and private project data first, also from screenshots."
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the existing issues.
+          required: true
+        - label: I removed API keys, tokens and other private data.
+          required: true
+        - label: This is not a security vulnerability.
+          required: true

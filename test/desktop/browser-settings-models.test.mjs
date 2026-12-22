@@ -161,7 +161,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
-      ["overview", "interface", "chat-input", "voice", "notifications", "shortcuts", "models", "agent", "prompt",
+      ["overview", "interface", "chat-input", "voice", "notifications", "background", "shortcuts", "models", "agent", "prompt",
         "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]);
     assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
@@ -555,6 +555,7 @@ test("shortcut sheet documents the central keymap and restores focus", threadBro
     };
   })()`);
   assert.deepEqual(sheet.rows, [
+    ["Ctrl+J", "Toggle terminal"],
     ["Ctrl+B", "Toggle main sidebar"],
     ["Ctrl+Enter", "Commit staged changes"],
     ["Ctrl+N", "New chat"],
@@ -1845,7 +1846,8 @@ test("Stage C shortcut recording and wallpaper import", threadBrowser, async t =
   assert.deepEqual(JSON.parse(await readFile(join(page.home, "shortcuts.json"), "utf8")), { sidebar: "Mod+g", search: "Mod+u" });
   await stageCScreenshots(page, "shortcuts", "[data-command=sidebar]");
   await evaluate('q("#shortcuts-open").click()');
-  await until('q("#dialog-body .shortcut-list kbd")?.textContent === "Ctrl+G"');
+  await until(`[...document.querySelectorAll("#dialog-body .shortcut-list kbd")].some(key =>
+    key.textContent === "Ctrl+G" && key.nextElementSibling.textContent === "Toggle main sidebar")`);
   await evaluate('q("#confirm").click(); q("[data-command=sidebar] button:last-child").click()');
   await until('q("#menu").title.includes("Ctrl+B")');
   await evaluate('recordKey("g")');

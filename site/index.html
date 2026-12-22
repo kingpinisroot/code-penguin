@@ -311,7 +311,7 @@
         <div class="panel" role="tabpanel" id="panel-deb" aria-labelledby="tab-deb" tabindex="0">
           <h3>From a release</h3>
           <p>Get the <code>.deb</code> and <code>SHA256SUMS</code> from the <a class="link" href="https://github.com/kingpinisroot/code-penguin/releases/latest">latest release</a>, then run this in the same folder with the version you downloaded:</p>
-          <pre class="cmd"><code>sha256sum --check SHA256SUMS
+          <pre class="cmd"><code>sha256sum --check --ignore-missing SHA256SUMS
 sudo apt install ./code-penguin-desktop_&lt;version&gt;_amd64.deb</code></pre>
           <h3>Or build 0.6.0 yourself</h3>
           <p>Needs Node.js 22.12+, Bun 1.4.5+, <code>python3</code>, <code>make</code> and <code>g++</code>.</p>

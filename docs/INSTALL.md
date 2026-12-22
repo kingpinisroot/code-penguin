@@ -89,7 +89,7 @@ unconfigured API key) do not invalidate the installation.
 
 For published versions, download the amd64 Debian package and `SHA256SUMS`
 from the same [GitHub release](https://github.com/kingpinisroot/code-penguin/releases/latest).
-In the download directory, run `sha256sum --check SHA256SUMS` before installing
+In the download directory, run `sha256sum --check --ignore-missing SHA256SUMS` before installing
 the matching file with `sudo apt install ./code-penguin-desktop_<version>_amd64.deb`.
 
 For maintainers, pushing a tag such as `v0.6.0` that matches the version in
