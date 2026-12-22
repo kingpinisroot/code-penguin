@@ -4,7 +4,7 @@ import { mcpShareRuntimes, prepareRuntimeMcp, sharedMcpRuntimes } from "./runtim
 import { capabilityInventory, CapabilityStore, carryHookChoices, hookId, hookSources, resolveCapabilities, type HookSource } from "../runtime/capabilities.js";
 import type { AgentRuntime, InteractionResponse, RuntimeSelection, RuntimeTerminal } from "../runtime/agent.js";
 import { defaultRuntime, runtimeFor, runtimes } from "../runtime/registry.js";
-import { buildHandoff, openHandoff } from "./handoff.js";
+import { buildHandoff } from "./handoff.js";
 import { runRuntimeChat } from "./runtime-chat.js";
 import { backgroundOutcomes, backgroundResultsMessage, backgroundSource, createRunOrchestrator, groupNativeProviders, handleOrchestratorMcpRequest, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_MCP_PATH, ORCHESTRATOR_TOOL_NAMES, policySecurity, type NativeChildSecurity, type RunOrchestrator } from "./orchestrator.js";
@@ -36,7 +36,7 @@ import type { ProviderToolCall } from "../llm/provider.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, recordCheckpointRestore, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, redactSecretsInString, renameSession, runtimeLink, selectResponseVariant, setSessionWorktree, type SessionWorktree, summarizeTokenUsage, updateSessionAttachments, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session } from "../sessions/index.js";
+import { DEFAULT_SESSIONS_DIR_NAME, runtimeMessages, appendSessionEvent, chatSettings, createSessionBranch, deleteSession, isResponseAnchor, loadSession, redactSecretsInString, runtimeLink, type SessionWorktree, summarizeTokenUsage, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session } from "../sessions/index.js";
 import { mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
@@ -52,24 +52,24 @@ import { createRuntimeSandbox } from "../sandbox/manager.js";
 import { readRuntimeSettings } from "../runtime/settings.js";
 import { chatTimeline, commandCatalog, parsePluginMention, parseSlashPrompt, segmentMessage } from "./chat.js";
 import { conversationActivity } from "./activity.js";
-import { SubagentTranscriptStore, validSubagentId } from "../subagents/transcript.js";
+import { SubagentTranscriptStore } from "../subagents/transcript.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun, sessionRunOwner } from "../application/sessionRunLease.js";
 import { BROWSER_BUSY_REASON, browserUnavailableReason, type BrowserBindOptions, type BrowserRunHost } from "../browser/agent.js";
 import { GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate } from "../core/guidance.js";
 import { PreviewError, WorkspacePreview } from "./preview-server.js";
 import { RequestError, record } from "./request.js";
-import { authorizeRequest, bodyOf, HOST_CALL_LIMITS, json, oauthPage, responseSink, serveAsset, setSecurityHeaders,
-  STREAM_BUFFER_LIMIT, withDeadline } from "./http-core.js";
+import { authorizeRequest, bodyOf, json, oauthPage, responseSink, serveAsset, setSecurityHeaders,
+  STREAM_BUFFER_LIMIT } from "./http-core.js";
 export { STREAM_BUFFER_LIMIT } from "./http-core.js";
 import { markPastedImagesUsed, prunePastedImages } from "./pasted-images.js";
-import { assertSafeToOpen, gitDirectoryFor, parseCheckpointRestore, resolveWorkspaceEntry, TurnCheckpointRecorder,
+import { assertSafeToOpen, gitDirectoryFor, resolveWorkspaceEntry, TurnCheckpointRecorder,
   TurnCheckpointStore, WorkbenchError } from "./workbench.js";
 import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-watch.js";
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
-  parseRuntimeSelection, providerModels, planRuntimeTurn } from "./runtime-plan.js";
+  providerModels, planRuntimeTurn } from "./runtime-plan.js";
 import { desktopModelDetails, desktopModelPrice, desktopPrices, desktopReasoningDefault,
-  desktopTarget, disabledModelState, modelEnabled, offeredPreferences, type ProviderProfile } from "./providers.js";
+  desktopTarget, disabledModelState, offeredPreferences, type ProviderProfile } from "./providers.js";
 import { ApplicationProviders } from "../application/providers.js";
 import { SidechatManager, SidechatStore, type SidechatModel } from "./sidechat.js";
 import { handleSidechatRoute } from "./sidechat-api.js";
@@ -82,6 +82,7 @@ import { handleProviderRoute, handleRuntimeModelsRoute, handleRuntimesRoute, han
 import { APP_STATE_ROUTES, handleAppearanceRoute, handleAppStateRoute, handleMemoryRoute, handleProjectRoute, handleTrustRoute,
   legacyProjectId, normalizeSources, noteRevision, notificationDefaults, ONBOARDING_SCAN, PROJECT_ROUTES, projectList,
   type DesktopProject, type ProjectRouteContext } from "./projects-api.js";
+import { assertModelEnabled, desktopChatSettings, handleSessionRoute, SESSION_ROUTES, type SessionRouteContext } from "./sessions-api.js";
 import { handleCapabilityRoute, handleMcpRoute, handlePluginRoute, handleSkillImportRoute, pluginError,
   requestAbort, type ExtensionRouteContext, type PendingDevice, type PendingOAuth } from "./extensions-api.js";
 import { MemoryDraftStore, type MemoryDraft } from "./memory-drafts.js";
@@ -127,7 +128,7 @@ import { gitCommit, gitCommitPreview, gitPullRequest, gitPush, gitStage, type Gi
 import { WallpaperStore } from "./wallpaper.js";
 import { ShortcutStore } from "./shortcuts.js";
 import { TerminalManager } from "./terminals.js";
-import { activeWorktreePath, createWorktree, discardNewWorktree, removeWorktree, worktreeOwner } from "./worktrees.js";
+import { activeWorktreePath, worktreeOwner } from "./worktrees.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -286,24 +287,6 @@ export interface DesktopPreferences {
   hooks?: HookDef[];
   activeProjectId?: string;
   projects?: Array<{ id?: string; path?: string; workspace?: string | null; name: string; sources: SourceReference[] }>;
-}
-
-function desktopChatSettings(events: Session["events"], prefs: DesktopPreferences): ChatSettings {
-  const saved = chatSettings(events);
-  const model = saved.model;
-  if (model?.provider.startsWith("profile-") &&
-      !prefs.providers?.some(({ id, models }) => id === model.provider && models.includes(model.model))) {
-    saved.model = null;
-  }
-  return saved;
-}
-
-/** Refuse a new choice of a disabled model with a reason, before the generic "not in the list" check. */
-function assertModelEnabled(prefs: DesktopPreferences, provider: unknown, model: unknown): void {
-  const profile = prefs.providers?.find(({ id }) => id === provider);
-  if (profile && typeof model === "string" && profile.models.includes(model) && !modelEnabled(profile, model)) {
-    throw new RequestError(409, "This model is disabled. Enable it in the model settings or choose another model.", "model_disabled", { provider: profile.id, model });
-  }
 }
 
 /** Longest approval tool name and reason kept for storage and re-delivery. */
@@ -1663,482 +1646,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         })) {
       return;
     }
-    if (request.method === "GET" && pathname === "/api/sessions") {
-      const projectId = searchParams.get("projectId");
-      json(response, await listSessions(projectId ? { penguinHome, projectId, projects } : scope));
-      return;
-    }
-    if (request.method === "POST" && pathname === "/api/sessions") {
-      const input = await bodyOf(request);
-      // A new conversation can open while other conversations run (Ctrl+N).
-      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
-      const title = typeof input.title === "string" && input.title.trim() ? input.title.trim().slice(0, 100) : "New chat";
-      const model = typeof input.model === "string" ? input.model.slice(0, 200) : "";
-      const projectId = typeof input.projectId === "string" ? input.projectId : selectedProjectId ?? "";
-      const project = requireProject(projectId);
-      const sessionWorkspace = project.workspace ?? workspace;
-      if (input.worktree !== undefined && typeof input.worktree !== "boolean") {
-        throw new RequestError(400, "worktree must be true or false.", "invalid_parameter", { parameter: "worktree" });
-      }
-      if (input.worktreeBase !== undefined && (input.worktree !== true || typeof input.worktreeBase !== "string")) {
-        throw new RequestError(400, "worktreeBase names a branch for a worktree chat.", "invalid_parameter", { parameter: "worktreeBase" });
-      }
-      if (input.worktree === true && !project.workspace) {
-        throw new WorkbenchError(409, "worktree_unsupported", "Choose a project folder before starting a worktree chat.");
-      }
-      const attachments = input.attachments === undefined ? [] : await normalizeSources(input.attachments, 16, 1024);
-      const session = await createSession({ workspace: sessionWorkspace, penguinHome, title, model, projectId, attachments });
-      if (input.worktree === true) {
-        // The chat exists first, so its ID names the folder and branch; it is removed again if Git fails.
-        try {
-          const { scope } = await workbenchContext(projectId);
-          const trusted = await trustFor(scope.workspace);
-          // Folders of deleted chats stay on disk but do not count towards the limit.
-          const live = (chatId: string) => loadSession({ id: chatId, penguinHome })
-            .then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
-          const worktree = await serialGitWrite(scope.workspace, () => createWorktree({
-            scope: { ...scope, trusted }, projectId, chatId: session.id, base: input.worktreeBase as string | undefined, live }));
-          try { await setSessionWorktree(session, worktree); }
-          catch (error) {
-            // A worktree no chat records would hold a branch and a slot: nothing in it is the user's work yet.
-            await serialGitWrite(scope.workspace, () => discardNewWorktree({ ...scope, trusted }, projectId, session.id)).catch(() => undefined);
-            throw error;
-          }
-        } catch (error) {
-          await deleteSession({ id: session.id, penguinHome }).catch(() => undefined);
-          throw error;
-        }
-      }
-      await markPastedImagesUsed(attachments.map((source) => source.path));
-      json(response, { id: session.id, projectId, workspace: session.workspace, attachments: session.attachments,
-        ...(session.worktree ? { worktree: worktreeView(session.worktree, session.workspace) } : {}) }, 201);
-      return;
-    }
-    const worktreeRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/worktree\/remove$/i);
-    if (worktreeRoute && request.method === "POST") {
-      const input = await bodyOf(request);
-      if (input.force !== undefined && typeof input.force !== "boolean") {
-        throw new RequestError(400, "force must be true or false.", "invalid_parameter", { parameter: "force" });
-      }
-      const id = worktreeRoute[1];
-      sessionGuard(id);
-      let payload: unknown;
-      deleting = true;
-      try {
-        // The lease keeps a run of this chat (in any window) from starting while its folder goes away.
-        const release = await claimSession(id, randomUUID());
-        try {
-          const session = await sessionById(id);
-          const worktree = session.worktree;
-          if (!worktree) throw new WorkbenchError(409, "worktree_failed", "This chat has no worktree.");
-          const project = session.projectId ? projectById(session.projectId) : undefined;
-          if (!project?.workspace) throw new WorkbenchError(409, "worktree_failed", "The chat's project folder is gone, so Git cannot remove its worktree.");
-          const { scope } = await workbenchContext(project.id);
-          const trusted = await trustFor(scope.workspace);
-          // Queue on the worktree too, so no Git write in it runs while its folder goes away.
-          const result = await serialGitWrite(worktree.path, () => serialGitWrite(scope.workspace, () => removeWorktree({
-            scope: { ...scope, trusted }, projectId: project.id, chatId: id, force: input.force === true })));
-          await setSessionWorktree(session, undefined, project.workspace);
-          chatFolderChanged(id, worktree.path);
-          payload = { ...result, session: sessionPayload(session) };
-        } finally { await release(); }
-      } finally { deleting = false; }
-      json(response, payload);
-      return;
-    }
-    const sourcesRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/sources$/i);
-    if (sourcesRoute) {
-      const [, id] = sourcesRoute;
-      const session = await sessionById(id);
-      if (request.method === "GET") {
-        json(response, { attachments: session.attachments });
-        return;
-      }
-      if (request.method === "PUT") {
-        sessionGuard(session.id);
-        const update = await bodyOf(request);
-        const attachments = await normalizeSources(update.attachments, 16, 1024);
-        deleting = true;
-        try { await updateSessionAttachments(session, attachments); }
-        finally { deleting = false; }
-        await markPastedImagesUsed(attachments.map((source) => source.path));
-        json(response, { attachments });
-        return;
-      }
-    }
-    if (request.method === "GET" && pathname === "/api/agents") {
-      const projectId = searchParams.get("projectId") ?? selectedProjectId;
-      const sessions = projectId ? (await listSessions({ penguinHome, projectId, projects })).slice(0, 25) : [];
-      const history = [];
-      for (const meta of sessions) {
-        const session = await sessionById(meta.id).catch(() => undefined);
-        if (!session) continue;
-        const queue: Array<{ name: string; args: Record<string, unknown> }> = [];
-        for (const event of session.events) {
-          if (event.role === "assistant") queue.splice(0, queue.length, ...(event.tool_calls ?? []));
-          if (event.role !== "tool") continue;
-          const call = queue.shift();
-          if (call?.name !== "task") continue;
-          try {
-            const result = JSON.parse(event.content ?? "");
-            if (result.agent) history.push({ ...result, prompt: call.args.prompt, session: meta.id, title: meta.title, at: event.timestamp });
-          } catch { /* Older tool results can be plain text. */ }
-        }
-      }
-      json(response, history.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 60));
-      return;
-    }
-    const workspaceRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/open-workspace$/i);
-    if (workspaceRoute && request.method === "POST") {
-      const session = await sessionById(workspaceRoute[1]);
-      if (!settings.openWorkspaceFolder) throw new RequestError(501, "Open Workspace Folder is available in the installed desktop application.");
-      const { runWorkspace } = chatContext(undefined, session);
-      const directory = await realpath(runWorkspace).catch(() => undefined);
-      if (!directory || !(await stat(directory).catch(() => undefined))?.isDirectory()) {
-        throw new RequestError(404, "The chat workspace folder is unavailable.");
-      }
-      await withDeadline(settings.openWorkspaceFolder(directory), HOST_CALL_LIMITS.openFolderMs,
-        "The file manager did not open the folder in time.");
-      json(response, { opened: true });
-      return;
-    }
-    const variantRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/variants$/i);
-    if (variantRoute && request.method === "PATCH") {
-      const { eventIndex, variant } = await bodyOf(request);
-      if (!Number.isInteger(eventIndex) || !Number.isInteger(variant)) throw new RequestError(400, "Choose a response variant.");
-      sessionGuard(variantRoute[1]);
-      deleting = true;
-      try {
-        const session = await sessionById(variantRoute[1]);
-        if (Number(eventIndex) < (runtimeLink(session.events)?.startEventIndex ?? 0)) {
-          throw new RequestError(400, "Previous segments are read-only.");
-        }
-        if (!await selectResponseVariant(session, Number(eventIndex), Number(variant))) {
-          throw new RequestError(404, "Response variant not found.");
-        }
-        json(response, sessionPayload(session));
-      } finally { deleting = false; }
-      return;
-    }
-    const branchRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/(fork|edit)$/i);
-    if (branchRoute && request.method === "POST") {
-      sessionGuard(branchRoute[1]);
-      const [, id, action] = branchRoute;
-      const input = await bodyOf(request);
-      const source = await sessionById(id);
-      if (runtimeLink(source.events)) throw new RequestError(400, "Change this conversation in its original runtime.");
-      const wholeChat = action === "fork" && input.eventIndex === undefined;
-      const index = input.eventIndex as number;
-      const selectedEvent = source.events[index];
-      if (!wholeChat && (!Number.isInteger(index) || selectedEvent?.responseVariant || selectedEvent?.role !== selectedEvent?.type ||
-          (selectedEvent?.type !== "user" && selectedEvent?.type !== "assistant"))) {
-        throw new RequestError(400, "Choose a user or assistant message event index.");
-      }
-      if (action === "edit" && selectedEvent?.type !== "user") {
-        throw new RequestError(400, "Only your own messages can be edited.");
-      }
-      if (action === "edit" && (typeof input.content !== "string" || !input.content.trim() || Buffer.byteLength(input.content) > 48 * 1024)) {
-        throw new RequestError(400, "Enter replacement text under 48 KiB.");
-      }
-      if (input.title !== undefined && (typeof input.title !== "string" || !input.title.trim() || input.title.length > 100)) {
-        throw new RequestError(400, "Enter a chat name under 100 characters.");
-      }
-      if (action === "edit" && Buffer.byteLength(JSON.stringify({
-        type: "user", role: "user", content: input.content, command: selectedEvent?.command,
-      })) > 64 * 1024 - 128) {
-        throw new RequestError(400, "The edited message exceeds the session event limit.");
-      }
-      sessionGuard(id);
-      deleting = true;
-      try {
-        if (action === "fork") {
-          const branch = await forkConversation(source, wholeChat ? undefined : index,
-            typeof input.title === "string" ? input.title.trim() : undefined);
-          json(response, { ...sessionPayload(branch), continueSession: false }, 201);
-        } else {
-          const release = await claimSession(id, randomUUID());
-          try { await editSessionMessage(source, index, input.content as string); }
-          finally { await release(); }
-          json(response, { ...sessionPayload(source), continueSession: true });
-        }
-      } finally { deleting = false; }
-      return;
-    }
-    const checkpointsRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/checkpoints$/i);
-    if (request.method === "GET" && checkpointsRoute) {
-      const session = await sessionById(checkpointsRoute[1]);
-      json(response, { checkpoints: await turnCheckpoints.list(session.id, session.events) });
-      return;
-    }
-    const checkpointRoute = pathname.match(/^\/api\/checkpoints\/([A-Za-z0-9._-]{1,128})(\/restore)?$/);
-    if (checkpointRoute && request.method === "GET" && !checkpointRoute[2]) {
-      const checkpoint = await turnCheckpoints.find(checkpointRoute[1]);
-      json(response, await turnCheckpoints.detail(checkpoint, (await sessionById(checkpoint.sessionId)).events));
-      return;
-    }
-    if (checkpointRoute && request.method === "POST" && checkpointRoute[2]) {
-      const { paths } = parseCheckpointRestore(await bodyOf(request));
-      const { sessionId } = await turnCheckpoints.find(checkpointRoute[1]);
-      sessionGuard(sessionId);
-      let payload: unknown;
-      deleting = true;
-      try {
-        // The lease keeps a run of this conversation (in any window) from editing the same files meanwhile.
-        const release = await claimSession(sessionId, randomUUID());
-        try {
-          const session = await sessionById(sessionId);
-          const checkpoint = await turnCheckpoints.find(checkpointRoute[1]);
-          const { runWorkspace, runPrefs } = chatContext(undefined, session);
-          const config = await chatConfig(runWorkspace, runPrefs);
-          const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
-          const result = await turnCheckpoints.restore(checkpoint, { workspace: runWorkspace, paths,
-            isDenied: (file) => sandbox.isToolPathDenied(file), assertWritable: (file) => sandbox.validateWritePath(file) });
-          if (result.restored.length) {
-            try { await recordCheckpointRestore(session, checkpoint, result); }
-            catch {
-              throw new RequestError(500, "The files were restored, but the conversation could not record it.", "audit_failed", { ...result });
-            }
-          }
-          payload = { ...result, session: sessionPayload(session) };
-        } finally { await release(); }
-      } finally { deleting = false; }
-      // Answered once the lease is free, so an immediate next restore is not refused as busy.
-      json(response, payload);
-      return;
-    }
-    const usageRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/usage$/i);
-    if (request.method === "GET" && usageRoute) {
-      const session = await sessionById(usageRoute[1]);
-      json(response, { tokenUsage: summarizeTokenUsage(session.events) });
-      return;
-    }
-    const modelSelectionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/model-selection$/i);
-    if ((request.method === "DELETE" || request.method === "PATCH") && modelSelectionRoute) {
-      const selection = request.method === "PATCH" ? await bodyOf(request) : undefined;
-      sessionGuard(modelSelectionRoute[1]);
-      let payload: { model: ChatSettings["model"] } | { runtimeSelection: ChatSettings["runtimeSelection"] };
-      deleting = true;
-      try {
-        const release = await claimSession(modelSelectionRoute[1], randomUUID());
-        try {
-          const session = await sessionById(modelSelectionRoute[1]);
-          const activeRuntimeId = session.runtimeSegments.at(-1)?.runtime ?? defaultRuntime.id;
-          const activeRuntime = runtimeFor(activeRuntimeId);
-          if (activeRuntimeId === defaultRuntime.id) {
-            // Penguin chats save a provider model; a vendor selection belongs to another runtime.
-            if (selection && "runtimeSelection" in selection) {
-              throw new RequestError(400, "Choose a model from the active runtime.");
-            }
-            let model: ChatSettings["model"] = null;
-            if (selection) {
-              if (typeof selection.provider !== "string" || typeof selection.model !== "string") {
-                throw new RequestError(400, "Choose a provider and model.");
-              }
-              const { runPrefs, savedPrefs } = chatContext(undefined, session);
-              // Saving the chat's own model again is not a new choice.
-              if (!runPrefs.providers?.some(({ id, models }) => id === selection.provider && models.includes(String(selection.model)))) {
-                assertModelEnabled(savedPrefs, selection.provider, selection.model);
-              }
-              assertModelSelection(runPrefs, selection.provider, selection.model);
-              model = { provider: selection.provider, model: selection.model };
-            }
-            await appendSessionEvent(session, { type: "meta", chatSettings: { model } });
-            payload = { model };
-          } else if (activeRuntime?.session === "vendor") {
-            // External runtimes save their own model and reasoning effort.
-            let runtimeSelection: ChatSettings["runtimeSelection"] = null;
-            if (selection) {
-              if (!("runtimeSelection" in selection)) throw new RequestError(400, "Choose a model from the active runtime.");
-              runtimeSelection = parseRuntimeSelection(selection.runtimeSelection);
-            }
-            await appendSessionEvent(session, { type: "meta", chatSettings: { runtimeSelection } });
-            payload = { runtimeSelection };
-          } else {
-            throw new RequestError(400, "Choose a model from the active runtime.");
-          }
-        } finally { await release(); }
-      } finally { deleting = false; }
-      json(response, payload);
-      return;
-    }
-    const subagentRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/subagents\/([^/]{1,1024})$/i);
-    if (subagentRoute && request.method === "GET") {
-      // Read-only: a finished helper's saved transcript, revalidated on read.
-      // Older chats without a saved file get the timeline's helper details.
-      let subagentId = "";
-      try { subagentId = decodeURIComponent(subagentRoute[2]); } catch { /* not found below */ }
-      const session = await sessionById(subagentRoute[1]);
-      const events = session.events.filter((event) => !(event.type === "meta" && event.id === session.id));
-      const known = validSubagentId(subagentId)
-        ? conversationActivity(chatTimeline(session.id, events), events).subagents.find(({ id }) => id === subagentId) : undefined;
-      const saved = validSubagentId(subagentId) ? await subagentTranscripts.read(session.id, subagentId) : undefined;
-      if (!known && !saved) throw new RequestError(404, "This helper is not part of this conversation.", "subagent_not_found");
-      const runtime = saved?.runtime ?? known?.runtime;
-      const runtimeLabel = saved?.runtimeLabel ?? known?.runtimeLabel;
-      const model = saved?.model ?? known?.model;
-      const provider = saved?.provider ?? known?.provider;
-      const delegated = saved?.delegated ?? known?.delegated;
-      json(response, { subagent: {
-        id: subagentId,
-        name: known?.name ?? saved!.name,
-        status: known?.status ?? saved!.status,
-        task: saved?.task ?? known?.task ?? "",
-        taskTruncated: saved ? saved.taskTruncated : known?.taskTruncated === true,
-        summary: saved?.summary ?? known?.summary ?? null,
-        summaryTruncated: saved ? saved.summaryTruncated : known?.summaryTruncated === true,
-        error: saved?.error ?? known?.error ?? null,
-        turns: saved?.turns ?? known?.turns ?? null,
-        toolsUsed: saved?.toolsUsed ?? known?.toolsUsed ?? [],
-        durationMs: saved?.durationMs ?? known?.durationMs ?? null,
-        startedAt: saved?.startedAt ?? known?.startedAt ?? null,
-        finishedAt: saved?.finishedAt ?? known?.finishedAt ?? null,
-        hasTranscript: Boolean(saved),
-        truncated: saved?.truncated ?? false,
-        entries: saved?.entries ?? [],
-        ...(runtime ? { runtime } : {}),
-        ...(runtimeLabel ? { runtimeLabel } : {}),
-        ...(model ? { model } : {}),
-        ...(provider ? { provider } : {}),
-        ...(delegated ? { delegated: true } : {}),
-      } });
-      return;
-    }
-    const switchRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/runtime$/i);
-    if (switchRoute && request.method === "POST") {
-      const input = await bodyOf(request);
-      const runtime = runtimeFor(input.runtime);
-      if (!runtime) throw new RequestError(400, "Choose a supported runtime.");
-      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
-      if (runs.bySession(switchRoute[1])) throw new RequestError(409, "Stop the current turn before switching runtimes.", "session_busy");
-      const slot = runs.begin({ id: randomUUID(), kind: "switch", sessionId: switchRoute[1] });
-      const { id, abort } = slot;
-      response.on("close", () => abort.abort());
-      let release: (() => Promise<void>) | undefined;
-      try {
-        release = await claimSession(switchRoute[1], id);
-        const session = await sessionById(switchRoute[1]);
-        const previous = runtimeLink(session.events);
-        if ((previous?.runtime ?? defaultRuntime.id) === runtime.id) {
-          json(response, sessionPayload(session));
-          return;
-        }
-        const { runPrefs, runWorkspace, project } = chatContext(undefined, session);
-        if (runWorkspace !== session.workspace) throw new RequestError(400, "Restore the original workspace before switching.");
-        const config = await chatConfig(runWorkspace, runPrefs);
-        const preset = input.permissionPreset ?? chatSettings(session.events).permissionPreset ?? activePermissionPreset(runPrefs, config);
-        const segmentSettings: ChatSettings = {};
-        if (runtime.modelSource === "provider" && input.runtimeSelection !== undefined) {
-          const { provider, model, effort } = record(input.runtimeSelection);
-          const owner = provider ?? modelSelection(config, runPrefs).provider;
-          if (typeof owner !== "string" || typeof model !== "string" || (effort !== undefined && !isReasoningMode(effort))) {
-            throw new RequestError(400, "Choose a valid provider, model and reasoning effort.");
-          }
-          assertModelSelection(runPrefs, owner, model);
-          segmentSettings.model = { provider: owner, model };
-          if (isReasoningMode(effort)) segmentSettings.reasoning = effort;
-        }
-        const plan = await planRuntimeTurn({ runtime, input: { permissionPreset: preset, confirmFullAccess: input.confirmFullAccess,
-          runtimeSelection: input.runtimeSelection, reasoning: segmentSettings.reasoning },
-          config, runPrefs, savedChat: segmentSettings, requestedSession: session, runWorkspace,
-          workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags: await runFlags(runWorkspace), attachments: session.attachments,
-          readOnlyCommand: false, isChatRun: true, key: settings.preferences?.key });
-        if (plan.policy === "full-access" && (input.permissionPreset !== "full-access" || input.confirmFullAccess !== true)) {
-          throw new RequestError(400, "Confirm Full Access for the new runtime or select a restricted preset.", "full_access_unconfirmed");
-        }
-        const inventory = runtime.mcp === "shared-https"
-          ? await inventoryFor(config, await pluginRegistry.list(), runWorkspace, runPrefs) : undefined;
-        const mcp = inventory
-          ? await runtimeMcp(runtime, await inventory.activeIds(runtime), runWorkspace, runPrefs.mcp, () => {})
-          : { shared: [], secrets: [] };
-        const handoff = buildHandoff(session.events, mcp.secrets);
-        const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)]);
-        const opened = await openHandoff(runtime, session.id, runWorkspace, handoff, plan.runtimeSelection,
-          mcp.shared, mcp.secrets, signal);
-        signal.throwIfAborted();
-        await appendRuntimeSegment(session, { runtime: runtime.id, label: runtime.label, threadId: opened.threadId },
-          handoff, { ...segmentSettings, permissionPreset: plan.permissionPreset, runtimeSelection: plan.runtimeSelection,
-            runtimeConfiguration: opened.configuration });
-        await release();
-        release = undefined;
-        json(response, sessionPayload(session));
-      } finally {
-        try { await release?.(); }
-        finally { runs.end(id); }
-      }
-      return;
-    }
-    const permissionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/permission$/i);
-    if (request.method === "PATCH" && permissionRoute) {
-      const { preset, confirmFullAccess } = await bodyOf(request);
-      if (!isPermissionPreset(preset)) throw new RequestError(400, "Choose a supported permission preset.");
-      sessionGuard(permissionRoute[1]);
-      deleting = true;
-      try {
-        const session = await sessionById(permissionRoute[1]);
-        // Compare effective access: `custom` over a sandbox-off fallback is Full Access too.
-        const { runPrefs, runWorkspace } = chatContext(undefined, session);
-        const config = await chatConfig(runWorkspace, runPrefs);
-        const fallback = permissionFallback(runPrefs, config);
-        const prevAccess = resolveEffectiveAccess(chatSettings(session.events).permissionPreset ??
-          activePermissionPreset(runPrefs, config), fallback);
-        const nextAccess = resolveEffectiveAccess(preset, fallback);
-        if (requiresFullAccessConfirmation(nextAccess, prevAccess) && confirmFullAccess !== true) {
-          throw new RequestError(400, "Confirm Full Access before enabling it for this chat.", "full_access_unconfirmed");
-        }
-        const release = await claimSession(session.id, randomUUID());
-        try { await appendSessionEvent(session, { type: "meta", chatSettings: { permissionPreset: preset } }); }
-        finally { await release(); }
-        let permissions: Awaited<ReturnType<typeof permissionView>> | undefined;
-        try { permissions = await permissionView(await sessionById(session.id)); } catch { permissions = undefined; }
-        json(response, { preset, ...(permissions ? { permissions } : {}) });
-      } finally { deleting = false; }
-      return;
-    }
-    const sessionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})(\/export)?$/i);
-    if (sessionRoute) {
-      const [, id, download] = sessionRoute;
-      if (request.method === "GET") {
-        const session = await sessionById(id);
-        if (download) {
-          // loadSession reads one atomically replaced version of the file.
-          const running = Boolean(await sessionRunOwner(penguinHome, session.id).catch(() => undefined));
-          response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8" });
-          response.end(exportSessionMarkdown(session, { runInProgress: running }));
-        } else {
-          json(response, sessionPayload(session));
-        }
-        return;
-      }
-      if (["DELETE", "PATCH"].includes(request.method ?? "") && !download) {
-        const update = request.method === "PATCH" ? await bodyOf(request) : undefined;
-        if (update && (typeof update.title !== "string" || !update.title.trim() || update.title.length > 100)) {
-          throw new RequestError(400, "Enter a chat name under 100 characters.");
-        }
-        if (typeof update?.title === "string") {
-          // Renaming only rewrites the header through the session's serialized,
-          // locked writer, so it is safe while a run appends to the transcript.
-          if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
-          await renameSession(await sessionById(id), update.title.trim());
-          json(response, { id, title: redactSecretsInString(update.title.trim()) });
-          return;
-        }
-        sessionGuard(id);
-        deleting = true;
-        try {
-          await sessionById(id);
-          const release = await claimSession(id, randomUUID());
-          // Sidechat responses stop and their record is removed with the transcript.
-          const reopen = await sidechats.closeSessions([id]);
-          try { await deleteSession({ id, penguinHome }); }
-          finally { reopen(); await release(); }
-          secretVault.clear(id);
-        } finally {
-          deleting = false;
-        }
-        json(response, { id });
-        return;
-      }
-    }
+    // The conversation routes (sessions-api.ts).
+    const sessionRoutes: SessionRouteContext = {
+      settings, workspace, penguinHome, scope, projects, selectedProjectId, pluginRegistry, runs, sidechats, secretVault,
+      subagentTranscripts, turnCheckpoints,
+      get deleting() { return deleting; },
+      set deleting(value) { deleting = value; },
+      sessionGuard, sessionById, claimSession, projectById, requireProject, chatContext, chatConfig, workbenchContext, trustFor, runFlags,
+      serialGitWrite, worktreeView, chatFolderChanged, sessionPayload, permissionView, forkConversation, inventoryFor, runtimeMcp,
+    };
+    if (SESSION_ROUTES.test(pathname) &&
+        await handleSessionRoute(request, response, new URL(request.url ?? "/", `http://${host}`), sessionRoutes)) return;
 
     if (request.method === "POST" && pathname === "/api/approval") {
       const { id, allow, answers, content, remember, runId, instruction } = await bodyOf(request);
