@@ -206,6 +206,8 @@
             <label class="sr-only" for="prompt">Message Code Penguin</label>
             <div id="pending-attachments" class="attachment-list" role="group" contenteditable="plaintext-only" aria-label="Message Code Penguin with context" aria-controls="slash-palette mention-palette" aria-describedby="send-hint send-reason prompt-count" hidden></div>
             <textarea aria-label="Message Code Penguin" aria-describedby="send-hint send-reason prompt-count" id="prompt" placeholder="Ask Code Penguin · / skills &amp; commands · @ plugins, files &amp; sessions" rows="1" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
+            <div id="composer-markdown" class="composer-markdown" role="textbox" aria-multiline="true" contenteditable="true" aria-label="Message Code Penguin with formatting" aria-controls="slash-palette mention-palette" aria-describedby="send-hint send-reason prompt-count" hidden></div>
+            <button id="markdown-toggle" type="button" class="quiet-button" aria-label="Show formatted Markdown" title="Show formatted Markdown" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-markdown"></use></svg></button>
             <div id="draft-links"></div>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Skills and slash commands" hidden></div>
