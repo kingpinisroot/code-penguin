@@ -51,6 +51,24 @@ const desktopAssetsPlugin = {
       }
       return { contents: `${parts.join("\n\n")}\n`, loader: "copy", watchFiles };
     });
+    build.onLoad({ filter: /[\\/]src[\\/]desktop[\\/]index\.html$/ }, async (args) => {
+      const dir = dirname(args.path);
+      const html = await readFile(args.path, "utf8");
+      const watchFiles = [args.path];
+      const out = [];
+      for (const line of html.split("\n")) {
+        const match = line.match(/^[ \t]*<!--\s*@include\s+([^\s]+)\s*-->[ \t]*$/);
+        if (match) {
+          const partPath = resolveDesktopAsset(dir, match[1]);
+          watchFiles.push(partPath);
+          const content = await readFile(partPath, "utf8");
+          out.push(content.endsWith("\n") ? content.slice(0, -1) : content);
+        } else {
+          out.push(line);
+        }
+      }
+      return { contents: out.join("\n"), loader: "copy", watchFiles };
+    });
   },
 };
 
