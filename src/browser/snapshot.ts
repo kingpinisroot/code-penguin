@@ -1,4 +1,4 @@
-import { BROWSER_LIMITS, REF, UNTRUSTED, type ElementInfo } from "./specs.js";
+import { BROWSER_LIMITS, REF, type ElementInfo } from "./specs.js";
 import type { BrowserSnapshotElement, BrowserToolResult } from "./agent.js";
 
 // ---------------------------------------------------------------------------
