@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BROWSER_POOL_LIMITS, BrowserPool, browserSlotLabel } from "../../src/browser/pool.ts";
+import { BROWSER_POOL_LIMITS, BrowserPool, browserNavigationContext, browserSlotLabel } from "../../src/browser/pool.ts";
 
 const JPEG = (size) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(size)]);
 
@@ -463,4 +463,141 @@ test("non-browser runs restore a pre-loaded primary owner, ignore about:blank an
   assert.equal(after.activeSlotId, "primary");
   assert.equal(asyncNav.adapters.get(slotB.slotId).destroyed, true);
   slotA.end();
+});
+
+const slotOf = (pool, id) => pool.getState().slots.find((slot) => slot.id === id);
+const ownerOf = (pool, id) => (({ projectId, sessionId, label, used }) => [projectId, sessionId, label, used])(slotOf(pool, id));
+
+test("slots carry their project, validate it and restore it after a run that never used the browser", async () => {
+  const { pool } = harness();
+  assert.equal(slotOf(pool, "primary").projectId, null);
+  const a = pool.bind("run-a", { sessionId: "sa", projectId: "alpha", label: "Chat A" });
+  assert.equal(slotOf(pool, "primary").projectId, "alpha");
+  await a.execute("browserNavigate", { url: "https://a.example/" }, allow);
+  a.end();
+  assert.deepEqual(ownerOf(pool, "primary"), ["alpha", "sa", "Chat A", true]);
+  const invalid = pool.bind("run-b", { sessionId: "sb", projectId: "x".repeat(BROWSER_POOL_LIMITS.projectId + 1) });
+  assert.equal(slotOf(pool, invalid.slotId).projectId, null, "an oversized project ID is dropped");
+  invalid.end();
+
+  const unused = pool.bind("run-c", { sessionId: "sc", projectId: "beta" });
+  unused.end();
+  const blank = harness();
+  blank.pool.bind("run-a", { sessionId: "sa", projectId: "alpha" }).end();
+  assert.deepEqual(ownerOf(blank.pool, "primary"), [null, null, "Browser", false], "an unused primary belongs to nobody");
+
+  const single = harness({ maxSlots: 1 });
+  const owner = single.pool.bind("run-a", { sessionId: "sa", projectId: "alpha", label: "Chat A" });
+  await owner.execute("browserNavigate", { url: "https://a.example/" }, allow);
+  owner.end();
+  const borrower = single.pool.bind("run-b", { sessionId: "sb", projectId: "beta", label: "Chat B" });
+  assert.equal(slotOf(single.pool, "primary").projectId, "beta");
+  borrower.end();
+  assert.deepEqual(ownerOf(single.pool, "primary"), ["alpha", "sa", "Chat A", true]);
+});
+
+test("navigating from another project opens its own slot and keeps the first project's page", async () => {
+  const { pool, adapters } = harness();
+  pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  await pool.navigate("https://alpha.example/", { projectId: "alpha", sessionId: "sa" });
+  assert.deepEqual(ownerOf(pool, "primary"), ["alpha", "sa", "Browser", true]);
+
+  let state = await pool.navigate("https://beta.example/", { projectId: "beta", sessionId: "sb", label: "Beta\nchat" });
+  assert.equal(state.activeSlotId, "tab:1");
+  assert.equal(state.url, "https://beta.example/");
+  assert.deepEqual(ownerOf(pool, "tab:1"), ["beta", "sb", "Beta chat", true]);
+  assert.equal(adapters.get("primary").current.url, "https://alpha.example/");
+  assert.equal(adapters.get("primary").viewVisible, false);
+  assert.equal(adapters.get("tab:1").viewVisible, true);
+
+  // Back in the first project: its chat's slot is reused, never a third one.
+  state = await pool.navigate("https://alpha.example/two", { projectId: "alpha", sessionId: "sa" });
+  assert.deepEqual([state.activeSlotId, state.url, pool.size], ["primary", "https://alpha.example/two", 2]);
+  // Without a context, or inside the project, the active slot navigates as before and keeps its owner.
+  await pool.navigate("https://alpha.example/three");
+  await pool.navigate("https://alpha.example/four", { projectId: "alpha", sessionId: "other" });
+  assert.deepEqual(ownerOf(pool, "primary"), ["alpha", "sa", "Browser", true]);
+  assert.equal(adapters.get("tab:1").current.url, "https://beta.example/");
+  // The chat's next run continues on the page the user opened.
+  assert.equal(pool.bind("run-b", { sessionId: "sb", projectId: "beta" }).slotId, "tab:1");
+});
+
+test("runs and refused addresses leave another project's page alone", async () => {
+  const { pool } = harness();
+  await pool.navigate("https://alpha.example/", { projectId: "alpha" });
+  const beta = pool.bind("run-b", { sessionId: "sb", projectId: "beta" });
+  assert.equal(beta.slotId, "run:run-b", "an unowned page of another project is not taken over");
+  beta.end();
+  const alpha = pool.bind("run-a", { sessionId: "sa", projectId: "alpha" });
+  assert.equal(alpha.slotId, "primary", "the project's own run can inspect the page the user opened");
+
+  // Beta's address goes to a new slot; a refusal removes that slot again.
+  const refusing = harness();
+  await refusing.pool.navigate("https://alpha.example/", { projectId: "alpha" });
+  const createSlot = refusing.pool.options.createSlot;
+  refusing.pool.options.createSlot = (context) => Object.assign(createSlot(context), {
+    async navigate() { throw new Error("This address cannot be opened in the workbench browser."); },
+  });
+  await assert.rejects(refusing.pool.navigate("file:///etc/passwd", { projectId: "beta" }), /cannot be opened/);
+  assert.deepEqual(refusing.pool.getState().slots.map(({ id }) => id), ["primary"]);
+  assert.equal(refusing.pool.getState().activeSlotId, "primary");
+  assert.ok(refusing.adapters.get("tab:1").destroyed);
+
+  const full = harness({ maxSlots: 1 });
+  await full.pool.navigate("https://alpha.example/", { projectId: "alpha", sessionId: "sa" });
+  const running = full.pool.bind("run-a", { sessionId: "sa", projectId: "alpha" });
+  await assert.rejects(full.pool.navigate("https://beta.example/", { projectId: "beta" }), /belongs to a running conversation/);
+  assert.equal(full.adapters.get("primary").current.url, "https://alpha.example/");
+  running.end();
+  await full.pool.navigate("https://beta.example/", { projectId: "beta", sessionId: "sb" });
+  assert.deepEqual(ownerOf(full.pool, "primary").slice(0, 2), ["beta", "sb"], "a single idle slot changes hands");
+});
+
+test("closing an idle used primary leaves a fresh blank one; a running or blank primary cannot close", async () => {
+  const { pool, adapters, changes } = harness();
+  pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  assert.throws(() => pool.closeSlot("primary"), /main browser cannot be closed/, "blank");
+  const a = pool.bind("run-a", { sessionId: "sa", projectId: "alpha", label: "Chat A" });
+  await a.execute("browserNavigate", { url: "https://a.example/" }, allow);
+  assert.throws(() => pool.closeSlot("primary"), /main browser cannot be closed/, "running");
+  a.end();
+
+  const old = adapters.get("primary");
+  const before = changes();
+  let state = pool.closeSlot("primary");
+  assert.ok(old.destroyed);
+  assert.notEqual(adapters.get("primary"), old);
+  assert.equal(adapters.get("primary").viewVisible, true, "the blank primary takes the view's place");
+  assert.deepEqual([state.activeSlotId, state.url, state.slots.length], ["primary", "", 1]);
+  assert.deepEqual(ownerOf(pool, "primary"), [null, null, "Browser", false]);
+  assert.equal(changes(), before + 1);
+  old.context.onChange();
+  assert.equal(changes(), before + 1, "a late event of the closed page is ignored");
+  assert.equal(old.context.isVisible(), false);
+  assert.throws(() => pool.closeSlot("primary"), /main browser cannot be closed/);
+
+  // Another tab of the same project is shown next; another project's tab is not.
+  await pool.navigate("https://alpha.example/", { projectId: "alpha", sessionId: "sa" });
+  const second = pool.bind("run-b", { sessionId: "sb", projectId: "alpha" });
+  await second.execute("browserNavigate", { url: "https://alpha.example/b" }, allow);
+  second.end();
+  const other = pool.bind("run-c", { sessionId: "sc", projectId: "beta" });
+  await other.execute("browserNavigate", { url: "https://beta.example/" }, allow);
+  other.end();
+  state = pool.closeSlot("primary");
+  assert.equal(state.activeSlotId, "run:run-b");
+  assert.equal(adapters.get("run:run-b").viewVisible, true);
+  assert.deepEqual(state.slots.map(({ id }) => id), ["primary", "run:run-b", "run:run-c"], "the primary stays the first tab");
+  state = pool.closeSlot("run:run-b");
+  assert.equal(state.activeSlotId, "primary");
+  assert.equal(adapters.get("run:run-c").viewVisible, false);
+});
+
+test("a navigation context from the renderer is checked and clipped", () => {
+  assert.equal(browserNavigationContext(undefined), undefined);
+  assert.deepEqual(browserNavigationContext({ projectId: "alpha", sessionId: null, extra: "dropped" }), { projectId: "alpha", sessionId: null });
+  assert.equal(Array.from(browserNavigationContext({ label: "x".repeat(300) }).label).length, BROWSER_POOL_LIMITS.label);
+  for (const invalid of ["alpha", [], { projectId: 1 }, { projectId: "" }, { sessionId: "x".repeat(129) }, { label: {} }]) {
+    assert.throws(() => browserNavigationContext(invalid), /Invalid browser navigation context/);
+  }
 });

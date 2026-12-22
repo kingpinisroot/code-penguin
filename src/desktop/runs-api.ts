@@ -759,7 +759,7 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
     };
     if (browserBinding && !browserReason) {
       if (browserBinding.concurrent === true) {
-        browser = browserBinding.bind(id, { ...browserOptions, sessionId: active.sessionId ?? null, label: browserLabel });
+        browser = browserBinding.bind(id, { ...browserOptions, sessionId: active.sessionId ?? null, projectId, label: browserLabel });
         if (!browser) browserReason = BROWSER_BUSY_REASON;
       } else if (ctx.browserOwner && runs.get(ctx.browserOwner)) browserReason = BROWSER_BUSY_REASON;
       else {

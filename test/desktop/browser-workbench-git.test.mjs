@@ -949,6 +949,144 @@ test("browser sessions follow chat selection, keep background agents hidden and 
   assert.ok(await evaluate('q("#workbench").hidden'));
 });
 
+test("browser tabs belong to their project, return with it and close when idle, primary included", threadBrowser, async t => {
+  const projects = [];
+  let activeProjectId = "alpha";
+  const { send, evaluate, until } = await threadPage(t, async (_create, { workspace, home }) => {
+    const other = join(home, "other");
+    await mkdir(other);
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] }, { id: "beta", name: "Beta", workspace: other, sources: [] });
+    for (const [title, projectId, folder] of [["Alpha chat", "alpha", workspace], ["Alpha notes", "alpha", workspace], ["Beta chat", "beta", other]]) {
+      await createSession({ workspace: folder, penguinHome: home, model: "fixture", title, projectId });
+    }
+  }, {
+    get: () => ({ projects, activeProjectId }), keyStorage: () => false, key: async () => undefined,
+    save: async update => { if (update.kind === "projectActivate") activeProjectId = update.id; },
+  }, `
+    window.calls = [];
+    window.blank = () => ({ id: "primary", kind: "primary", label: "Browser", sessionId: null, projectId: null, runId: null, url: "", used: false });
+    window.pool = { visible: false, activeSlotId: "primary", slots: [blank()] };
+    // Like the main process: the top-level fields describe the active slot.
+    window.poolState = () => {
+      const active = pool.slots.find(slot => slot.id === pool.activeSlotId);
+      return { title: active.url, loading: false, canGoBack: Boolean(active.url), canGoForward: false, error: null,
+        agent: active.runId ? { runId: active.runId, status: "running", activity: [] } : null,
+        ...pool, url: active.url, slots: pool.slots.map(slot => ({ ...slot, active: slot === active, agentActive: Boolean(slot.runId) })) };
+    };
+    window.penguinDesktop = { browser: {
+      onState(callback) { window.emitState = () => callback(poolState()); return () => {}; },
+      async show() { calls.push(["show", pool.activeSlotId]); pool.visible = true; return poolState(); },
+      async hide() { pool.visible = false; return poolState(); },
+      async setBounds() {},
+      async getState() { return poolState(); },
+      async navigate(url, context) {
+        calls.push(["navigate", url, context]);
+        let slot = pool.slots.find(slot => slot.id === pool.activeSlotId);
+        if (slot.projectId && slot.projectId !== context.projectId) {
+          slot = { ...blank(), id: "tab:1", kind: "run" };
+          pool.slots.push(slot);
+          pool.activeSlotId = slot.id;
+        }
+        Object.assign(slot, { url, used: true, projectId: context.projectId, sessionId: slot.sessionId ?? context.sessionId });
+        return poolState();
+      },
+      async select(id) { calls.push(["select", id]); pool.activeSlotId = id; return poolState(); },
+      async closeSlot(id) {
+        calls.push(["closeSlot", id]);
+        pool.slots = pool.slots.filter(slot => slot.id !== id);
+        if (id === "primary") pool.slots.unshift(blank());
+        pool.activeSlotId = "primary";
+        return poolState();
+      }
+    } };
+  `);
+  const open = async title => {
+    await until(`[...document.querySelectorAll(".session")].some(row => row.querySelector("span").textContent === ${JSON.stringify(title)} && !row.disabled)`);
+    await evaluate(`[...document.querySelectorAll(".session")].find(row => row.querySelector("span").textContent === ${JSON.stringify(title)}).click()`);
+    await until(`q("#breadcrumb").textContent === ${JSON.stringify(title)} && !q("#runtime").disabled`);
+  };
+  const project = async (id, name) => {
+    await evaluate(`q("#projects [data-project=${id}]").click()`);
+    await until(`q("#workspace-name").textContent === ${JSON.stringify(name)} && !q("#runtime").disabled`);
+  };
+  const tabs = () => evaluate(`q("#browser-slots").hidden ? [] : [...document.querySelectorAll(".browser-slot-item")]
+    .map(item => [item.dataset.slotId, item.querySelector("[role=tab]").ariaSelected, Boolean(item.querySelector(".browser-slot-close"))])`);
+  const go = value => evaluate(`q("#browser-url").value = ${JSON.stringify(value)}; q("#browser-toolbar").requestSubmit()`);
+
+  await open("Alpha chat");
+  const alphaId = await evaluate('q(".session-row[aria-current]").dataset.sessionId');
+  await evaluate('q("#activity-toggle").click(); q("#tab-browser").click()');
+  await until("pool.visible");
+  assert.deepEqual(await tabs(), [], "a single blank browser needs no tab");
+  await go("https://alpha.example/");
+  await until('q("#browser-url").value === "https://alpha.example/" && !q("#browser-empty")');
+  assert.deepEqual(await evaluate('calls.find(([name]) => name === "navigate")'),
+    ["navigate", "https://alpha.example/", { projectId: "alpha", sessionId: alphaId }]);
+  assert.deepEqual(await tabs(), [["primary", "true", true]], "a single used tab can be closed");
+
+  // A second chat's run in the same project, still working when the user leaves.
+  await evaluate(`pool.slots.push({ id: "run:a2", kind: "run", label: "Alpha notes with a title far too long for one narrow tab", sessionId: "notes", projectId: "alpha",
+    runId: "a2", url: "https://alpha.example/notes", used: true }); pool.slots[0].label = "Alpha chat with a title far too long for one narrow tab"; emitState()`);
+  assert.deepEqual(await tabs(), [["primary", "true", true], ["run:a2", "false", false]]);
+  await evaluate('q("[data-slot-id=\\"run:a2\\"] .browser-slot").click()');
+  await until('!q("#browser-agent").hidden');
+
+  await project("beta", "Beta");
+  await until("!pool.visible");
+  assert.deepEqual(await tabs(), []);
+  assert.deepEqual(await evaluate(`[q("#browser-url").value, q("#browser-empty")?.dataset.state, q("#browser-empty")?.textContent.includes("Start browsing"),
+    q("#browser-agent").hidden, q("#browser-back").disabled, q("#browser-reload").disabled, q("#browser-status").textContent, pool.slots.length]`),
+    ["", "empty", true, true, true, true, "Enter an address to start browsing.", 2]);
+  // Alpha's run keeps sending events; none of them reaches this project.
+  await evaluate('calls.length = 0; pool.slots[1].url = "https://alpha.example/secret"; emitState()');
+  await evaluate("new Promise(resolve => setTimeout(resolve, 100))");
+  assert.deepEqual(await evaluate(`[pool.visible, q("#browser-url").value, q("#panel-browser").textContent.includes("alpha.example"), calls]`), [false, "", false, []]);
+
+  await open("Beta chat");
+  if (await evaluate('q("#workbench").hidden')) await evaluate('q("#activity-toggle").click(); q("#tab-browser").click()');
+  await go("https://beta.example/");
+  await until('pool.visible && q("#browser-url").value === "https://beta.example/"');
+  assert.deepEqual((await tabs()).filter(([id]) => id !== "tab:1"), []);
+  assert.equal(await evaluate('pool.slots.find(slot => slot.id === "primary").url'), "https://alpha.example/");
+
+  // Returning restores the chat's own tab; coming back again restores beta's.
+  await project("alpha", "Alpha");
+  await open("Alpha chat");
+  await until('pool.activeSlotId === "primary" && q("#browser-url").value === "https://alpha.example/"');
+  assert.deepEqual((await tabs()).map(([id]) => id), ["primary", "run:a2"]);
+  await project("beta", "Beta");
+  await until('pool.activeSlotId === "tab:1" && q("#browser-url").value === "https://beta.example/"');
+  await project("alpha", "Alpha");
+  await open("Alpha chat");
+  await until('pool.activeSlotId === "primary"');
+
+  // Every close button stays inside its tab and inside the visible strip.
+  await evaluate('pool.slots[1].runId = null; emitState()');
+  if (await evaluate('q("#workbench").hidden')) await evaluate('q("#activity-toggle").click(); q("#tab-browser").click()');
+  await until('document.querySelectorAll(".browser-slot-close").length === 2');
+  for (const width of [1280, 1000, 390]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 760, deviceScaleFactor: 1, mobile: false });
+    await until(`innerWidth === ${width}`);
+    if (await evaluate('q("#workbench").hidden')) await evaluate('q("#activity-toggle").click(); q("#tab-browser").click()');
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll(".browser-slot-item")].flatMap(item => {
+      item.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      const close = item.lastElementChild.getBoundingClientRect(), tab = item.firstElementChild.getBoundingClientRect();
+      const box = item.getBoundingClientRect(), strip = q("#browser-slots").getBoundingClientRect();
+      return close.width >= 20 && close.right <= box.right && close.right <= strip.right + .5 && tab.right <= close.left + .5 && box.width <= 240.5 ? []
+        : [[item.dataset.slotId, close.left, close.right, tab.right, box.right, strip.right]];
+    })`), [], `${width}px window`);
+  }
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 760, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await evaluate('q("#browser-slots").scrollWidth <= q("#browser-slots").clientWidth + 1'), "two long titles fit side by side");
+
+  await evaluate('calls.length = 0; q("[data-slot-id=\\"run:a2\\"] .browser-slot-close").click()');
+  await until('document.querySelectorAll(".browser-slot-item").length === 1');
+  await evaluate('q("[data-slot-id=primary] .browser-slot-close").click()');
+  await until('q("#browser-slots").hidden && q("#browser-empty")?.dataset.state === "empty" && q("#browser-url").value === ""');
+  assert.deepEqual(await evaluate('calls.filter(([name]) => name === "closeSlot")'), [["closeSlot", "run:a2"], ["closeSlot", "primary"]]);
+  assert.equal(await evaluate('pool.slots.find(slot => slot.id === "tab:1").url'), "https://beta.example/", "the other project's tab is untouched");
+});
+
 test("AI Review streams real findings, restores history, drafts fixes and stops without losing results", threadBrowser, async t => {
   const calls = [];
   const issue = { path: "app.js", diff: "unstaged", side: "new", startLine: 1, endLine: 2,

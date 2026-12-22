@@ -3,7 +3,7 @@
 // filtering proxy, and the browser IPC channels.
 import { dialog, ipcMain, session, WebContentsView } from "electron";
 import {
-  BROWSER_PARTITION, BrowserPool, browserProxy, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl,
+  BROWSER_PARTITION, BrowserPool, browserNavigationContext, browserProxy, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl,
 } from "../dist/desktop/server.mjs";
 
 const BROWSER_CHANNEL = "workbench-browser";
@@ -279,7 +279,7 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
     show: (bounds) => pool.show(bounds),
     hide: () => pool.hide(),
     "set-bounds"(bounds) { pool.setBounds(bounds); },
-    navigate: (input) => pool.navigate(input),
+    navigate: (input, context) => pool.navigate(input, browserNavigationContext(context)),
     back: () => pool.back(),
     forward: () => pool.forward(),
     reload: () => pool.reload(),
@@ -291,7 +291,7 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, ...args) => {
       if (!isTrusted(event)) throw new Error("Untrusted sender.");
-      return handler(...args.slice(0, 1));
+      return handler(...args.slice(0, handler.length));
     });
   }
   const layout = () => pool.layout();

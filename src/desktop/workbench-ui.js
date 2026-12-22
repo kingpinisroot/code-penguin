@@ -1031,6 +1031,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
       const changed = next?.id !== project?.id || next?.workspace !== project?.workspace;
       project = next;
       if (!changed) return;
+      browser.syncProject(next?.id ?? null);
       terminals.reset();
       closeQuickOpen();
       restoreTabs();
