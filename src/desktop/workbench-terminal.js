@@ -55,11 +55,13 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
   let selected, loaded = false, generation = 0;
   function search(back) {
     if (!selected) return;
+    fit();
     if (back) selected.search.findPrevious(query.value);
     else selected.search.findNext(query.value);
   }
   function hideSearch() {
     find.hidden = true;
+    fit();
     selected?.search.clearDecorations();
     selected?.term.focus();
   }
@@ -79,7 +81,9 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
   function fit() {
     if (!selected?.host.clientWidth || !selected.host.clientHeight) return;
     const size = selected.fit.proposeDimensions();
-    if (size) selected.term.resize(Math.min(500, size.cols), Math.min(200, size.rows));
+    if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return;
+    const cols = Math.min(500, size.cols), rows = Math.min(200, size.rows);
+    if (cols !== selected.term.cols || rows !== selected.term.rows) selected.term.resize(cols, rows);
   }
   const sizeObserver = new ResizeObserver(fit);
   sizeObserver.observe(panel);
@@ -154,8 +158,8 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
     const host = el("div", undefined, "terminal-host");
     const term = new Terminal({ theme: theme(panel), linkHandler: { activate: openLink }, scrollback: 3000, fontSize: 13,
       fontFamily: getComputedStyle(panel).getPropertyValue("--font-mono"), cursorBlink: true });
-    const fit = new FitAddon(), search = new SearchAddon();
-    term.loadAddon(fit);
+    const fitAddon = new FitAddon(), search = new SearchAddon();
+    term.loadAddon(fitAddon);
     term.loadAddon(search);
     term.loadAddon(new WebLinksAddon(openLink));
     const group = el("div");
@@ -163,7 +167,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
     tab.title = info.cwd;
     const url = "/api/terminals/" + encodeURIComponent(info.id);
     const controller = new AbortController();
-    const item = { host, term, fit, search, tab, url, controller, dispose() {
+    const item = { host, term, fit: fitAddon, search, tab, url, controller, dispose() {
       live.delete(item);
       item.stream?.abort();
       controller.abort();
@@ -213,6 +217,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
       if (key === "v" && event.shiftKey) return false; // Native paste reaches xterm's textarea.
       if (key === "f") {
         find.hidden = false;
+        fit();
         query.select();
         query.focus();
       } else if (event.shiftKey && key === "c") {

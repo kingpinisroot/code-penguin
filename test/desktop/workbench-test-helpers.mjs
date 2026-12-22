@@ -10,8 +10,8 @@ import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSeg
 
 export const executable = process.env.PENGUIN_TEST_BROWSER;
 
-export async function waitFor(check, description) {
-  for (let attempt = 0; attempt < 160; attempt++) {
+export async function waitFor(check, description, attempts = 160) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const value = await check();
     if (value) return value;
     await delay(50);
@@ -103,12 +103,15 @@ export async function launchBrowser(profile, switches = []) {
     await Promise.race([exited, delay(500)]);
   };
   try {
-    const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
-      .catch(() => "")).split("\n")[0], "browser debugger");
+    const port = await waitFor(async () => {
+      if (exitedFlag) throw new Error("Browser exited before opening debugger");
+      return (await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "")).split("\n")[0];
+    }, "browser debugger", 600);
     const version = await waitFor(async () => {
+      if (exitedFlag) throw new Error("Browser exited before opening debugger");
       const info = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json().catch(() => null);
       return info?.webSocketDebuggerUrl ? info : null;
-    }, "browser WebSocket endpoint");
+    }, "browser WebSocket endpoint", 300);
     browserCdp = await connectCdp(version.webSocketDebuggerUrl);
     return { port, send: browserCdp.send, close, child, get alive() { return !closed && !exitedFlag; } };
   } catch (error) {

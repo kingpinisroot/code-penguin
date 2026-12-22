@@ -300,7 +300,18 @@ test("Full Access confirmation belongs to the draft or saved chat that requested
   const { evaluate, until, submit } = await threadPage(t, create => create("Saved chat"), {
     get: () => ({ defaults: { permissionPreset: "read-only", sandbox: "off" } }),
     keyStorage: () => false, key: async () => undefined, save: async () => {},
-  });
+  }, `(() => {
+    const original = window.fetch;
+    window.fetch = async (path, options) => {
+      if (path === "/api/runtimes") {
+        const data = await (await original(path, options)).json();
+        const codex = data.descriptors?.find(item => item.id === "codex");
+        if (codex) codex.installed = true;
+        return Response.json(data);
+      }
+      return original(path, options);
+    };
+  })();`);
   await evaluate(`const original = window.fetch;
     window.submissions = [];
     window.patches = [];
