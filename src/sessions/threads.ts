@@ -42,6 +42,7 @@ export {
   forkThread,
   injectThreadMessage,
   isTurnBoundary,
+  messagesFromEvents,
   revertThread,
   threadPickerDetail,
   updateSessionHeader,
