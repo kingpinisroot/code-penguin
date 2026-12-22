@@ -18,7 +18,7 @@ import { isReservedOrchestratorName, PENGUIN_SHELL_RUNTIMES, SHELL_TOOL_SPEC } f
 import { delegateMcpLoader } from "./delegate-mcp.js";
 import { EXTERNAL_RUNTIME_IDS, type RuntimeMcpHttpServer, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
 import { runtimeExecutable } from "../runtime/rpc.js";
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, open as openFile, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -69,6 +69,9 @@ import { BROWSER_BUSY_REASON, browserUnavailableReason, type BrowserBindOptions,
 import { GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate } from "../core/guidance.js";
 import { PreviewError, WorkspacePreview } from "./preview-server.js";
 import { RequestError, record } from "./request.js";
+import { authorizeRequest, bodyOf, HOST_CALL_LIMITS, json, oauthPage, responseSink, serveAsset, setSecurityHeaders,
+  STREAM_BUFFER_LIMIT, withDeadline } from "./http-core.js";
+export { STREAM_BUFFER_LIMIT } from "./http-core.js";
 import { checkPastedImagePath, decodeImageDataUrl, discardPastedImage, markPastedImagesUsed, PASTED_IMAGE_LIMITS, PastedImageError,
   prunePastedImages, savePastedImage, takePastedImageRequest } from "./pasted-images.js";
 import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, gitLog, gitStatus, parseCheckpointRestore, parseStagedFlag,
@@ -121,7 +124,7 @@ import { DICTATION_PREFIX, handleDictationRoute } from "./dictation-api.js";
 import { DictationService, type DictationServiceOptions } from "../dictation/service.js";
 import { handleReviewRoute } from "./review-api.js";
 import { approvalSummary, recordRunUsage, RUN_LIMITS, RunRegistry, type ApprovalDecisionDetail, type ApprovalKind, type PendingApproval,
-  type RunEventSink, type RunPhase, type RunSlot } from "./run-registry.js";
+  type RunPhase, type RunSlot } from "./run-registry.js";
 import { grantMcpServers } from "./mcp-preferences.js";
 import { integrationsModel, type IntegrationReason } from "./integrations.js";
 import { isEnvironmentFile, isTraversalQuery, MESSAGE_SEARCH_BUDGET_MS, MESSAGE_SEARCH_MIN_QUERY, parseSearchRequest, rankGroup, scoreFile, scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
@@ -224,43 +227,6 @@ interface PendingDevice {
   intervalMs: number;
   nextPoll: number;
   expires: number;
-}
-
-const escapeHtml = (value: string) => value.replace(/[&<>"']/g,
-  (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
-
-function oauthPage(response: ServerResponse, status: number, message: string, device?: PendingDevice): void {
-  const steps = device ? `<p>Your code: <strong><code>${escapeHtml(device.userCode)}</code></strong></p>
-<p><a href="${escapeHtml(device.verificationUri)}" rel="noreferrer">Continue to ${escapeHtml(new URL(device.verificationUri).host)}</a></p>` : "";
-  response.writeHead(status, { "Content-Type": "text/html; charset=utf-8" });
-  response.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Code Penguin authorization</title>
-<style>body{font:15px/1.6 system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#141d27;color:#d8e0e6}
-main{max-width:34rem;padding:2rem;border:1px solid #2c3b47;border-radius:12px;background:#1a2530}h1{font-size:1.1rem;margin:0 0 .6rem}</style>
-</head><body><main><h1>Code Penguin</h1><p>${escapeHtml(message)}</p>${steps}</main></body></html>`);
-}
-
-async function bodyOf(request: IncomingMessage, limitKiB = 512) {
-  if (request.headers["content-type"]?.split(";")[0] !== "application/json") {
-    throw new RequestError(415, "Use application/json.");
-  }
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > limitKiB * 1024) throw new RequestError(413, `Request exceeds ${limitKiB >= 1024 ? `${limitKiB / 1024} MiB` : `${limitKiB} KiB`}.`);
-    chunks.push(chunk);
-  }
-  try {
-    return record(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-  } catch {
-    throw new RequestError(400, "Expected a valid JSON object.");
-  }
-}
-
-function json(response: ServerResponse, value: unknown, status = 200) {
-  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
-  response.end(JSON.stringify(value));
 }
 
 async function normalizeSources(value: unknown, limit = 64, pathLimit = 4096, deduplicate = false): Promise<SourceReference[]> {
@@ -539,50 +505,8 @@ function modelSettingsError(error: unknown): unknown {
     ? new RequestError(400, error.message, "invalid_parameter", { parameter: error.field }) : error;
 }
 
-/** Server-side deadlines for host and runtime calls that can hang (desktop shell handlers, CLI probes). */
-const HOST_CALL_LIMITS = Object.freeze({ openExternalMs: 15_000, openFolderMs: 15_000, runtimeModelsMs: 45_000, providerTestMs: 45_000 });
-
 /** Bounds of the first-message scan behind onboarding detection: newest session files, bytes read from each. */
 const ONBOARDING_SCAN = Object.freeze({ sessions: 64, bytes: 64 * 1024 });
-
-/**
- * Reject with 504 `timeout` when `work` takes longer than `ms`, so a hanging
- * host call cannot keep a request, and the control waiting for it, open
- * indefinitely. The work itself is not cancelled; pass an AbortSignal to it
- * where it accepts one.
- */
-async function withDeadline<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new RequestError(504, message, "timeout", { timeoutMs: ms })), ms);
-    timer.unref?.();
-  });
-  try { return await Promise.race([work, deadline]); }
-  finally { clearTimeout(timer); }
-}
-
-/** An HTTP response as a run stream sink. */
-/**
- * Bytes a stream may hold unsent for a slow or stalled client. Past it the
- * stream is cut instead of buffering without bound; a run stream's client can
- * reattach from its last sequence number (GET /api/runs/:id/events?after=).
- */
-export const STREAM_BUFFER_LIMIT = 16 * 1024 * 1024;
-
-function responseSink(response: ServerResponse): RunEventSink {
-  return {
-    write: (line) => {
-      if (response.destroyed || response.writableEnded) return;
-      if (response.writableLength + Buffer.byteLength(line) > STREAM_BUFFER_LIMIT) {
-        response.destroy();
-        // The run's log drops a sink whose write throws.
-        throw new Error("The client is not reading its run stream.");
-      }
-      response.write(line);
-    },
-    end: () => { if (!response.destroyed && !response.writableEnded) response.end(); },
-  };
-}
 
 /** Longest approval tool name and reason kept for storage and re-delivery. */
 const APPROVAL_TEXT_LIMITS = { tool: 200, reason: 4096 } as const;
@@ -1062,11 +986,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // One nonce per start for the <style> elements CodeMirror and xterm create; index.html carries it in a meta tag.
   const styleNonce = randomBytes(16).toString("base64");
   const serve = async (request: IncomingMessage, response: ServerResponse) => {
-    response.setHeader("Cache-Control", "no-store");
-    response.setHeader("X-Content-Type-Options", "nosniff");
-    response.setHeader("Referrer-Policy", "no-referrer");
-    response.setHeader("Content-Security-Policy",
-      `default-src 'none'; script-src 'self'; style-src 'self' 'nonce-${styleNonce}'; connect-src 'self'; img-src 'self' blob:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`);
+    setSecurityHeaders(response, styleNonce);
     if (request.headers.host !== host) throw new RequestError(403, "Invalid local host.");
     const { pathname, searchParams } = new URL(request.url ?? "/", `http://${host}`);
     // External runtimes reach delegation over MCP with their run's bearer token,
@@ -1081,15 +1001,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       await handleStdioMcpProxyRequest(request, response, stdioMcpProxies, pathname.slice(STDIO_MCP_PROXY_PREFIX.length));
       return;
     }
-    const asset = assets.get(pathname);
-    if (request.method === "GET" && asset) {
-      const [file, type] = asset;
-      const data = await readFile(new URL(file, import.meta.url));
-      response.writeHead(200, { "Content-Type": type });
-      response.end(file === "index.html"
-        ? data.toString("utf8").replace("<head>", `<head>\n  <meta name="penguin-style-nonce" content="${styleNonce}">`) : data);
-      return;
-    }
+    if (assets.has(pathname) && await serveAsset(request, response, pathname, assets, styleNonce)) return;
     // OAuth redirect target: the browser has no Penguin token, so this one GET
     // is authenticated by the single-use, high-entropy state plus PKCE.
     if (request.method === "GET" && pathname === "/oauth/callback") {
@@ -1126,14 +1038,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       else oauthPage(response, 200, `To connect ${flow.name}, copy the code below, continue, and enter it there. Then return to Code Penguin.`, flow);
       return;
     }
-    const key = request.headers["x-penguin-token"];
-    if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key) ||
-        !timingSafeEqual(Buffer.from(key), Buffer.from(token))) {
-      throw new RequestError(401, "Open Code Penguin using the address from the desktop launcher.");
-    }
-    if (request.method !== "GET" && request.headers.origin !== `http://${host}`) {
-      throw new RequestError(403, "Invalid request origin.");
-    }
+    authorizeRequest(request, token, host);
 
     if (request.method === "GET" && pathname === "/api/usage/subscriptions") {
       const { providers } = await (settings.subscriptionLimits ?? subscriptionLimits)();
