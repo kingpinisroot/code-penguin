@@ -270,9 +270,17 @@ export class BrowserPool {
     try { slot.adapter.destroy(); } catch { /* the view may already be gone with its window */ }
   }
 
+  /** True while a run from another project borrows the idle primary without having used it yet. */
+  private isForeignBorrow(slot: Slot): boolean {
+    return Boolean(slot.kind === "primary" && slot.runId !== null && !slot.runUsed && slot.priorOwner &&
+      slot.priorOwner.projectId !== null && slot.projectId !== null && slot.priorOwner.projectId !== slot.projectId &&
+      (slot.priorOwner.used || this.hasPageUrl(slot)));
+  }
+
   /** Show the active slot when the window shows the Browser tab. */
   private present(slot: Slot) {
     if (!this.visible) return;
+    if (this.isForeignBorrow(slot)) { slot.adapter.setVisible(false); return; }
     slot.adapter.ensureView();
     slot.adapter.setVisible(true);
     slot.adapter.layout();
@@ -334,25 +342,44 @@ export class BrowserPool {
     slot.projectId = pid ?? (sameChat ? slot.projectId : null);
     slot.label = browserSlotLabel(options.label, slot.kind === "primary" ? PRIMARY_LABEL : RUN_LABEL);
     const pool = this;
-    const bound = slot;
-    // Screenshots need this run's slot to be the one the Browser tab shows;
-    // the page's own `visible` state covers the tab being hidden.
-    const inner = bound.agent.bind(runId, {
+    let bound = slot;
+    const bindAgent = (target: Slot) => target.agent.bind(runId, {
       ...(options.preview ? { preview: options.preview } : {}),
-      isCurrent: () => (options.isCurrent ? options.isCurrent() : true) && !bound.destroyed && pool.activeSlotId === bound.id,
+      // Screenshots need this run's slot to be the one the Browser tab shows;
+      // the page's own `visible` state covers the tab being hidden.
+      isCurrent: () => (options.isCurrent ? options.isCurrent() : true) && !target.destroyed && pool.activeSlotId === target.id,
     });
+    let inner = bindAgent(bound);
     let ended = false;
-    bound.endRun = () => {
-      if (ended) return;
-      ended = true;
-      inner.end();
+    const wireEndRun = (target: Slot) => {
+      target.endRun = () => {
+        if (ended) return;
+        ended = true;
+        inner.end();
+      };
     };
+    wireEndRun(bound);
     const host: BrowserPoolRunHost = {
       runId,
       slotId: bound.id,
       execute(name, args, context) {
         if (ended || bound.destroyed || bound.runId !== runId) {
           return Promise.reject(new Error("This run no longer controls the workbench browser."));
+        }
+        // Clear another project's borrowed primary page only once this run actually uses the browser,
+        // so non-browser runs still restore the prior owner cleanly on release().
+        if (pool.isForeignBorrow(bound)) {
+          const { sessionId, projectId, label } = bound;
+          bound.endRun = undefined;
+          inner.end();
+          bound = pool.resetPrimary();
+          bound.runId = runId;
+          bound.sessionId = sessionId;
+          bound.projectId = projectId;
+          bound.label = label;
+          inner = bindAgent(bound);
+          wireEndRun(bound);
+          if (pool.activeSlotId === bound.id) pool.present(bound);
         }
         // Mark the slot used before acting, so the session switcher sees it at once.
         bound.runUsed = true;
@@ -435,6 +462,17 @@ export class BrowserPool {
     this.present(next);
   }
 
+  private resetPrimary(): Slot {
+    const existing = this.slots.get(PRIMARY_SLOT_ID);
+    if (existing) this.destroySlot(existing);
+    // The blank primary keeps its place as the first tab.
+    const others = [...this.slots.values()];
+    this.slots.clear();
+    const blank = this.createSlot(PRIMARY_SLOT_ID, "primary", PRIMARY_LABEL);
+    for (const other of others) this.slots.set(other.id, other);
+    return blank;
+  }
+
   /**
    * Close an idle slot. The primary cannot go away: closing it drops its page and
    * owner and leaves a blank one, so there must be something to drop. Slots of
@@ -453,14 +491,8 @@ export class BrowserPool {
     }
     if (slot.runId !== null) throw new Error("A running conversation uses this browser session. Stop the run first.");
     const wasActive = slot.id === this.activeSlotId;
-    this.destroySlot(slot);
-    if (isPrimary) {
-      // The blank primary keeps its place as the first tab.
-      const others = [...this.slots.values()];
-      this.slots.clear();
-      this.createSlot(PRIMARY_SLOT_ID, "primary", PRIMARY_LABEL);
-      for (const other of others) this.slots.set(other.id, other);
-    }
+    if (isPrimary) this.resetPrimary();
+    else this.destroySlot(slot);
     if (wasActive) {
       // Stay in the closed tab's project: a tab with a page before a blank primary,
       // and the primary before another project's tab.
@@ -570,10 +602,11 @@ export class BrowserPool {
       return { visible: false, url: "", title: "", loading: false, canGoBack: false, canGoForward: false, error: null,
         httpStatus: null, agent: null, activeSlotId: PRIMARY_SLOT_ID, slots: [] };
     }
+    const blankPage = { url: "", title: "", loading: false, canGoBack: false, canGoForward: false, error: null, httpStatus: null };
     const active = this.active();
-    const page = active.adapter.getState();
+    const page = this.isForeignBorrow(active) ? blankPage : active.adapter.getState();
     const slots = [...this.slots.values()].map((slot): BrowserSlotSummary => {
-      const state = slot === active ? page : slot.adapter.getState();
+      const state = this.isForeignBorrow(slot) ? blankPage : slot === active ? page : slot.adapter.getState();
       const pageHasUrl = Boolean(state.url && state.url !== "about:blank");
       if (slot.runId === null && pageHasUrl) slot.used = true;
       const used = slot.runId !== null ? slot.used : (slot.used || pageHasUrl);

@@ -20,7 +20,7 @@ model ─ tool call ─▶ runAgentLoop (main process)
                        ▼
                      BrowserRunHost (one per run, from runs-api.ts via BrowserPool.bind)
                        ▼
-                     BrowserPool slot (src/browser/pool.ts): primary or run:<runId>
+                     BrowserPool slot (src/browser/pool.ts): primary, run:<runId>, or tab:<n>
                        ▼
                      BrowserAgent controller (src/browser/agent.ts): validation, refs, policy, queue, activity
                        ▼
@@ -264,7 +264,7 @@ A slot is **used** once a run executed one of its browser tools, the user naviga
 - **Screenshots** need the run's own slot to be the active slot of the window and its project to be the one shown: otherwise `page_changed`. A hidden Browser tab still reports `hidden`. Both are checked again after the capture.
 - **Capacity.** At 8 slots, a new run first closes the oldest idle run slot (a background one before the shown one; the Browser tab then shows the primary), even one that holds a chat's page. If no run slot is idle but the primary is, the run takes over the primary. When every slot belongs to a running conversation, the run gets `BROWSER_BUSY_REASON`.
 - **Blocked pages** are reported to the slot whose page made the request, never to the shown one.
-- **Projects.** A slot belongs to the project of its run, or to the one the user was in when they opened its page. `navigate(url, { projectId, sessionId, label })` never replaces another project's page: if the active slot belongs to another project, the address opens in a slot chosen like a run's, or in a new `tab:<n>`, and that slot becomes active once the address is accepted. Only when no other slot can be freed is another project's idle primary taken over. Inside a project, navigation keeps the slot's owner. The renderer shows only the selected project's slots (see `WORKBENCH_CONTRACT.md`).
+- **Projects.** A slot belongs to the project of its run, or to the one the user was in when they opened its page. `navigate(url, { projectId, sessionId, label })` never replaces another project's page: if the active slot belongs to another project, the address opens in a slot chosen like a run's, or in a new `tab:<n>`, and that slot becomes active once the address is accepted. Only when no other slot can be freed at full capacity is another project's idle primary taken over, and its previous page is cleared before the new run binds so pages never cross projects. Inside a project, navigation keeps the slot's owner. The renderer shows only the selected project's slots (see `WORKBENCH_CONTRACT.md`).
 - **Labels and conversations.** A slot shows its conversation's title (or the prompt) as a single-line label of at most 80 characters, and its `sessionId` once the run has one.
 
 `BrowserState` gains two fields; the existing top-level fields, including `agent`, describe the active slot:
@@ -272,7 +272,7 @@ A slot is **used** once a run executed one of its browser tools, the user naviga
 ```ts
 interface BrowserState {
   // ...existing fields
-  activeSlotId: string;            // "primary" or "run:<runId>"
+  activeSlotId: string;            // "primary", "run:<runId>", or "tab:<n>"
   slots: Array<{
     id: string;
     kind: "primary" | "run";

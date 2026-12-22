@@ -433,7 +433,7 @@ export function mountComposerMarkdown({ $, notice, pendingContext, setContext, c
       if (!input.value) override = undefined;
       refreshToggle();
       if (!inputType || composing || active || override === "raw") return false;
-      return formats().rich || (inputType === "insertFromPaste" && formats().any);
+      return formats().rich;
     },
     /** Show the draft here if it is formatted. Otherwise the plain editors take over. */
     render(nextKey, mode) {

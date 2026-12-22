@@ -313,30 +313,29 @@ function lineAfter(items, index) {
 
 /** Drop empty formats, and move spaces at their edges outside, where Markdown allows them. */
 export function tidy(source) {
-  let items = source.filter(item => item.text !== "");
-  for (let changed = true; changed;) {
-    changed = false;
-    for (let index = 0; index < items.length; index++) {
-      const item = items[index];
-      const step = item.open ? 1 : item.close ? -1 : 0;
-      if (!step) continue;
-      let near = index + step;
-      while (items[near]?.mark) near += step;
-      const neighbor = items[near];
-      if (neighbor?.id === item.id) {
-        items = items.filter((other, at) => at !== index && at !== near);
-        changed = true;
-        break;
-      }
+  const items = source.filter(item => item.text !== "");
+  for (let index = 0; index < items.length;) {
+    const item = items[index];
+    const step = item.open ? 1 : item.close ? -1 : 0;
+    if (!step) { index++; continue; }
+    let near = index + step;
+    while (items[near]?.mark) near += step;
+    const neighbor = items[near];
+    const low = Math.min(index, near);
+    if (neighbor?.id === item.id) {
+      items.splice(Math.max(index, near), 1);
+      items.splice(low, 1);
+    } else {
       const space = !item.code && neighbor?.text !== undefined && (step < 0 ? /\s+$/ : /^\s+/).exec(neighbor.text)?.[0];
-      if (!space) continue;
+      if (!space) { index++; continue; }
       const rest = step < 0 ? neighbor.text.slice(0, -space.length) : neighbor.text.slice(space.length);
       const kept = rest ? [{ text: rest }] : [];
       if (step < 0) items.splice(near, index - near + 1, ...kept, item, { text: space }, ...items.slice(near + 1, index));
       else items.splice(index, near - index + 1, ...items.slice(index + 1, near), { text: space }, item, ...kept);
-      changed = true;
-      break;
     }
+    index = low - 1;
+    while (index > 0 && items[index].mark) index--;
+    if (index < 0) index = 0;
   }
   return items;
 }
@@ -435,7 +434,10 @@ function openFormats(items, index) {
   const open = [];
   for (const item of items.slice(lineBefore(items, index), index)) {
     if (item.open) open.push(item);
-    else if (item.close) open.splice(open.findIndex(other => other.id === item.id), 1);
+    else if (item.close) {
+      const at = open.findIndex(other => other.id === item.id);
+      if (at >= 0) open.splice(at, 1);
+    }
   }
   return open;
 }
@@ -455,7 +457,8 @@ export function insertText(items, text) {
     const open = openFormats(items, caret);
     items.splice(caret, 0, ...closing(open));
     caret += open.length;
-    items.splice(caret + 2, 0, ...open);
+    const end = markAt(items, "end");
+    items.splice((end >= 0 ? end : caret) + 1, 0, ...open);
   }
   items.splice(caret, 0, { text });
   return items;

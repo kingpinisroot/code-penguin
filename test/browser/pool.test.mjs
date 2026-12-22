@@ -601,3 +601,25 @@ test("a navigation context from the renderer is checked and clipped", () => {
     assert.throws(() => browserNavigationContext(invalid), /Invalid browser navigation context/);
   }
 });
+
+test("taking over another project's idle primary at full capacity clears its page when used", async () => {
+  const { pool, adapters } = harness({ maxSlots: 2 });
+  pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  const alpha = pool.bind("run-alpha", { sessionId: "sa", projectId: "alpha", label: "Alpha" });
+  await alpha.execute("browserNavigate", { url: "https://alpha.example/" }, allow);
+  alpha.end();
+  const oldPrimary = adapters.get("primary");
+
+  const betaRun = pool.bind("run-beta", { sessionId: "sb", projectId: "beta", label: "Beta" });
+  const gamma = pool.bind("run-gamma", { sessionId: "sc", projectId: "gamma", label: "Gamma" });
+  assert.equal(gamma.slotId, "primary", "at full capacity the idle primary is reused");
+  assert.ok(!oldPrimary.destroyed, "a run that has not used the browser yet keeps the old page for restore");
+  assert.equal(pool.getState().url, "", "the old project's page is hidden while borrowed");
+  assert.equal(pool.getState().slots[0].projectId, "gamma");
+  const state = await gamma.execute("browserState", {}, allow);
+  assert.ok(oldPrimary.destroyed, "the previous project's page is destroyed once the new run uses the browser");
+  assert.equal(state.state.url, "");
+  assert.equal(pool.getState().url, "");
+  betaRun.end();
+  gamma.end();
+});

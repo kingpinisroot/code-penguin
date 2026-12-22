@@ -407,7 +407,7 @@ test("composer Markdown: mentions, commands, code, drafts and history keep worki
 });
 
 test("composer Markdown: Enter preference, history recall and input methods", threadBrowser, async t => {
-  const { type, press, value, html, state, clear, send, evaluate, until } = await openComposer(t, {
+  const { type, paste, press, value, html, state, clear, send, evaluate, until } = await openComposer(t, {
     ...preferences, get: () => ({ defaults: { ...preferences.get().defaults, enterToSend: false } }),
   });
   await type("- one");
@@ -454,6 +454,21 @@ test("composer Markdown: Enter preference, history recall and input methods", th
   assert.equal(copied, "**bo**");
   await press("i", "ctrl");
   assert.equal(await value(), "- ***bo*ld** text");
+  await clear();
+
+  // Multi-line paste over a nested format selection keeps surrounding markers intact.
+  await type("*a **b** c*");
+  await evaluate(`(() => {
+    const em = rich().querySelector("em");
+    const strong = em.querySelector("strong");
+    const range = document.createRange();
+    range.selectNodeContents(strong);
+    const selection = getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  })()`);
+  await paste("x\ny");
+  assert.equal(await value(), "*a* x\ny *c*");
 });
 
 test("composer Markdown: both themes and a narrow window stay readable without overflow", threadBrowser, async t => {

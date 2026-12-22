@@ -1,8 +1,8 @@
 const DURATIONS = { normal: 1, long: 12 / 4.5, manual: Infinity };
 const STORAGE_KEY = "penguin.messageDuration";
 
-/** Dismiss `node` after `start(ms)`, except while it is hovered or holds the focus. */
-function dismissTimer(node, dismiss) {
+/** Dismiss `node` after `start(ms)`, except while hovered, focused, or hidden. */
+function dismissTimer(node, dismiss, timers) {
   let remaining = Infinity;
   let started;
   let timer;
@@ -10,23 +10,35 @@ function dismissTimer(node, dismiss) {
     if (!timer) return;
     clearTimeout(timer);
     timer = undefined;
-    remaining -= performance.now() - started;
+    remaining = Math.max(0, remaining - (performance.now() - started));
   }
   function resume() {
-    if (timer || remaining === Infinity || node.matches(":hover, :focus-within")) return;
+    if (timer || remaining === Infinity || document.hidden || node.matches(":hover, :focus-within")) return;
     started = performance.now();
-    timer = setTimeout(() => { timer = undefined; dismiss(); }, remaining);
+    timer = setTimeout(() => { timer = undefined; timers.delete(control); dismiss(); }, remaining);
   }
   function stop() {
     clearTimeout(timer);
     timer = undefined;
     remaining = Infinity;
+    timers.delete(control);
   }
+  const control = {
+    pause,
+    resume,
+    stop,
+    start(ms) {
+      stop();
+      remaining = ms;
+      if (remaining !== Infinity) timers.add(control);
+      resume();
+    },
+  };
   node.addEventListener("mouseenter", pause);
   node.addEventListener("mouseleave", resume);
   node.addEventListener("focusin", pause);
   node.addEventListener("focusout", resume);
-  return { stop, start(ms) { stop(); remaining = ms; resume(); } };
+  return control;
 }
 
 /** The error banner (#alert), the status toasts (#toasts) and how long both stay. */
@@ -44,10 +56,19 @@ export function mountNotices({ $, el, button, icon }) {
     notice("Messages now stay this long.", "success");
   };
 
+  const timers = new Set();
+  const toastTimers = new WeakMap();
+  document.addEventListener("visibilitychange", () => {
+    for (const timer of timers) {
+      if (document.hidden) timer.pause();
+      else timer.resume();
+    }
+  });
+
   const alert = $("alert");
   // Hiding keeps the text: integrations read the last status from the banner.
   const hideAlert = () => { alert.hidden = true; };
-  const alertTimer = dismissTimer(alert, hideAlert);
+  const alertTimer = dismissTimer(alert, hideAlert, timers);
   alert.lastElementChild.onclick = hideAlert;
   // Chat switches and new runs hide the banner directly.
   new MutationObserver(() => { if (alert.hidden) alertTimer.stop(); })
@@ -66,7 +87,8 @@ export function mountNotices({ $, el, button, icon }) {
     const tray = $("toasts");
     const toast = el("div", undefined, "toast");
     toast.dataset.severity = severity;
-    const timer = dismissTimer(toast, dismiss);
+    const timer = dismissTimer(toast, dismiss, timers);
+    toastTimers.set(toast, timer);
     function dismiss() {
       timer.stop();
       toast.remove();
@@ -75,7 +97,13 @@ export function mountNotices({ $, el, button, icon }) {
     close.ariaLabel = "Dismiss notification";
     close.append(icon("close"));
     toast.append(icon(severity === "success" ? "check" : severity === "warning" ? "warning" : "chat"), el("span", message), close);
-    if (tray.childElementCount >= 3) tray.querySelector(".toast:not(:hover, :focus-within)")?.remove();
+    if (tray.childElementCount >= 3) {
+      const evicted = tray.querySelector(".toast:not(:hover, :focus-within)");
+      if (evicted) {
+        toastTimers.get(evicted)?.stop();
+        evicted.remove();
+      }
+    }
     tray.append(toast);
     timer.start((severity === "warning" ? 8000 : 4500) * DURATIONS[duration]);
   }

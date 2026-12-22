@@ -289,9 +289,9 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
   };
   const channels = Object.keys(handlers).map((name) => `${BROWSER_CHANNEL}:${name}`);
   for (const [name, handler] of Object.entries(handlers)) {
-    ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, ...args) => {
+    ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, first, second) => {
       if (!isTrusted(event)) throw new Error("Untrusted sender.");
-      return handler(...args.slice(0, handler.length));
+      return handler(first, second);
     });
   }
   const layout = () => pool.layout();

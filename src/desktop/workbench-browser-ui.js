@@ -104,7 +104,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
   // Agent control. Every string shown here comes from page content or the
   // model, so it is set as text only.
   let agentRun = null;
-  function renderAgent(agent, state) {
+  function renderAgent(agent, state, wasForeign = false) {
     const box = $("browser-agent");
     if (foreignActive) {
       // Keep the known run, so returning to its project does not reveal the workbench again.
@@ -118,15 +118,18 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       agentRun = null;
       return;
     }
+    const activeSlot = Array.isArray(state.slots) && state.slots.find(slot => slot.active || slot.id === state.activeSlotId);
+    const currentChat = !activeSlot?.sessionId || activeSlot.sessionId === currentSessionId;
     if (agent.runId !== agentRun) {
       agentRun = agent.runId;
       $("browser-agent-log").open = true;
       $("browser-run-note").hidden = true;
-      const activeSlot = Array.isArray(state.slots) && state.slots.find(slot => slot.active || slot.id === state.activeSlotId);
-      const currentChat = !activeSlot?.sessionId || activeSlot.sessionId === currentSessionId;
       // Opening the modal drawer would interrupt typing in the current chat.
       markBrowserPending(currentChat && overlay.matches && !host.visible());
       if (currentChat && !overlay.matches) host.reveal();
+    } else if (wasForeign) {
+      // Restore the narrow-screen indicator without re-opening the desktop workbench.
+      markBrowserPending(currentChat && overlay.matches && !host.visible());
     }
     box.hidden = false;
     box.dataset.status = agent.status;
@@ -222,7 +225,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       const label = { blocked: "Blocked", load: "Load failed", crashed: "Page crashed" }[state.error.kind];
       report(`${label} · ${state.error.description}`);
     }
-    renderAgent(state.agent ?? null, state);
+    renderAgent(state.agent ?? null, state, wasForeign);
     if (foreignActive !== wasForeign) layout();
   }
   function selectOwn(state) {

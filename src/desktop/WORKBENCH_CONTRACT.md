@@ -794,7 +794,7 @@ Opening a saved chat selects its browser once the slot has been used, is loading
 
 Only the selected project's slots, and slots without a project, have tabs. Selecting a project whose slots are not active selects its chat's slot, else its latest one. While it has none and another project's slot is active, the renderer hides the native view, the tabs and the agent bar and shows an empty browser. The other project's slots stay open and return with that project. The tabs are hidden while a single blank primary is all there is.
 
-IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state,select,close-slot}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin. `select` and `close-slot` take one string argument, the slot ID; the bridge exposes them as `select(slotId)` and `closeSlot(slotId)`. `navigate` takes the address and the optional context. The bridge copies only its three fields, and the main process rejects a malformed one (IDs are strings of 1–128 characters).
+IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state,select,close-slot}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin. `select` and `close-slot` take one string argument, the slot ID; the bridge exposes them as `select(slotId)` and `closeSlot(slotId)`. `navigate` takes the address and the optional context. The preload normalizes and copies only its three fields (`projectId`, `sessionId`, `label`), and the main process revalidates and rejects malformed IPC payloads (IDs are strings of 1–128 characters).
 
 ```ts
 interface BrowserState {
@@ -811,7 +811,7 @@ interface BrowserState {
     url: string;
   };                      // cleared when a new main-frame navigation starts
   httpStatus: number | null;
-  activeSlotId: string;   // "primary" or "run:<runId>"; the fields above describe this slot
+  activeSlotId: string;   // "primary", "run:<runId>", or "tab:<n>"; the fields above describe this slot
   slots: BrowserSlot[];   // every open slot, primary first
 }
 interface BrowserSlot {
@@ -819,6 +819,7 @@ interface BrowserSlot {
   kind: "primary" | "run";
   label: string;          // single line, at most 80 characters: the conversation title, prompt or "Browser"
   sessionId: string | null;
+  projectId: string | null;
   runId: string | null;   // null when idle
   url: string;
   title: string;
