@@ -21,15 +21,28 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       "Close workbench", () => $("workbench-close").click());
     panel.id = "browser-empty";
     viewport.replaceChildren(panel);
-    return { hide() {}, layout() {}, withMenu: (show) => show(), runStarted() {}, syncChat() {} };
+    return { hide() {}, layout() {}, withMenu: (show) => show(), runStarted() {}, syncChat() {}, syncProject() {} };
   }
-  let lastState, currentSessionId;
+  let lastState, currentSessionId, currentProjectId = null;
   const slotEligible = (slot) => Boolean(slot && (slot.used !== false || slot.agentActive || slot.url || slot.loading));
-  const chatSlot = (state) => currentSessionId && Array.isArray(state?.slots)
-    ? state.slots.find(slot => slot.sessionId === currentSessionId && slotEligible(slot)) : undefined;
+  // The pool keeps every project's pages. Only this project's tabs, and slots without a project, show here.
+  const inProject = (slot) => !currentProjectId || !slot.projectId || slot.projectId === currentProjectId;
+  const projectSlots = (state) => Array.isArray(state?.slots) ? state.slots.filter(inProject) : [];
+  const chatSlot = (state) => currentSessionId
+    ? projectSlots(state).find(slot => slot.sessionId === currentSessionId && slotEligible(slot)) : undefined;
+  const isForeign = (state) => Array.isArray(state?.slots) &&
+    state.slots.some(slot => slot.id === state.activeSlotId && !inProject(slot));
+  // The tab to show instead of another project's: this chat's, else this project's latest, else a shared one.
+  const ownSlot = (state) => {
+    const eligible = projectSlots(state).filter(slotEligible);
+    return chatSlot(state) ?? eligible.findLast(slot => slot.projectId) ?? eligible.at(-1);
+  };
+  const isClosable = (slot) => !slot.runId && (slot.kind === "run" || Boolean(slot.sessionId || slot.used || slot.url));
   function renderSlots(state) {
     const hadFocus = slots.contains(document.activeElement);
-    slots.hidden = !Array.isArray(state.slots) || state.slots.length <= 1;
+    const tabs = foreignActive && !ownSlot(state) ? [] : projectSlots(state);
+    // A single blank browser needs no tab. One with a page keeps it, so it can be closed.
+    slots.hidden = !tabs.length || (tabs.length === 1 && !isClosable(tabs[0]) && !tabs[0].used && !tabs[0].url);
     if (slots.hidden) {
       slots.replaceChildren();
       if (hadFocus) $("tab-" + host.tab).focus();
@@ -37,7 +50,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     }
     // Keep each surviving tab and its keyboard focus across page updates.
     const previous = new Map([...slots.children].map(item => [item.dataset.slotId, item]));
-    state.slots.forEach((slot, index) => {
+    tabs.forEach((slot, index) => {
       let item = previous.get(slot.id);
       previous.delete(slot.id);
       if (!item) {
@@ -65,7 +78,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
         dot.remove();
         tab.removeAttribute("aria-description");
       }
-      const closable = slot.kind === "run" && !slot.runId;
+      const closable = isClosable(slot);
       if (closable && !tab.nextElementSibling) {
         const close = button("×", () => void invoke("closeSlot", slot.id), "browser-slot-close");
         close.setAttribute("aria-label", "Close browser session");
@@ -91,23 +104,32 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
   // Agent control. Every string shown here comes from page content or the
   // model, so it is set as text only.
   let agentRun = null;
-  function renderAgent(agent, state) {
+  function renderAgent(agent, state, wasForeign = false) {
     const box = $("browser-agent");
+    if (foreignActive) {
+      // Keep the known run, so returning to its project does not reveal the workbench again.
+      box.hidden = true;
+      markBrowserPending(false);
+      return;
+    }
     if (!agent) {
       box.hidden = true;
       if (agentRun !== null) markBrowserPending(false);
       agentRun = null;
       return;
     }
+    const activeSlot = Array.isArray(state.slots) && state.slots.find(slot => slot.active || slot.id === state.activeSlotId);
+    const currentChat = !activeSlot?.sessionId || activeSlot.sessionId === currentSessionId;
     if (agent.runId !== agentRun) {
       agentRun = agent.runId;
       $("browser-agent-log").open = true;
       $("browser-run-note").hidden = true;
-      const activeSlot = Array.isArray(state.slots) && state.slots.find(slot => slot.active || slot.id === state.activeSlotId);
-      const currentChat = !activeSlot?.sessionId || activeSlot.sessionId === currentSessionId;
       // Opening the modal drawer would interrupt typing in the current chat.
       markBrowserPending(currentChat && overlay.matches && !host.visible());
       if (currentChat && !overlay.matches) host.reveal();
+    } else if (wasForeign) {
+      // Restore the narrow-screen indicator without re-opening the desktop workbench.
+      markBrowserPending(currentChat && overlay.matches && !host.visible());
     }
     box.hidden = false;
     box.dataset.status = agent.status;
@@ -131,6 +153,8 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
   }
 
   let showing = false, visibilityGeneration = 0;
+  // Another project's slot is active in the pool: its view stays hidden behind an empty browser.
+  let foreignActive = false, restoring, known = false;
   let nativeMenu = false;
   let frame = 0;
   let currentUrl = "";
@@ -158,6 +182,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     emptyPanel = null;
   }
   update({ url: "", title: "", canGoBack: false, canGoForward: false, loading: false });
+  known = false;
   function report(message) {
     status.textContent = message;
     status.title = message;
@@ -165,14 +190,24 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     status.dataset.state = "error";
   }
   function update(state) {
+    known = true;
+    const wasForeign = foreignActive;
+    foreignActive = isForeign(state);
+    if (!foreignActive) restoring = undefined;
+    const previous = lastState;
+    // Copied, so later changes compare with what was shown.
+    const current = { ...state, slots: Array.isArray(state.slots) ? state.slots.map(slot => ({ ...slot })) : [] };
+    if (foreignActive) {
+      state = { ...state, url: "", title: "", loading: false, canGoBack: false, canGoForward: false, error: null, agent: null };
+    }
     renderSlots(state);
     syncEmptyState(state);
     const match = chatSlot(state);
-    const prevMatch = chatSlot(lastState);
+    const prevMatch = chatSlot(previous);
+    lastState = current;
+    if (foreignActive) selectOwn(state);
     // Keep an explicit tab choice until this chat gains a browser or changes runs.
-    lastState = { activeSlotId: state.activeSlotId,
-      slots: Array.isArray(state.slots) ? state.slots.map(slot => ({ ...slot })) : [] };
-    if (match && match.id !== state.activeSlotId && bridge.select &&
+    else if (match && match.id !== state.activeSlotId && bridge.select &&
         (!prevMatch || prevMatch.id !== match.id || (Boolean(match.runId) && prevMatch.runId !== match.runId))) {
       void invoke("select", match.id);
     }
@@ -190,14 +225,21 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       const label = { blocked: "Blocked", load: "Load failed", crashed: "Page crashed" }[state.error.kind];
       report(`${label} · ${state.error.description}`);
     }
-    renderAgent(state.agent ?? null, state);
+    renderAgent(state.agent ?? null, state, wasForeign);
+    if (foreignActive !== wasForeign) layout();
+  }
+  function selectOwn(state) {
+    const own = bridge.select && ownSlot(state);
+    if (!own || restoring === own.id) return;
+    restoring = own.id;
+    void invoke("select", own.id);
   }
 
-  async function invoke(method, arg) {
+  async function invoke(method, ...args) {
     const generation = visibilityGeneration;
     const stale = () => generation !== visibilityGeneration && ["show", "hide", "getState", "setBounds"].includes(method);
     try {
-      const result = await (arg === undefined ? bridge[method]() : bridge[method](arg));
+      const result = await bridge[method](...args);
       if (stale()) return false;
       if (result) update(result);
       return true;
@@ -214,7 +256,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
   toolbar.onsubmit = (event) => {
     event.preventDefault();
     url.blur();
-    void invoke("navigate", url.value.trim());
+    void invoke("navigate", url.value.trim(), { projectId: currentProjectId, sessionId: currentSessionId ?? null });
   };
   url.onfocus = () => url.select();
   url.onkeydown = (event) => {
@@ -233,7 +275,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
   }
   function covered() {
-    return nativeMenu || document.hidden || !host.visible() || !viewport.isConnected ||
+    return foreignActive || nativeMenu || document.hidden || !host.visible() || !viewport.isConnected ||
       viewport.closest("[hidden], [inert], .resizing") || Boolean(document.querySelector("dialog[open], :popover-open")) || $("sidebar").classList.contains("open") ||
       menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], details.artifact-menu[open], #alert:not([hidden])") ||
       document.querySelector("#toasts:not([hidden]) > :not([hidden])") ||
@@ -258,6 +300,12 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       if (covered() || !width || !height || !viewport.checkVisibility({ visibilityProperty: true })) return hide();
       const bounds = { x, y, width, height };
       if (showing) return invoke("setBounds", bounds);
+      // After a reload the pool may still show another project's page. Ask before revealing it.
+      if (!known) {
+        known = true;
+        await invoke("getState");
+        return layout();
+      }
       visibilityGeneration++;
       showing = true;
       if (await invoke("show", bounds) && showing) await invoke("getState");
@@ -295,6 +343,12 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
   });
   return {
     layout,
+    /** Show only this project's tabs; its last one returns, other projects keep theirs. */
+    syncProject(projectId) {
+      if (projectId === currentProjectId) return;
+      currentProjectId = projectId;
+      if (lastState) update(lastState);
+    },
     syncChat(sessionId) {
       const changed = sessionId !== currentSessionId;
       currentSessionId = sessionId;

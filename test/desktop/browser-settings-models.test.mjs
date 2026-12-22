@@ -1245,6 +1245,12 @@ test("Model Atelier keeps reasoning rows, filters disabled models, persists pric
   const api = desktopApi(url);
   await evaluate('q("[data-view=settings]").click(); q("[data-settings=models]").click()');
   await until('!q("[data-settings-panel=models]").hidden && q("[data-model=graded]") && q("[data-model=retired]")');
+  const usageGap = await evaluate(`(() => {
+    const limits = q("#settings-limits").getBoundingClientRect();
+    const usage = q("#settings-usage").getBoundingClientRect();
+    return usage.top - limits.bottom;
+  })()`);
+  assert.ok(usageGap >= 8, `Usage & Limits buttons should not touch or overlap: ${usageGap}px`);
   assert.equal(await evaluate('q("#model-hero h2").textContent'), "Graded");
   assert.ok(await evaluate('["#default-provider", "#default-model", "[name=maxTurns]", "[name=autoContinue]"].every(item => q("#default-model-card #defaults " + item))'));
   assert.match(await evaluate('q("#model-hero").textContent'), /Default model/);

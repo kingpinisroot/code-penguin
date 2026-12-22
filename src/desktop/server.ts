@@ -88,8 +88,8 @@ export { browserProxy } from "./browser-network.js";
 export { PASTED_IMAGE_LIMITS, PastedImageError, discardPastedImage, pastedImageDirectory, pngDimensions, prunePastedImages, savePastedImage } from "./pasted-images.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
 export { BrowserAgent } from "../browser/agent.js";
-export { BROWSER_POOL_LIMITS, BrowserPool, PRIMARY_SLOT_ID, browserSlotLabel } from "../browser/pool.js";
-export type { BrowserPoolBindOptions, BrowserPoolOptions, BrowserPoolRunHost, BrowserPoolState, BrowserSlotAdapter, BrowserSlotContext,
+export { BROWSER_POOL_LIMITS, BrowserPool, PRIMARY_SLOT_ID, browserNavigationContext, browserSlotLabel } from "../browser/pool.js";
+export type { BrowserNavigationContext, BrowserPoolBindOptions, BrowserPoolOptions, BrowserPoolRunHost, BrowserPoolState, BrowserSlotAdapter, BrowserSlotContext,
   BrowserSlotKind, BrowserSlotSummary } from "../browser/pool.js";
 export { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 export { performFileAction } from "./file-actions.js";
@@ -235,7 +235,7 @@ export type DesktopBrowserHost = BrowserRunHost & { setSession?(sessionId: strin
 /** The workbench browser as startDesktop sees it: a BrowserPool or a legacy single BrowserAgent. */
 export type DesktopBrowser =
   | { readonly concurrent: true;
-    bind(runId: string, options?: BrowserBindOptions & { sessionId?: string | null; label?: string }): DesktopBrowserHost | undefined }
+    bind(runId: string, options?: BrowserBindOptions & { sessionId?: string | null; projectId?: string | null; label?: string }): DesktopBrowserHost | undefined }
   | { readonly concurrent?: false; bind(runId: string, options?: BrowserBindOptions): BrowserRunHost };
 
 export interface DesktopPreferences {

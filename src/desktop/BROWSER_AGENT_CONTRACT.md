@@ -20,7 +20,7 @@ model ─ tool call ─▶ runAgentLoop (main process)
                        ▼
                      BrowserRunHost (one per run, from runs-api.ts via BrowserPool.bind)
                        ▼
-                     BrowserPool slot (src/browser/pool.ts): primary or run:<runId>
+                     BrowserPool slot (src/browser/pool.ts): primary, run:<runId>, or tab:<n>
                        ▼
                      BrowserAgent controller (src/browser/agent.ts): validation, refs, policy, queue, activity
                        ▼
@@ -245,15 +245,18 @@ The user can still use the toolbar. A user navigation invalidates the agent's re
 
 | Slot | `id` | Lifetime |
 | --- | --- | --- |
-| Primary | `"primary"` | The user's browser. Created on first use and kept until the window closes. A run that starts while the primary is idle and holds no other chat's page uses it, so the first run can inspect the page the user opened. When that run ends, the page stays open. If the slot was used (see below), it keeps the run's conversation and label, so the chat's next run returns to it; otherwise its label returns to `"Browser"` and its `sessionId` to `null`. |
+| Primary | `"primary"` | The user's browser. Created on first use and kept until the window closes. A run that starts while the primary is idle and holds no other chat's page uses it, so the first run can inspect the page the user opened. When that run ends, the page stays open. If the slot was used (see below), it keeps the run's conversation and label, so the chat's next run returns to it; otherwise its label returns to `"Browser"` and its `sessionId` and `projectId` to `null`. Closing it while it is idle and holds a page or a chat destroys its view and recreates it blank; a blank or running primary cannot be closed. |
 | Run | `"run:<runId>"` | Created for a native run that cannot use the primary (it is running, or holds another chat's page). When the run ends, an unused slot that is not shown closes at once, so chats that never use the browser leave no empty tabs. A used slot stays open, idle, as its chat's tab: the chat's next run reuses it, and switching away keeps it. It closes when the user closes it, when a new run needs the room, or, if it was never used, when the user switches away from it. |
 
-**Slot choice.** `bind(runId, { sessionId })` picks, in order:
+| Tab | `"tab:<n>"` | Kind `"run"`. Created when the user opens an address while another project's slot is active. It stays until the user closes it or a new slot needs the room. |
+
+**Slot choice.** `bind(runId, { sessionId, projectId })` picks, in order:
 
 1. an idle slot whose `sessionId` is the run's conversation, so follow-up runs stay on that chat's page;
-2. the primary, when it is idle and holds no conversation, or holds one but was never used;
+2. the primary, when it is idle and was never used, or holds a page of this project (or of none) without a conversation;
 3. the primary, when it is idle and the pool allows a single slot;
-4. a new `run:<runId>` slot. At capacity an idle run slot is reaped first; if none can be, an idle primary is taken over; if every slot is running, the run gets no browser.
+4. an idle slot with a page the user opened in this project without a conversation;
+5. a new `run:<runId>` slot. At capacity an idle run slot is reaped first; if none can be, an idle primary is taken over; if every slot is running, the run gets no browser.
 
 A slot is **used** once a run executed one of its browser tools, the user navigated it from the address bar, or its page has a URL. Reusing a slot for the same conversation keeps that flag; taking over a slot from another conversation resets it to whether the page has a URL.
 
@@ -261,6 +264,7 @@ A slot is **used** once a run executed one of its browser tools, the user naviga
 - **Screenshots** need the run's own slot to be the active slot of the window and its project to be the one shown: otherwise `page_changed`. A hidden Browser tab still reports `hidden`. Both are checked again after the capture.
 - **Capacity.** At 8 slots, a new run first closes the oldest idle run slot (a background one before the shown one; the Browser tab then shows the primary), even one that holds a chat's page. If no run slot is idle but the primary is, the run takes over the primary. When every slot belongs to a running conversation, the run gets `BROWSER_BUSY_REASON`.
 - **Blocked pages** are reported to the slot whose page made the request, never to the shown one.
+- **Projects.** A slot belongs to the project of its run, or to the one the user was in when they opened its page. `navigate(url, { projectId, sessionId, label })` never replaces another project's page: if the active slot belongs to another project, the address opens in a slot chosen like a run's, or in a new `tab:<n>`, and that slot becomes active once the address is accepted. Only when no other slot can be freed at full capacity is another project's idle primary taken over, and its previous page is cleared before the new run binds so pages never cross projects. Inside a project, navigation keeps the slot's owner. The renderer shows only the selected project's slots (see `WORKBENCH_CONTRACT.md`).
 - **Labels and conversations.** A slot shows its conversation's title (or the prompt) as a single-line label of at most 80 characters, and its `sessionId` once the run has one.
 
 `BrowserState` gains two fields; the existing top-level fields, including `agent`, describe the active slot:
@@ -268,12 +272,13 @@ A slot is **used** once a run executed one of its browser tools, the user naviga
 ```ts
 interface BrowserState {
   // ...existing fields
-  activeSlotId: string;            // "primary" or "run:<runId>"
+  activeSlotId: string;            // "primary", "run:<runId>", or "tab:<n>"
   slots: Array<{
     id: string;
     kind: "primary" | "run";
     label: string;                 // at most 80 characters, single line
     sessionId: string | null;      // the conversation that uses (or last used) the slot
+    projectId: string | null;      // the project its page belongs to; null belongs to every project
     runId: string | null;          // null when idle
     url: string;
     title: string;
@@ -285,7 +290,7 @@ interface BrowserState {
 }
 ```
 
-The renderer switches with `workbench-browser:select` and closes an idle run slot with `workbench-browser:close-slot` (see `WORKBENCH_CONTRACT.md`). The toolbar (navigate, back, forward, reload) always acts on the active slot.
+The renderer switches with `workbench-browser:select` and closes an idle slot with `workbench-browser:close-slot` (see `WORKBENCH_CONTRACT.md`). The toolbar (navigate, back, forward, reload) always acts on the active slot.
 
 ## Local preview
 

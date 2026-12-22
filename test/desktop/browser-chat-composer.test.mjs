@@ -2526,6 +2526,37 @@ test("a new turn keeps old code DOM and run completion keeps focus", threadBrows
   await until('!q("#send").disabled');
   await evaluate('q("#composer").requestSubmit()');
   await waitFor(() => started, "provider request");
+  assert.deepEqual(await evaluate(`(() => {
+    const viewport = q(".shard pre.code-viewport"), style = getComputedStyle(viewport);
+    return [style.overscrollBehaviorX, style.overscrollBehaviorY];
+  })()`), ["contain", "auto"], "vertical wheel scrolling chains to the chat at either end of a code block");
+  assert.deepEqual(await evaluate(`(() => {
+    const viewport = q(".shard pre.code-viewport");
+    const outer = q("#scroll");
+    const spacer = document.createElement("div");
+    spacer.style.height = "1200px";
+    outer.append(spacer);
+    const prevHeight = viewport.style.height;
+    const prevCode = viewport.firstElementChild?.innerHTML;
+    const prevWhiteSpace = viewport.firstElementChild.style.whiteSpace;
+    viewport.style.height = "64px";
+    viewport.firstElementChild.style.whiteSpace = "pre";
+    viewport.firstElementChild.textContent = Array.from({ length: 20 }, (_, i) => "line " + i).join("\\n");
+    viewport.scrollTop = 0;
+    outer.scrollTop = 0;
+    const innerEvent = new WheelEvent("wheel", { deltaY: 120, cancelable: true, bubbles: true });
+    viewport.dispatchEvent(innerEvent);
+    const innerResult = [innerEvent.defaultPrevented, outer.scrollTop];
+    viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight;
+    const edgeEvent = new WheelEvent("wheel", { deltaY: 120, cancelable: true, bubbles: true });
+    viewport.dispatchEvent(edgeEvent);
+    const edgeResult = [edgeEvent.defaultPrevented, outer.scrollTop];
+    viewport.style.height = prevHeight;
+    viewport.firstElementChild.style.whiteSpace = prevWhiteSpace;
+    if (prevCode !== undefined) viewport.firstElementChild.innerHTML = prevCode;
+    spacer.remove();
+    return { innerResult, edgeResult };
+  })()`), { innerResult: [false, 0], edgeResult: [true, 120] }, "wheel events chain to the outer chat immediately at the code block boundary");
   await evaluate('old.code.querySelector(".code-viewport").focus()');
   assert.ok(await evaluate('document.activeElement === old.code.querySelector(".code-viewport")'));
   gate.resolve();
@@ -2887,6 +2918,90 @@ test("composer vendor modes follow model capabilities and persist across reload"
   await evaluate('q(\'.runtime-tab[data-runtime="codex"]\').click()');
   await until('q("#codex-model").value === "gpt"');
   assert.ok(await evaluate('q("#picker-fast").offsetWidth && q("#picker-fast").ariaChecked === "false" && !q("#picker-ultracode").offsetWidth'));
+});
+
+test("the model picker stays inside its box and clear of Send, Steer, Queue and Stop at every composer width", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, create => create("Narrow composer"), {
+    get: () => ({ defaults: { enterToSend: true, duringRunMode: "steer", queueAfterRun: true } }),
+    key: async () => undefined, keyStorage: () => false, save: async () => {},
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 850, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`q(".session").click();
+    const original = window.fetch;
+    window.fetch = (path, options) => path !== "/api/run" ? original(path, options)
+      : new Response(new ReadableStream({ start(controller) {
+        const emit = (type, data) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.finishRun = () => { emit("finished", { code: 0, stopped: true }); controller.close(); };
+        emit("started", { id: "narrow-run", guidance: { mode: "queued" } });
+        emit("steer_ready", {});
+        emit("message", { role: "user", content: "Hold the run" });
+      } }));
+    // Every composer width a split pane can produce, for each action label.
+    window.layoutProblems = (labels, stopping = false) => {
+      const problems = [], composer = q("#composer"), summary = q("#model-picker > summary"), effort = summary.dataset.effort ?? "";
+      const texts = ["#send-label", "#model-label", "#provider-label"].map(id => [q(id), q(id).textContent]);
+      const marks = ["#fast-mark", "#ultracode-mark"].map(id => [q(id), q(id).hasAttribute("hidden")]);
+      const visible = node => node.checkVisibility() && node.getBoundingClientRect().width > 0;
+      const overlap = (a, b) => a.left < b.right - .5 && a.right > b.left + .5 && a.top < b.bottom - .5 && a.bottom > b.top + .5;
+      q("#stop-label").hidden = !stopping;
+      for (const model of ["GPT", "Claude Opus with an unusually long model name"]) for (const modes of [false, true]) {
+        q("#model-label").textContent = model;
+        q("#provider-label").textContent = "Claude Code";
+        for (const [node] of marks) node.toggleAttribute("hidden", !modes);
+        if (modes) summary.dataset.effort = "Extra high";
+        for (const label of labels) for (let width = 290; width <= 900; width += width < 580 ? 15 : 80) {
+          q("#send-label").textContent = label;
+          composer.style.width = width + "px";
+          const at = [width, label, model, modes].join(" | ");
+          const box = summary.getBoundingClientRect(), outer = composer.getBoundingClientRect();
+          for (const child of summary.children) {
+            if (!visible(child)) continue;
+            const rect = child.getBoundingClientRect();
+            if (rect.left < box.left - .5 || rect.right > box.right + .5) problems.push(at + ": " + (child.id || child.className.baseVal || "chevron") + " leaves the picker");
+          }
+          for (const id of ["#send", "#stop"]) {
+            if (!visible(q(id))) continue;
+            const rect = q(id).getBoundingClientRect();
+            if (rect.right > outer.right) problems.push(at + ": " + id + " leaves the composer");
+            for (const node of [q("#model-picker"), summary, ...summary.children]) {
+              if (visible(node) && overlap(node.getBoundingClientRect(), rect)) problems.push(at + ": picker overlaps " + id);
+            }
+          }
+          if (q("#model-label").getBoundingClientRect().width < 20) problems.push(at + ": no room for the model name");
+        }
+      }
+      composer.style.width = "";
+      summary.dataset.effort = effort;
+      q("#stop-label").hidden = true;
+      for (const [node, text] of texts) node.textContent = text;
+      for (const [node, hidden] of marks) node.toggleAttribute("hidden", hidden);
+      return problems;
+    }; void 0`);
+  await until('q("#breadcrumb").textContent === "Narrow composer" && !q("#runtime").disabled && q("#effort-choices").ariaBusy === "false"');
+  assert.ok(await evaluate('q("#stop").hidden'));
+  assert.deepEqual(await evaluate('layoutProblems(["Send"])'), []);
+
+  await evaluate('q("#prompt").value = "Hold the run"; q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()');
+  await until('q("#send-label").textContent === "Steer" && !q("#stop").hidden');
+  assert.deepEqual(await evaluate('layoutProblems(["Steer", "Queue", "Queue after run"])'), []);
+  assert.deepEqual(await evaluate('layoutProblems(["Steer"], true)'), [], "Stopping… takes more room than the Stop icon");
+
+  // The real split pane: the workbench narrows the chat while the window stays wide.
+  await evaluate('q("#activity-toggle").click()');
+  for (const width of [1100, 1280, 1440]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 850, deviceScaleFactor: 1, mobile: false });
+    await until(`innerWidth === ${width} && !q("#workbench").hidden`);
+    assert.ok(await evaluate(`(() => {
+      const picker = q("#model-picker > summary").getBoundingClientRect();
+      const chevron = q("#model-picker > summary > span:last-child").getBoundingClientRect();
+      return chevron.right <= picker.right && ["#send", "#stop"].every(id => {
+        const rect = q(id).getBoundingClientRect();
+        return rect.width > 0 && (picker.right <= rect.left || picker.bottom <= rect.top);
+      });
+    })()`), `${width}px window`);
+  }
+  await evaluate("finishRun()");
+  await until('q("#stop").hidden && !q("#runtime").disabled');
 });
 
 test("secret answers stay masked in place and leave no copy after a decision", threadBrowser, async t => {

@@ -778,12 +778,12 @@ All methods return Promises. A rejection carries an `Error` whose message is sui
 | `show(bounds?)` | `BrowserState` | Creates the active slot's view on first use and shows it. Rejects if no bounds were ever supplied. |
 | `hide()` | `BrowserState` | Hides the view and keeps every page loaded. |
 | `setBounds(bounds)` | `undefined` | Repositions the view. Call it whenever the container moves or resizes. |
-| `navigate(url)` | `BrowserState` | Address-bar input; see URL rules below. Resolves once navigation starts. Load progress and failures arrive as state events. |
+| `navigate(url, context?)` | `BrowserState` | Address-bar input; see URL rules below. `context` is `{ projectId?, sessionId?, label? }`, where the user is: an unowned slot becomes that project's and chat's, and if the active slot belongs to another project the URL opens in a slot of `projectId`, which becomes active. Resolves once navigation starts. Load progress and failures arrive as state events. |
 | `back()` / `forward()` | `BrowserState` | Does nothing when not possible. |
 | `reload()` | `BrowserState` | Does nothing before the first navigation. |
 | `getState()` | `BrowserState` | Current snapshot. |
 | `select(slotId)` | `BrowserState` | Show another slot from `state.slots` (`slotId`: string, 1–128 characters). Leaving an unused idle run slot closes it. Rejects with "Browser session not found." for an unknown slot. |
-| `closeSlot(slotId)` | `BrowserState` | Close an idle run slot. Rejects for `"primary"` and for a slot whose conversation is still running. If it was shown, the primary is shown instead. |
+| `closeSlot(slotId)` | `BrowserState` | Close an idle slot. Closing `"primary"` drops its page and owner and leaves a blank primary. Rejects for a primary that is blank or running, and for a slot whose conversation is still running. If the closed slot was shown, another slot of its project is shown, else the primary. |
 | `onState(callback)` | unsubscribe function | `callback(state: BrowserState)` on every change: loading, navigation, title, errors, show/hide. Call the returned function to remove the listener. |
 
 Navigation, history and reload act on the active slot.
@@ -792,7 +792,9 @@ The **Full screen browser** button expands the workbench to fill the app window 
 
 Opening a saved chat selects its browser once the slot has been used, is loading a page or has an active agent. A manual browser tab choice survives page updates until the chat, slot or run changes. New Chat leaves the selected browser alone.
 
-IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state,select,close-slot}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin. `select` and `close-slot` take one string argument, the slot ID; the bridge exposes them as `select(slotId)` and `closeSlot(slotId)`.
+Only the selected project's slots, and slots without a project, have tabs. Selecting a project whose slots are not active selects its chat's slot, else its latest one. While it has none and another project's slot is active, the renderer hides the native view, the tabs and the agent bar and shows an empty browser. The other project's slots stay open and return with that project. The tabs are hidden while a single blank primary is all there is.
+
+IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state,select,close-slot}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin. `select` and `close-slot` take one string argument, the slot ID; the bridge exposes them as `select(slotId)` and `closeSlot(slotId)`. `navigate` takes the address and the optional context. The preload normalizes and copies only its three fields (`projectId`, `sessionId`, `label`), and the main process revalidates and rejects malformed IPC payloads (IDs are strings of 1–128 characters).
 
 ```ts
 interface BrowserState {
@@ -809,7 +811,7 @@ interface BrowserState {
     url: string;
   };                      // cleared when a new main-frame navigation starts
   httpStatus: number | null;
-  activeSlotId: string;   // "primary" or "run:<runId>"; the fields above describe this slot
+  activeSlotId: string;   // "primary", "run:<runId>", or "tab:<n>"; the fields above describe this slot
   slots: BrowserSlot[];   // every open slot, primary first
 }
 interface BrowserSlot {
@@ -817,6 +819,7 @@ interface BrowserSlot {
   kind: "primary" | "run";
   label: string;          // single line, at most 80 characters: the conversation title, prompt or "Browser"
   sessionId: string | null;
+  projectId: string | null;
   runId: string | null;   // null when idle
   url: string;
   title: string;

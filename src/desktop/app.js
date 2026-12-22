@@ -33,8 +33,10 @@ import { mountPermissionsTrust } from "./permissions-trust-ui.js";
 import { mountComposer } from "./composer-ui.js";
 import { mountSidebar } from "./sidebar-ui.js";
 import { mountRunCockpit } from "./run-cockpit-ui.js";
+import { mountNotices } from "./notices-ui.js";
 
 const $ = (id) => document.getElementById(id);
+const notice = mountNotices({ $, el, button, icon });
 
 document.addEventListener("scroll", ({ target }) => {
   if (target instanceof Element) target.classList.add("scrolling");
@@ -352,62 +354,6 @@ function cycleDetailLevel() {
   $("toasts").lastElementChild.dataset.transcript = "";
 }
 displayDetailLevel();
-
-const messageDurations = { normal: 1, long: 12 / 4.5, manual: Infinity };
-let messageDuration = "normal";
-try {
-  const saved = localStorage.getItem("penguin.messageDuration");
-  if (Object.hasOwn(messageDurations, saved)) messageDuration = saved;
-} catch { /* Private window. */ }
-$("message-duration").value = messageDuration;
-$("message-duration").onchange = () => {
-  messageDuration = $("message-duration").value;
-  try { localStorage.setItem("penguin.messageDuration", messageDuration); }
-  catch { return notice("Message duration applies only in this window.", "warning"); }
-  notice("Messages now stay this long.", "success");
-};
-
-function notice(message, severity = "error") {
-  if (!message) return;
-  if (severity === "error") {
-    $("alert").firstElementChild.textContent = message;
-    $("alert").hidden = false;
-    return;
-  }
-  // Keep the last status readable to existing desktop integrations without replacing a visible error.
-  if ($("alert").hidden) $("alert").firstElementChild.textContent = message;
-  const tray = $("toasts");
-  const toast = el("div", undefined, "toast");
-  toast.dataset.severity = severity;
-  let remaining = (severity === "warning" ? 8000 : 4500) * messageDurations[messageDuration];
-  let started;
-  let timer;
-  function dismiss() {
-    clearTimeout(timer);
-    toast.remove();
-  }
-  function pause() {
-    if (!timer) return;
-    clearTimeout(timer);
-    timer = undefined;
-    remaining -= performance.now() - started;
-  }
-  function resume() {
-    if (timer || toast.matches(":hover, :focus-within")) return;
-    if (remaining === Infinity) return;
-    started = performance.now();
-    timer = setTimeout(dismiss, remaining);
-  }
-  const close = button("", dismiss, "icon");
-  close.ariaLabel = "Dismiss notification";
-  close.append(icon("close"));
-  toast.append(icon(severity === "success" ? "check" : severity === "warning" ? "warning" : "chat"), el("span", message), close);
-  toast.onmouseenter = close.onfocus = pause;
-  toast.onmouseleave = close.onblur = resume;
-  if (tray.childElementCount >= 3) tray.querySelector(".toast:not(:hover, :focus-within)")?.remove();
-  tray.append(toast);
-  resume();
-}
 
 // Active runs keep the configuration they started with. Servers report how many
 // do; without that count, the earliest run a change reaches is still the next one.
@@ -2309,7 +2255,6 @@ $("reasoning-mode").onchange = async () => {
 $("refresh-memory").onclick = refreshMemory;
 $("add-note").onclick = () => noteEditor();
 $("import-note").onclick = importNote;
-$("alert").lastElementChild.onclick = () => { $("alert").hidden = true; };
 $("dialog-x").onclick = $("cancel").onclick = () => $("dialog").close();
 $("dialog").addEventListener("cancel", (event) => {
   if ($("cancel").disabled) event.preventDefault();
@@ -2880,6 +2825,7 @@ const workbench = mountWorkbench({ $, modal, syncModalBackground, el, button, st
   },
   chat: {
     stream, toolActivity, reasoningBlock,
+    helperLogo: agent => runtimeLogo(modelFamilyLogo(agent.model, agent.name, agent.runtime || "penguin")),
     // Every run in this project can edit the same files, whichever chat it belongs to.
     canRestore: id => state.session?.id === id && !state.busy && !state.operation &&
       ![...runs.values()].some(run => run.sessionId === id || !run.projectId || run.projectId === activeProject()?.id),

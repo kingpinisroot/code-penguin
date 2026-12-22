@@ -3,6 +3,11 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 // a DOMRect reaches this isolated world without its fields.
 const plainBounds = (bounds) => bounds === undefined ? undefined
   : { x: bounds?.x, y: bounds?.y, width: bounds?.width, height: bounds?.height };
+const plainId = (id) => typeof id === "string" && id.length > 0 && id.length <= 128 ? id : null;
+const navigationContext = (context) => context === null || typeof context !== "object" ? undefined : {
+  projectId: plainId(context.projectId), sessionId: plainId(context.sessionId),
+  ...(typeof context.label === "string" ? { label: context.label.slice(0, 300) } : {}),
+};
 const fileRequest = (request) => ({
   projectId: typeof request?.projectId === "string" ? request.projectId : "",
   path: typeof request?.path === "string" ? request.path : "",
@@ -63,7 +68,8 @@ contextBridge.exposeInMainWorld("penguinDesktop", {
     show: (bounds) => ipcRenderer.invoke("workbench-browser:show", plainBounds(bounds)),
     hide: () => ipcRenderer.invoke("workbench-browser:hide"),
     setBounds: (bounds) => ipcRenderer.invoke("workbench-browser:set-bounds", plainBounds(bounds)),
-    navigate: (url) => ipcRenderer.invoke("workbench-browser:navigate", typeof url === "string" ? url : ""),
+    navigate: (url, context) => ipcRenderer.invoke("workbench-browser:navigate",
+      typeof url === "string" ? url : "", navigationContext(context)),
     back: () => ipcRenderer.invoke("workbench-browser:back"),
     forward: () => ipcRenderer.invoke("workbench-browser:forward"),
     reload: () => ipcRenderer.invoke("workbench-browser:reload"),

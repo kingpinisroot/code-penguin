@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ArtifactStore, MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 import { updateThreadMetadata } from "../../src/sessions/threads.ts";
+import { SubagentTranscriptStore } from "../../src/subagents/transcript.ts";
 
 import { browserPage, desktopApi, executable, threadBrowser, threadPage, waitFor } from "./workbench-test-helpers.mjs";
 
@@ -213,6 +214,82 @@ test("thread details, transcripts and chat rows explain failed delegates and sto
   if (!await evaluate('q(".helper-worker") !== null')) await evaluate('q(".session").click()');
   await until('document.querySelectorAll("#messages .helper-worker").length === 2');
   assert.equal(await evaluate('q(".helper-worker .tool-elapsed").textContent'), "1 s");
+});
+
+test("subagent transcript fits its content, centers over the chat, copies replies and closes on the backdrop", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async (create, { home }) => {
+    const session = await create("Transcripts");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    const store = new SubagentTranscriptStore(home);
+    const longReply = "A finding with details. ".repeat(80).trim();
+    const display = { version: 1, title: "grep", category: "search", status: "completed", summary: "Searched for tests" };
+    const helpers = {
+      short: [{ kind: "task", text: "Say ready" }, { kind: "assistant", text: "**Ready.**" }],
+      tall: [{ kind: "task", text: "Review" }, { kind: "tool", toolCallId: "one", name: "grep", display },
+        { kind: "assistant", text: longReply }, { kind: "user", text: "Check again" }, { kind: "assistant", text: longReply }],
+    };
+    await save("user", "Check");
+    await save("assistant", "", { tool_calls: Object.keys(helpers).map(id => ({ id, name: "delegate_task", args: { task: "Review" } })) });
+    for (const [id, entries] of Object.entries(helpers)) {
+      const helper = { name: id, status: "completed", runtime: "penguin", model: "claude-opus-5-6", turns: 1, toolsUsed: [], durationMs: 1200 };
+      await save("tool", JSON.stringify({ subagentId: id, summary: "Done", ...helper }), { tool_call_id: id });
+      assert.ok(await store.save(session.id, { id, task: entries[0].text, taskTruncated: false, summary: "Done", summaryTruncated: false,
+        error: null, startedAt: null, finishedAt: null, truncated: false, entries, ...helper }));
+    }
+  }, undefined, "window.penguinDesktop = { copyCode: async text => { window.copied = text; } };");
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".panel-helpers button").length === 2');
+  const open = async id => {
+    await evaluate(`q('.panel-helpers [data-id=${id}]').click()`);
+    // The saved transcript replaces the summary shown first.
+    await until(`q("#subagent-chat").open && !["Done", undefined].includes(q("#subagent-entries .helper-reply")?.textContent.trim())`);
+  };
+  const measure = () => evaluate(`(() => {
+    const box = q("#subagent-chat").getBoundingClientRect(), column = q("main").getBoundingClientRect(), list = q("#subagent-entries");
+    return { height: box.height, width: box.width, left: box.left, top: box.top, scrolls: list.scrollHeight > list.clientHeight + 1,
+      dx: Math.abs(box.left + box.right - column.left - column.right) / 2, dy: Math.abs(box.top + box.bottom - column.top - column.bottom) / 2,
+      overflow: list.scrollWidth - list.clientWidth };
+  })()`);
+  const mouse = (type, x, y) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+
+  for (const width of [1280, 480]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false });
+    await open("short");
+    const short = await measure();
+    assert.ok(short.height >= 239 && short.height < 340 && !short.scrolls, `short reply at ${width}: ${JSON.stringify(short)}`);
+    await evaluate('q("#subagent-back").click()');
+    await open("tall");
+    const tall = await measure();
+    assert.ok(Math.abs(tall.height - 672) < 2 && tall.scrolls, `long transcript at ${width}: ${JSON.stringify(tall)}`);
+    for (const box of [short, tall]) assert.ok(box.dx < 1 && box.dy < 1 && box.overflow <= 0 && box.width <= width - 32, JSON.stringify(box));
+    await evaluate('q("#subagent-back").click()');
+  }
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await open("tall");
+  assert.deepEqual(await evaluate(`[document.querySelectorAll(".helper-turn").length, q("#subagent-logo use").getAttribute("href"),
+    [...document.querySelectorAll("#subagent-entries .helper-note h3")].map(node => node.textContent), !!q("#subagent-chat img")]`),
+  [2, "#i-claude", ["Task", "User note"], false]);
+  await evaluate('q("#subagent-back").click()');
+
+  await open("short");
+  await evaluate('q(".helper-copy").click()');
+  await until('q(".helper-copy").classList.contains("done")');
+  assert.deepEqual(await evaluate('[copied, q(".helper-copy").ariaLabel]'), ["**Ready.**", "Copied"]);
+  // Selecting text past the edge is not a click on the backdrop.
+  const { left, top } = await measure();
+  const [x, y] = await evaluate('(() => { const box = q(".helper-reply .markdown").getBoundingClientRect(); return [box.left + 20, box.top + 12]; })()');
+  await mouse("mousePressed", x, y);
+  await mouse("mouseMoved", left - 40, y);
+  await mouse("mouseReleased", left - 40, y);
+  assert.equal(await evaluate('q("#subagent-chat").open'), true);
+  await mouse("mousePressed", left + 40, top + 20);
+  await mouse("mouseReleased", left + 40, top + 20);
+  assert.equal(await evaluate('q("#subagent-chat").open'), true);
+  await mouse("mousePressed", left - 40, y);
+  await mouse("mouseReleased", left - 40, y);
+  await until('!q("#subagent-chat").open && !q("#subagent-entries").childElementCount');
+  assert.ok(await evaluate("document.activeElement !== document.body"));
 });
 
 test("live activity preserves disclosures, safe inputs, source identity and running helper order", threadBrowser, async t => {
@@ -1424,6 +1501,65 @@ test("onboarding does not open while a restored run is active", threadBrowser, a
   assert.equal(await evaluate('document.querySelector("#onboarding").open'), false);
   assert.equal(await evaluate('document.querySelector("#onboarding").hidden'), true);
   assert.ok(await evaluate('window.__restoredRunLists >= 1'));
+});
+
+test("error alerts dismiss themselves, pause on hover and focus and respect Until dismissed", threadBrowser, async t => {
+  // Only the alert uses timers this long. A tenth of the time keeps the test short.
+  const { send, evaluate, until } = await threadPage(t, create => create("Alerts"), undefined, `
+    const realTimeout = window.setTimeout;
+    window.setTimeout = (run, ms, ...args) => realTimeout(run, ms > 8500 && ms <= 10_000 ? ms / 10 : ms, ...args);
+  `);
+  const message = "Choose the linked project to open this view.";
+  let links = 0;
+  // Resolves in the page as soon as the alert is up, so waits below start there.
+  const fail = async () => {
+    await evaluate('q("#alert span").textContent = ""');
+    await evaluate(`location.hash = "#chat?projectId=unknown-${++links}"`);
+    await until(`q("#alert span").textContent === ${JSON.stringify(message)}`);
+  };
+  const shown = () => evaluate('!q("#alert").hidden');
+  const point = await (async () => {
+    await fail();
+    return evaluate(`(() => { const box = q("#alert").getBoundingClientRect(); return { x: box.left + 20, y: box.top + box.height / 2 }; })()`);
+  })();
+  const move = (x, y) => send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  assert.ok(await shown());
+  await until('q("#alert").hidden');
+  assert.equal(await evaluate('q("#alert span").textContent'), message, "the text stays readable after the alert hides");
+
+  await fail();
+  await move(point.x, point.y);
+  await delay(1400);
+  assert.ok(await shown(), "hovering holds the alert");
+  await move(5, 400);
+  await until('q("#alert").hidden');
+
+  await fail();
+  await evaluate('q("#alert button").focus()');
+  await delay(1400);
+  assert.ok(await shown(), "keyboard focus holds the alert");
+  await evaluate('q("#alert button").blur()');
+  await until('q("#alert").hidden');
+
+  // A new error starts its own full time, also after the last one was closed by hand.
+  await fail();
+  await delay(600);
+  await fail();
+  await delay(600);
+  assert.ok(await shown(), "a new error restarts the timer");
+  await evaluate('q("#alert button").click()');
+  assert.equal(await shown(), false);
+  await fail();
+  await delay(600);
+  assert.ok(await shown(), "a closed alert leaves no timer behind");
+  await until('q("#alert").hidden');
+
+  await evaluate('q("#message-duration").value = "manual"; q("#message-duration").dispatchEvent(new Event("change"))');
+  await fail();
+  await delay(1400);
+  assert.ok(await shown(), "Until dismissed keeps the alert");
+  await evaluate('q("#alert button").click()');
+  assert.equal(await shown(), false);
 });
 
 test("chat view preserves the reading position across A to B and back", threadBrowser, async t => {

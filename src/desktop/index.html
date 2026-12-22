@@ -206,6 +206,8 @@
             <label class="sr-only" for="prompt">Message Code Penguin</label>
             <div id="pending-attachments" class="attachment-list" role="group" contenteditable="plaintext-only" aria-label="Message Code Penguin with context" aria-controls="slash-palette mention-palette" aria-describedby="send-hint send-reason prompt-count" hidden></div>
             <textarea aria-label="Message Code Penguin" aria-describedby="send-hint send-reason prompt-count" id="prompt" placeholder="Ask Code Penguin · / skills &amp; commands · @ plugins, files &amp; sessions" rows="1" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
+            <div id="composer-markdown" class="composer-markdown" role="textbox" aria-multiline="true" contenteditable="true" aria-label="Message Code Penguin with formatting" aria-controls="slash-palette mention-palette" aria-describedby="send-hint send-reason prompt-count" hidden></div>
+            <button id="markdown-toggle" type="button" class="quiet-button" aria-label="Show formatted Markdown" title="Show formatted Markdown" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-markdown"></use></svg></button>
             <div id="draft-links"></div>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Skills and slash commands" hidden></div>
@@ -259,6 +261,7 @@
               </div>
               <button id="insert-code" type="button" class="quiet-button" aria-label="Insert code block" title="Insert code block (```)" aria-expanded="false" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-raw"></use></svg></button>
               <button id="dictation" type="button" class="quiet-button" aria-label="Dictate; hold to talk" aria-pressed="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-microphone"></use></svg></button>
+              <div class="composer-actions">
               <details id="model-picker">
                 <summary title="Provider and model"><svg class="icon-svg runtime-logo" aria-hidden="true"><use id="runtime-logo" href="#i-penguin"></use></svg><span id="provider-label"></span><span id="model-label">Model</span><svg id="fast-mark" class="icon-svg" aria-hidden="true" hidden viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-12h-7z" fill="currentColor"/></svg><span id="ultracode-mark" aria-hidden="true" hidden>Ultra</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
                 <div class="model-popover runtime-picker">
@@ -324,6 +327,7 @@
               </details>
               <button id="send" class="send" aria-label="Send message" title="Send message (Ctrl+Enter)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg><span id="send-label">Send</span></button>
               <button id="stop" type="button" class="stop" aria-label="Stop run" title="Stop run" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-stop"></use></svg><span id="stop-label" hidden>Stopping…</span></button>
+              </div>
             </div>
           </form>
           <div class="compose-meta">
@@ -674,7 +678,7 @@
               <section class="section-block" data-subsection="messages" data-label="Status messages" data-save="auto">
                 <div class="section-actions"><h2>Status messages <button type="button" class="scope" data-scope-chip="device">Device</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
                 <div class="setting" data-setting-id="notifications.message-duration"><label>Show status messages for<select id="message-duration"><option value="normal">4.5 seconds</option><option value="long">12 seconds</option><option value="manual">Until dismissed</option></select></label></div>
-                <p class="muted">Errors always stay visible until you dismiss them.</p>
+                <p class="muted">Errors stay about twice as long. Hover or focus a message to keep it open.</p>
               </section>
               <form id="notification-settings" class="section-block" data-subsection="desktop" data-label="Desktop notifications" data-save="auto">
                 <div class="section-actions"><h2>Desktop notifications <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
@@ -917,9 +921,16 @@ SOFTWARE.</pre>
       </section>
     </main>
     <dialog id="subagent-chat" aria-labelledby="subagent-name">
-      <header><h2 id="subagent-name"></h2><span id="subagent-status"></span><button type="button" class="subagent-stop" id="subagent-stop" aria-label="Stop this subagent" title="Stop this subagent" hidden></button><button type="button" class="quiet-button" id="subagent-back" autofocus>Back</button></header>
-      <small id="subagent-meta"></small>
-      <div id="subagent-entries" tabindex="0" aria-label="Subagent transcript"></div>
+      <header>
+        <span id="subagent-logo" aria-hidden="true"></span>
+        <div class="subagent-heading">
+          <div class="subagent-title"><h2 id="subagent-name"></h2><span id="subagent-status"></span></div>
+          <small id="subagent-meta"></small>
+        </div>
+        <button type="button" class="subagent-stop" id="subagent-stop" aria-label="Stop this subagent" title="Stop this subagent" hidden>Stop</button>
+        <button type="button" class="icon" id="subagent-back" aria-label="Close and return to chat" title="Close (Esc)" autofocus><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </header>
+      <div id="subagent-entries" role="region" tabindex="0" aria-label="Subagent transcript"></div>
     </dialog>
     <dialog id="model-inspector" aria-labelledby="model-inspector-title">
       <form id="model-inspector-form" novalidate>

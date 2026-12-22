@@ -1,0 +1,167 @@
+@layer components {
+/* Transcript of one subagent, centered over the chat column. */
+#subagent-chat {
+  inset: var(--chat-top, 0px) var(--chat-right, 0px) 0 var(--chat-left, 0px);
+  width: min(var(--content), calc(100vw - var(--chat-left, 0px) - var(--chat-right, 0px) - var(--space-8)));
+  /* Short replies keep the dialog small, long transcripts scroll inside it. */
+  min-height: min(240px, 84dvh);
+  max-height: min(84dvh, 840px);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  /* The elevation draws the visible edge. */
+  border-color: transparent;
+  border-radius: var(--radius-xl);
+  background: var(--overlay);
+  box-shadow: var(--elev-3);
+}
+#subagent-chat[open] { display: flex; flex-direction: column; }
+#subagent-chat::backdrop {
+  background: light-dark(rgb(18 30 38 / .34), rgb(8 9 11 / .62));
+  backdrop-filter: blur(var(--space-1));
+}
+#subagent-chat > header {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-4) var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border);
+}
+#subagent-logo {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--raised);
+  color: var(--text);
+}
+#subagent-logo .runtime-logo { width: 20px; height: 20px; }
+.subagent-heading { display: grid; flex: 1; gap: var(--space-1); min-width: 0; }
+.subagent-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-height: 22px; }
+#subagent-name { min-width: 0; font: var(--type-heading); letter-spacing: var(--tracking-heading); overflow-wrap: anywhere; }
+#subagent-status {
+  position: relative;
+  display: inline-block;
+  padding: 2px 9px 2px 20px;
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, currentColor 11%, transparent);
+  font: var(--type-small);
+  font-variant-numeric: tabular-nums;
+}
+/* Only for the eye: the text itself keeps the exact state. */
+#subagent-status::first-letter { text-transform: uppercase; }
+#subagent-status::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: 9px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+#subagent-status[data-state="running"]::before { animation: activity-pulse 2s ease-in-out var(--motion-iterations, infinite); }
+#subagent-status:is([data-state="waiting_approval"], [data-state="stopping"]) { color: var(--warn); }
+#subagent-status[data-state="queued"] { color: var(--muted); }
+#subagent-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  color: var(--muted);
+  font: var(--type-small);
+  font-weight: var(--weight-regular);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+#subagent-meta:empty { display: none; }
+#subagent-meta .helper-target {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--raised);
+  color: var(--text);
+  font: 11px/16px var(--font-mono);
+}
+#subagent-back { flex: none; width: 30px; min-height: 30px; margin-top: 3px; color: var(--muted); }
+#subagent-back:hover { color: var(--text); }
+#subagent-stop {
+  display: inline-flex;
+  gap: var(--space-1_5);
+  align-items: center;
+  width: auto;
+  height: 30px;
+  min-height: 30px;
+  margin-top: 3px;
+  padding: 0 10px;
+  border-color: var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  font: var(--type-small);
+}
+#subagent-stop::before { width: 8px; height: 8px; }
+#subagent-stop:hover:enabled { border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); }
+
+#subagent-entries {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-height: 0;
+  padding: var(--space-5);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+/* The dialog clips anything outside, so the focus ring goes inside. */
+#subagent-entries:focus-visible { outline-offset: var(--focus-inset); box-shadow: inset 0 0 0 var(--focus-width) var(--control-focus-inner); }
+#subagent-entries > * { flex: none; min-width: 0; }
+#subagent-entries > small { color: var(--muted); font: var(--type-small); text-align: center; }
+#subagent-entries > .danger {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2);
+  padding: 10px var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--bad) 32%, transparent);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bad) 8%, transparent);
+  color: var(--bad);
+  font: var(--type-body);
+  white-space: pre-wrap;
+}
+#subagent-entries > .danger .icon-svg { width: var(--icon-small); height: var(--icon-small); margin-top: 2px; }
+
+/* What the subagent was asked. Long prompts use the same card as a disclosure. */
+#subagent-entries .helper-note {
+  margin: 0;
+  padding: 10px 14px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: light-dark(var(--canvas), var(--surface));
+}
+.helper-note > h3 { margin-bottom: var(--space-1); color: var(--muted); font: var(--type-small); }
+.helper-prompt { font: var(--type-body); line-height: 1.6; white-space: pre-wrap; }
+
+.helper-turn { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+.helper-turn > header { display: flex; align-items: center; gap: 7px; color: var(--muted); font: var(--type-small); }
+.helper-turn > header strong { min-width: 0; color: var(--text); font-weight: var(--weight-semibold); }
+.helper-turn > header .runtime-logo { flex: none; width: var(--icon-small); height: var(--icon-small); color: var(--accent); }
+.helper-turn > .reasoning { margin-top: 0; }
+.helper-turn .tool-status { border-color: transparent; background: transparent; }
+.helper-turn .tool-group > .tool-status { border-left-color: var(--border); }
+.helper-turn .tool-status[open] { background: light-dark(var(--canvas), var(--surface)); }
+.helper-stream { max-width: 72ch; font-size: var(--prose); line-height: var(--prose-leading); white-space: pre-wrap; }
+/* Copy sits beside the reply, so it never covers text, and stays in reach on long ones. */
+.helper-reply { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--space-2); }
+.helper-copy { position: sticky; top: 0; }
+.helper-reply > .helper-reply-block { margin: 0; padding: 0; border: 0; background: none; }
+.helper-reply-block > summary { min-height: 27px; align-items: center; }
+
+@media (max-width: 560px) {
+  #subagent-chat > header { gap: 10px; padding: var(--space-3); }
+  #subagent-entries { gap: var(--space-4); padding: var(--space-4) var(--space-3); }
+}
+}

@@ -1,3 +1,5 @@
+import { isCodePaste, mountComposerMarkdown } from "./composer-markdown.js";
+
 export function mountComposer(deps) {
   const {
     ariaShortcut, $, icon, request, state, el, button, notice, activeProject, closeMentions, modal,
@@ -21,7 +23,7 @@ export function mountComposer(deps) {
   }
   const pendingAttachments = () => contextFiles(pendingContext());
   const attachedSkills = context => context.filter(token => token.skill && !token.skill.command);
-  const promptEditor = () => inlinePrompt.hidden ? $("prompt") : inlinePrompt;
+  const promptEditor = () => rich.active ? rich.root : inlinePrompt.hidden ? $("prompt") : inlinePrompt;
   function snapshotPrompt() {
     return { text: $("prompt").value, context: pendingContext() };
   }
@@ -81,7 +83,7 @@ export function mountComposer(deps) {
     setContext(context);
     closeMentions();
     deps.closeSlash();
-    renderAttachmentDraft();
+    renderAttachmentDraft(true, "restore");
     deps.updateSlash();
     deps.updateMentions();
     deps.updateCommandHint();
@@ -96,6 +98,7 @@ export function mountComposer(deps) {
   }
 
   function focusComposer(options) {
+    if (rich.active) return rich.focus(options);
     const input = $("prompt");
     const editor = promptEditor();
     editor.focus(options);
@@ -115,51 +118,57 @@ export function mountComposer(deps) {
     selection.collapse(editor, editor.childNodes.length);
   }
 
-  function renderAttachmentDraft(refresh = true) {
+  function mintChip(token) {
+    const input = $("prompt");
+    const context = { projectId: state.session?.projectId ?? activeProject()?.id, session: state.session?.id };
+    const source = token.skill ? { name: token.skill.command ? token.text : token.skill.name, kind: "skill" }
+      : token.file ?? (token.excerpt ? { name: token.excerpt, kind: "session" } : { name: token.text, kind: "plugin" });
+    const chip = attachmentItem(source, context, () => {
+      if (state.picking) return;
+      const current = chipTokens.get(chip);
+      const remaining = pendingContext().filter(t => t !== current).map(t => t.at > current.at
+        ? { ...t, at: t.at - current.text.length } : t);
+      input.setRangeText("", current.at, current.at + current.text.length, "end");
+      editContext(remaining);
+      $("action-announcement").textContent = "Removed " + source.name;
+    });
+    if (token.skill || source.kind === "plugin") {
+      const reopen = button(source.name, () => deps.openSkillPicker(token.skill ? "skills" : "plugins",
+        token.skill?.id ?? token.text.slice(1)), "quiet-button attachment-name");
+      reopen.title = "Browse " + source.kind + "s";
+      chip.querySelector(".attachment-name").replaceWith(reopen);
+    }
+    if (token.excerpt) {
+      const expand = button(source.name, () => {
+        const current = chipTokens.get(chip);
+        input.setSelectionRange(current.at, current.at);
+        editContext(pendingContext().filter(t => t !== current));
+      }, "quiet-button attachment-name");
+      expand.ariaLabel = "Edit excerpt from " + source.name;
+      chip.title = expand.ariaLabel;
+      chip.querySelector(".attachment-name").replaceWith(expand);
+    }
+    chip.contentEditable = "false";
+    chip.dataset.kind = source.kind;
+    chipTokens.set(chip, token);
+    return chip;
+  }
+
+  // `mode` says where a change came from. See render() in composer-markdown.js.
+  function renderAttachmentDraft(refresh = true, mode = "keep") {
     const input = $("prompt");
     const focused = document.activeElement === promptEditor();
+    const formatted = rich.render(composerKey(), mode);
     const tokens = pendingContext();
     renderedKey = composerKey();
     renderedPrompt = input.value;
     inlinePrompt.replaceChildren();
-    inlinePrompt.hidden = !tokens.length;
-    input.hidden = !!tokens.length;
-    if (tokens.length) {
-      const context = { projectId: state.session?.projectId ?? activeProject()?.id, session: state.session?.id };
+    inlinePrompt.hidden = formatted || !tokens.length;
+    input.hidden = formatted || !!tokens.length;
+    if (!inlinePrompt.hidden) {
       let start = 0;
       for (const token of tokens) {
-        inlinePrompt.append(input.value.slice(start, token.at));
-        const source = token.skill ? { name: token.skill.command ? token.text : token.skill.name, kind: "skill" }
-          : token.file ?? (token.excerpt ? { name: token.excerpt, kind: "session" } : { name: token.text, kind: "plugin" });
-        const chip = attachmentItem(source, context, () => {
-          if (state.picking) return;
-          const current = chipTokens.get(chip);
-          const remaining = pendingContext().filter(t => t !== current).map(t => t.at > current.at
-            ? { ...t, at: t.at - current.text.length } : t);
-          input.setRangeText("", current.at, current.at + current.text.length, "end");
-          editContext(remaining);
-          $("action-announcement").textContent = "Removed " + source.name;
-        });
-        if (token.skill || source.kind === "plugin") {
-          const reopen = button(source.name, () => deps.openSkillPicker(token.skill ? "skills" : "plugins",
-            token.skill?.id ?? token.text.slice(1)), "quiet-button attachment-name");
-          reopen.title = "Browse " + source.kind + "s";
-          chip.querySelector(".attachment-name").replaceWith(reopen);
-        }
-        if (token.excerpt) {
-          const expand = button(source.name, () => {
-            const current = chipTokens.get(chip);
-            input.setSelectionRange(current.at, current.at);
-            editContext(pendingContext().filter(t => t !== current));
-          }, "quiet-button attachment-name");
-          expand.ariaLabel = "Edit excerpt from " + source.name;
-          chip.title = expand.ariaLabel;
-          chip.querySelector(".attachment-name").replaceWith(expand);
-        }
-        chip.contentEditable = "false";
-        chip.dataset.kind = source.kind;
-        chipTokens.set(chip, token);
-        inlinePrompt.append(chip);
+        inlinePrompt.append(input.value.slice(start, token.at), mintChip(token));
         start = token.at + token.text.length;
       }
       inlinePrompt.append(input.value.slice(start));
@@ -172,9 +181,13 @@ export function mountComposer(deps) {
   // edits. Rebase intact chips around the changed range, dropping replaced mentions.
   function syncPromptContext() {
     const value = $("prompt").value;
-    if (renderedKey !== composerKey()) return renderAttachmentDraft(false);
-    if (renderedPrompt === value && inlinePrompt.hidden === (pendingContext().length === 0)) return;
-    if (!pendingContext().length && inlinePrompt.hidden) { renderedPrompt = value; return; }
+    if (renderedKey !== composerKey()) return renderAttachmentDraft(false, "restore");
+    const plain = !rich.active && !pendingContext().length && inlinePrompt.hidden;
+    if (plain || (renderedPrompt === value && inlinePrompt.hidden === (rich.active || !pendingContext().length))) {
+      renderedPrompt = value;
+      if (rich.wants(typed)) renderAttachmentDraft(false, "type");
+      return;
+    }
     let left = 0, right = 0;
     while (left < value.length && renderedPrompt[left] === value[left]) left++;
     while (right < Math.min(value.length, renderedPrompt.length) - left &&
@@ -187,7 +200,14 @@ export function mountComposer(deps) {
       else if (!token.text) tokens.push({ ...token, at: left });
     }
     setContext(tokens);
-    renderAttachmentDraft(false);
+    renderAttachmentDraft(false, typed ? "type" : "sync");
+  }
+
+  function storeDraft(text, tokens) {
+    renderedPrompt = $("prompt").value = text;
+    const removed = pendingContext().length - tokens.length;
+    if (removed > 0) $("action-announcement").textContent = removed === 1 ? "Context item removed" : removed + " context items removed";
+    setContext(tokens);
   }
 
   const inlineBlocks = new Set(["DIV", "P", "LI", "OL", "UL", "PRE", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6"]);
@@ -237,10 +257,7 @@ export function mountComposer(deps) {
         renderAttachmentDraft();
         return notice("Message too long. Use up to 48000 characters.", "warning");
       }
-      renderedPrompt = input.value = text;
-      const removed = pendingContext().length - tokens.length;
-      if (removed > 0) $("action-announcement").textContent = removed === 1 ? "Context item removed" : removed + " context items removed";
-      setContext(tokens);
+      storeDraft(text, tokens);
     }
     if (anchor !== undefined && focus !== undefined) {
       const start = Math.min(anchor, focus), end = Math.max(anchor, focus);
@@ -248,7 +265,7 @@ export function mountComposer(deps) {
     }
     if (edit) {
       if (!tokens.length) renderAttachmentDraft(false);
-      input.dispatchEvent(new Event("input"));
+      input.dispatchEvent(new InputEvent("input", { inputType: "insertText" }));
     }
   }
 
@@ -268,6 +285,11 @@ export function mountComposer(deps) {
     input.setRangeText(text, range.start, range.end, "end");
     editContext(tokens.sort(byPosition));
   }
+
+  const rich = mountComposerMarkdown({
+    $, notice, pendingContext, setContext, chipTokens, mintChip, replaceRange, focusComposer,
+    store: storeDraft, rerender: () => renderAttachmentDraft(false),
+  });
 
   // Dictated text goes to the caret, or to the end of a draft that is not open
   // any more. It never replaces text and never sends.
@@ -470,16 +492,8 @@ export function mountComposer(deps) {
     void addAttachments(selection => transferredSources(files, selection));
   });
 
-  function multilineCode(text) {
-    const lines = text.trim().split("\n");
-    if (lines.length < 2) return false;
-    const syntax = /^\s*(?:import |export |(?:async )?(?:def|function) |class |(?:const|let|var) |#include |#!|SELECT |CREATE TABLE |<\/?[a-z]+[ >]|[\[{]\s*$)|(?:[;{}]|=>)\s*$/i;
-    const statement = /^\s*(?:[\w.]+\s*(?:\(|=(?!=))|(?:return|echo|print|from|git|npm|sudo)\s)/;
-    return lines.some(line => syntax.test(line)) || lines.filter(line => statement.test(line)).length >= 2;
-  }
-
   composer.addEventListener("paste", event => {
-    if (![inlinePrompt, $("prompt")].includes(event.target) || !event.clipboardData) return;
+    if (!event.target.closest?.("#prompt, #pending-attachments, #composer-markdown") || !event.clipboardData) return;
     const files = Array.from(event.clipboardData.files ?? []);
     if (files.length) {
       event.preventDefault();
@@ -494,7 +508,7 @@ export function mountComposer(deps) {
     if (!text && window.penguinDesktop?.readClipboardImage && Array.from(event.clipboardData.types ?? []).some(type => type.startsWith("image/"))) {
       event.preventDefault();
       void addAttachments(clipboardImage);
-    } else if (!codeComposer.open && multilineCode(text) && !text.trim().startsWith("```")) {
+    } else if (!codeComposer.open && isCodePaste(text)) {
       event.preventDefault();
       const lang = /^(?:import |export |const |let |function )/m.test(text) ? "javascript"
         : /^(?:def |from \S+ import )/m.test(text) ? "python"
@@ -504,7 +518,7 @@ export function mountComposer(deps) {
     } else if (text.length + input.value.length - (input.selectionEnd - input.selectionStart) > input.maxLength) {
       event.preventDefault();
       notice("Paste would exceed the 48000 character message limit.", "warning");
-    }
+    } else if (rich.paste(text)) event.preventDefault();
   });
 
   const codeComposer = { open: false, replaceStart: null, replaceEnd: null, dismissedAt: null, fromBackticks: false };
@@ -592,13 +606,17 @@ export function mountComposer(deps) {
     focusComposer();
   }
 
-  $("prompt").oninput = () => {
+  // Only the user's own input has a type. Text set by the app stays as it is.
+  let typed;
+  $("prompt").oninput = event => {
+    typed = event.inputType;
     clearRecall();
     if (codeComposer.dismissedAt !== null && $("prompt").value.slice(codeComposer.dismissedAt, codeComposer.dismissedAt + 3) !== "```") {
       codeComposer.dismissedAt = null;
     }
     const fence = !state.picking ? detectBacktickFence($("prompt")) : null;
     deps.syncDraft();
+    typed = undefined;
     deps.updateSlash();
     deps.updateMentions();
     deps.updateCommandHint();
@@ -919,7 +937,7 @@ export function mountComposer(deps) {
   }
 
   $("prompt-history").onclick = openPromptHistory;
-  for (const editor of [inlinePrompt, $("prompt")]) {
+  for (const editor of [inlinePrompt, $("prompt"), rich.root]) {
     editor.setAttribute("aria-keyshortcuts", ["cycle", "history", "stash"].map(ariaShortcut).join(" "));
   }
 

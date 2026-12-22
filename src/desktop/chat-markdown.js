@@ -306,6 +306,17 @@ export function createChatMarkdown(deps) {
     pre.tabIndex = 0;
     pre.setAttribute("role", "region");
     pre.ariaLabel = filename || language || kind;
+    pre.addEventListener("wheel", event => {
+      if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      const dy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * pre.clientHeight : event.deltaY;
+      const max = pre.scrollHeight - pre.clientHeight;
+      const atEdge = max <= 1 || (dy < 0 && pre.scrollTop <= 0) || (dy > 0 && pre.scrollTop >= max - 1);
+      if (!atEdge) return;
+      const outer = pre.closest(".chat-scroll, .document-scroll, #sidechat-history, .review-scroll, .settings-detail");
+      if (!outer || outer.scrollHeight <= outer.clientHeight + 1) return;
+      event.preventDefault();
+      outer.scrollTop += dy;
+    }, { passive: false });
     block.append(head, pre);
     const copy = copyIcon(() => raw, "Copy code");
     copy.dataset.codeAction = "copy";

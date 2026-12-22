@@ -262,7 +262,11 @@
 #voice-directory { overflow-wrap: anywhere; }
 #attachment-menu summary { list-style: none; border-radius: 6px; }
 #attachment-menu summary:hover, #attachment-menu[open] summary { background: var(--raised); color: var(--text); }
-#model-picker { flex: 1 1 0; min-width: 0; max-width: min(45%, 335px); }
+/* The picker, Send and Stop wrap as one unit. The picker reports only its floor
+   as intrinsic width, so a long model name never forces that wrap. */
+.composer-actions { display: flex; flex: 1 1 min-content; align-items: center; justify-content: flex-end; gap: inherit; min-width: 0; }
+#model-picker { flex: 1 1 0; contain: inline-size; min-width: 84px; max-width: 335px; }
+#model-picker:has(:is(#fast-mark, #ultracode-mark):not([hidden])) { min-width: 140px; }
 #model-picker > summary {
   display: flex;
   align-items: center;
@@ -275,7 +279,8 @@
   font-size: 12px;
   white-space: nowrap;
 }
-#model-picker > summary { border-color: var(--stroke); width: fit-content; max-width: 100%; margin-left: auto; }
+#model-picker > summary { border-color: var(--stroke); width: fit-content; max-width: 100%; margin-left: auto; overflow: hidden; }
+#model-picker > summary > :is(.runtime-logo, span:last-child) { flex: none; }
 #model-picker > summary:hover,
 #model-picker[open] > summary { background: var(--raised); color: var(--text); }
 #reasoning-picker, #permission-picker { min-width: 0; color: var(--muted); }
@@ -320,7 +325,8 @@
 .attachment-remove { min-height: 25px; width: 25px; padding: 2px; color: var(--muted); }
 .attachment-full { display: block; max-width: 100%; max-height: 65dvh; margin-inline: auto; object-fit: contain; }
 #provider-label, #model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#provider-label { color: var(--muted); flex-shrink: 2; }
+/* The provider and effort give way before the model name does. */
+#provider-label { color: var(--muted); flex-shrink: 99; }
 #provider-label:empty { display: none; }
 .model-popover {
   position: absolute;
@@ -355,7 +361,7 @@
 .token-usage thead { color: var(--muted); font-size: 12px; }
 .token-usage th:first-child { padding-left: 0; text-align: left; }
 .token-usage small { display: block; font-weight: 400; }
-.send, .stop { flex: none; display: inline-grid; place-items: center; padding: 0; width: 34px; min-height: 34px; border-radius: 50%; }
+.send, .stop { flex: 0 1 auto; min-width: 34px; display: inline-grid; place-items: center; padding: 0; width: 34px; min-height: 34px; border-radius: 50%; }
 .send, .stop:has(#stop-label:not([hidden])) {
   display: inline-flex;
   align-items: center;
@@ -367,6 +373,8 @@
   font-size: 13px;
   white-space: nowrap;
 }
+.send .icon-svg, .stop .icon-svg { flex: none; }
+#send-label, #stop-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .stop { color: var(--bad); }
 .stop svg { fill: currentColor; }
 .compose-meta { text-align: right; color: var(--muted); padding: 5px 2px 0; font-size: 11px; }
@@ -438,6 +446,7 @@
 .source-controls { display: flex; flex-wrap: wrap; gap: 8px; }
 .section-actions, .row-actions { display: flex; align-items: center; gap: 8px; }
 .section-actions { justify-content: space-between; }
+.section-actions + .section-actions { margin-top: 10px; }
 .row-actions { flex-wrap: wrap; }
 .section-block { padding: 16px 0; margin-top: 16px; border-top: 1px solid var(--stroke); }
 #builtin-tools .record:first-child { padding-top: 0; }
@@ -713,7 +722,6 @@ dialog::backdrop { background: var(--scrim); }
   .record { flex-wrap: wrap; gap: 8px; }
   .record .row-actions { width: 100%; justify-content: flex-start; }
   .fields { grid-template-columns: 1fr; }
-  #model-picker { max-width: min(44%, 335px); }
   #permission-label { display: none; }
   #run-status { max-width: 39vw; }
 }

@@ -340,10 +340,6 @@
 .model-effort-levels small { grid-column: 1 / -1; }
 #dialog-body > code { overflow-wrap: anywhere; }
 
-@media (max-width: 560px) {
-  #model-picker { flex: 1 1 105px; }
-}
-
 #permission-picker > summary { display: flex; align-items: center; gap: 5px; padding: 4px 7px; min-height: 30px; border-radius: 7px; font-size: 12px; list-style: none; }
 #permission-picker > summary:hover, #permission-picker[open] > summary { background: var(--raised); }
 #permission-picker[data-full-access="true"] > summary > svg, #permission-picker[data-mode="full-access"] > summary > svg { color: var(--bad); }
@@ -357,7 +353,7 @@
 #model { min-width: 0; padding: 4px; }
 #model option { padding: 4px; overflow: hidden; text-overflow: ellipsis; }
 .model-effort #reasoning-status { padding: 0; text-align: left; }
-#model-picker summary[data-effort]:not([data-effort=""])::after { content: attr(data-effort); color: var(--muted); font-size: 11px; }
+#model-picker summary[data-effort]:not([data-effort=""])::after { content: attr(data-effort); flex-shrink: 99; min-width: 0; overflow: hidden; color: var(--muted); font-size: 11px; }
 .mention-item { grid-template-columns: max-content minmax(0, 1fr); }
 .mention-item:not(.mention-plugin) > small:first-child { margin-inline-end: 8px; color: var(--muted); }
 .mention-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -569,7 +565,6 @@ input, textarea { caret-color: var(--accent); }
 @container (max-width: 435px) {
   #permission-label, #permission-picker > summary > span:last-child { display: none; }
   #permission-picker > summary { padding-inline: 6px; }
-  #model-picker { max-width: 42%; flex: 1 1 75px; }
   #model-picker > summary { padding-inline: 6px; }
 }
 .approval p { margin-block: 6px; font-size: 13px; color: var(--muted); }

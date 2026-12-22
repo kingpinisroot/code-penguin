@@ -1,0 +1,122 @@
+@layer components {
+/* The formatted editor takes the same slot as the text and context editors. */
+.composer-markdown {
+  min-height: var(--composer-min);
+  max-height: min(40vh, 360px);
+  padding: 5px 7px;
+  overflow: hidden auto;
+  font: var(--type-body-lg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  caret-color: var(--accent);
+  cursor: text;
+}
+.composer:has(#composer-markdown:focus-visible) {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: -1px;
+}
+.composer-markdown:focus-visible { outline: none; box-shadow: none; }
+
+.composer-markdown > * + * { margin-top: 4px; }
+.composer-markdown > * + :is(h1, h2, h3, h4, h5, h6) { margin-top: 8px; }
+.composer-markdown > :is(ul, ol, pre, blockquote):not(:first-child) { margin-top: 6px; }
+.composer-markdown > :is(ul, ol, pre, blockquote) + :not(ul, ol) { margin-top: 8px; }
+.composer-markdown > :is(ul, ol) + :is(ul, ol) { margin-top: 0; }
+.composer-markdown :is(h1, h2, h3, h4, h5, h6) { margin-bottom: 0; line-height: 1.35; font-weight: var(--weight-bold); }
+.composer-markdown > :first-child { margin-top: 0; }
+.composer-markdown :is(ul, ol) { margin-bottom: 0; padding-inline-start: 24px; }
+.composer-markdown ol { padding-inline-start: 30px; }
+.composer-markdown li { padding-inline-start: 2px; }
+.composer-markdown li::marker { color: var(--muted); }
+.composer-markdown [data-depth="1"] { margin-inline-start: 22px; }
+.composer-markdown [data-depth="2"] { margin-inline-start: 44px; }
+.composer-markdown [data-depth="3"] { margin-inline-start: 66px; }
+.composer-markdown [data-depth="4"] { margin-inline-start: 88px; }
+.composer-markdown [data-depth="5"] { margin-inline-start: 110px; }
+.composer-markdown blockquote {
+  margin-inline: 0;
+  margin-bottom: 0;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--accent);
+  color: var(--muted);
+}
+.composer-markdown hr { margin-block: 10px; border: 0; border-top: 1px solid var(--border-strong); }
+.composer-markdown strong { font-weight: var(--weight-bold); }
+.composer-markdown del { color: var(--muted); }
+.composer-markdown a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: text;
+}
+.composer-markdown code { font-family: var(--font-mono); font-size: .88em; }
+.composer-markdown :not(pre) > code { padding: 2px 5px; border-radius: var(--radius-xs); background: var(--raised); }
+.composer-markdown pre {
+  padding: 8px 10px;
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius-md);
+  background: var(--canvas);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.composer-markdown pre > code { display: block; }
+.composer-markdown pre[data-language]::before {
+  content: attr(data-language);
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font: 11px/1.4 var(--font-sans);
+  user-select: none;
+}
+
+.composer-markdown .attachment-chip {
+  min-height: 26px;
+  margin: 1px 3px;
+  padding: 1px 4px;
+  gap: 4px;
+  border-radius: 10px;
+  background: var(--raised);
+  color: var(--text);
+  font: 400 14px/1.5 var(--font-sans);
+  vertical-align: middle;
+  cursor: default;
+  user-select: all;
+}
+.composer-markdown :is(.attachment-graphic, .attachment-thumbnail, .attachment-thumbnail img, .attachment-remove) {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+}
+.composer-markdown .attachment-name { min-height: 24px; padding: 0 2px; }
+
+#markdown-toggle {
+  position: absolute;
+  z-index: 1;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: var(--radius-md);
+  color: var(--muted);
+}
+#markdown-toggle:is(:hover, :focus-visible) { color: var(--text); }
+#markdown-toggle .icon-svg { width: var(--icon-small); height: var(--icon-small); }
+.composer:has(> #markdown-toggle:not([hidden])) > :is(#prompt, #pending-attachments, #composer-markdown) {
+  width: calc(100% - 26px);
+}
+
+/* Six heading levels stay distinguishable in the draft and in the sent message. */
+:is(.markdown, .composer-markdown) :is(h2, h3, h4, h5, h6) { line-height: 1.35; letter-spacing: -.01em; }
+.composer-markdown h1 { font-size: 22px; letter-spacing: -.02em; }
+:is(.markdown, .composer-markdown) h2 { font-size: 19px; }
+:is(.markdown, .composer-markdown) h3 { font-size: 17px; }
+:is(.markdown, .composer-markdown) h4 { font-size: 15px; }
+:is(.markdown, .composer-markdown) h5 { font-size: 14px; }
+.markdown :is(h4, h5, h6) { margin-bottom: 0; }
+.markdown > :is(h4, h5, h6):first-child { margin-top: 0; }
+:is(.markdown, .composer-markdown) h6 { font-size: 13px; color: var(--muted); }
+}
