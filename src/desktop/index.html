@@ -921,9 +921,16 @@ SOFTWARE.</pre>
       </section>
     </main>
     <dialog id="subagent-chat" aria-labelledby="subagent-name">
-      <header><h2 id="subagent-name"></h2><span id="subagent-status"></span><button type="button" class="subagent-stop" id="subagent-stop" aria-label="Stop this subagent" title="Stop this subagent" hidden></button><button type="button" class="quiet-button" id="subagent-back" autofocus>Back</button></header>
-      <small id="subagent-meta"></small>
-      <div id="subagent-entries" tabindex="0" aria-label="Subagent transcript"></div>
+      <header>
+        <span id="subagent-logo" aria-hidden="true"></span>
+        <div class="subagent-heading">
+          <div class="subagent-title"><h2 id="subagent-name"></h2><span id="subagent-status"></span></div>
+          <small id="subagent-meta"></small>
+        </div>
+        <button type="button" class="subagent-stop" id="subagent-stop" aria-label="Stop this subagent" title="Stop this subagent" hidden>Stop</button>
+        <button type="button" class="icon" id="subagent-back" aria-label="Close and return to chat" title="Close (Esc)" autofocus><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </header>
+      <div id="subagent-entries" role="region" tabindex="0" aria-label="Subagent transcript"></div>
     </dialog>
     <dialog id="model-inspector" aria-labelledby="model-inspector-title">
       <form id="model-inspector-form" novalidate>

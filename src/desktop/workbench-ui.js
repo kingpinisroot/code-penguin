@@ -256,7 +256,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
     setOpen(false);
   }
   const activity = mountActivityPanel({ $, el, button, icon, request, repositoryChanged, formatDuration, markdown, reveal, closeDetails, serverNow, stopHelper,
-    toolActivity: chat.toolActivity, reasoningBlock: chat.reasoningBlock,
+    toolActivity: chat.toolActivity, reasoningBlock: chat.reasoningBlock, helperLogo: chat.helperLogo,
     notice, modal: documents.modal, patch, canRestore: chat.canRestore,
     restored(session) {
       chat.restored(session);

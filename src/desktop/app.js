@@ -2825,6 +2825,7 @@ const workbench = mountWorkbench({ $, modal, syncModalBackground, el, button, st
   },
   chat: {
     stream, toolActivity, reasoningBlock,
+    helperLogo: agent => runtimeLogo(modelFamilyLogo(agent.model, agent.name, agent.runtime || "penguin")),
     // Every run in this project can edit the same files, whichever chat it belongs to.
     canRestore: id => state.session?.id === id && !state.busy && !state.operation &&
       ![...runs.values()].some(run => run.sessionId === id || !run.projectId || run.projectId === activeProject()?.id),
