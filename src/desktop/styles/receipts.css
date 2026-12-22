@@ -148,7 +148,7 @@ details.plugin-inclusions > .plugin-inclusion { margin: 4px 6px 0 0; }
   padding: 8px 0;
   white-space: pre;
   overflow: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-x: contain;
   tab-size: 2;
   line-height: 1.55;
 }
