@@ -1,4 +1,109 @@
-export function mountPermissionsTrust(deps) {
+import type { ProjectTrustState } from "../config/trust.js";
+import type { ApprovalMode, PermissionPreset, ShellMode } from "./permissions.js";
+
+type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
+type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
+type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
+type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal) => Promise<T>;
+type Notify = (message: string, severity?: "error" | "warning" | "info" | "success") => void;
+type OpenModal = (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[],
+  description?: string, closedBy?: "any" | "closerequest" | "none") => void;
+type PresetRow = [id: PermissionPreset, label: string, symbol: string, description: string];
+
+interface TrustDetails extends ProjectTrustState {
+  trustedFolders: { path: string; projectIds?: string[] }[];
+  projectSettings?: { requiresTrust?: string[] };
+}
+interface PolicyView {
+  preset: PermissionPreset;
+  effective: { approval?: ApprovalMode; policy?: string };
+  sandbox: { effectiveMode: string; effectiveNetwork: string; externalMcpEnabled?: boolean };
+  rules: { rules: unknown[] };
+  trust?: ProjectTrustState;
+}
+
+interface Preferences { defaults: Record<string, unknown> & { permissionPreset?: PermissionPreset; sandbox?: ShellMode } }
+interface BootState {
+  version: string;
+  native?: boolean;
+  appearance?: unknown;
+  trust?: ProjectTrustState;
+  defaults: Record<string, unknown> & { customSandbox?: ShellMode; sandbox?: ShellMode };
+  preferences: Preferences;
+}
+interface ChatSession { id?: string; runtime?: string; settings?: { permissionPreset?: PermissionPreset } }
+interface Handoff { runtime?: string; permission?: PermissionPreset; originalCatalog?: unknown }
+interface VendorDraft { model?: unknown; effort?: unknown }
+
+interface PermissionsState {
+  boot?: BootState | null;
+  session?: ChatSession | null;
+  permission?: PermissionPreset;
+  permissionConfirmedFullAccess?: boolean;
+  busy: boolean;
+  operation: boolean;
+  view: string;
+  draftRuntime?: string;
+  catalog?: unknown;
+}
+
+interface AutosaveForm { cancel: () => unknown }
+
+interface PermissionsTrustDeps {
+  $: ById;
+  el: CreateElement;
+  button: CreateButton;
+  icon: (name: string) => SVGSVGElement;
+  state: PermissionsState;
+  request: SendRequest;
+  notice: Notify;
+  ariaShortcut: (key: string) => string;
+  formatModelName: (name: string) => string;
+  modeOptions: string[][];
+  manualForms: Map<string, { settled: () => unknown }>;
+  syncDefaultPermission: () => void;
+  loadRuntimeSettings: () => Promise<unknown>;
+  saveRuntimeSettings: (field: string, values: Record<string, unknown>, options?: { quiet?: boolean }) => Promise<unknown>;
+  show: (view: string) => void;
+  activeProject: () => { id: string; workspace?: string } | undefined;
+  runtimeNames: Record<string, string>;
+  handoffs: Map<string | undefined, Handoff>;
+  pendingHandoff: () => Handoff | undefined;
+  activeRuntime: () => string;
+  runtimeInfo: () => { policies: string[] } | undefined;
+  vendorDrafts: Map<string, VendorDraft>;
+  vendorKey: () => string;
+  catalog: () => unknown;
+  providerRuntime: () => boolean;
+  loadRuntimeModels: () => Promise<unknown>;
+  describeDisabled: (control: HTMLButtonElement, reason?: string) => void;
+  syncControls: () => void;
+  closeMentions: () => void;
+  modal: OpenModal;
+  field: (label: string, name: string, value?: unknown, options?: { type?: string; required?: boolean }) => HTMLLabelElement;
+  selectSettings: (section: string) => void;
+  copyText: (value: string) => Promise<void>;
+  renderModel: () => void;
+  reloadBoot: () => Promise<unknown>;
+  readonly runtimeSettings?: { sandbox: { permissionPreset?: PermissionPreset }; agent?: Record<string, unknown> } | null;
+  savingDefaultPermission: boolean;
+  permissionSave?: Promise<void>;
+  readonly closeSlash: () => void;
+  readonly updateCommandHint: () => void;
+  readonly renderAppearance: AutosaveForm & { themes: { reset: () => Promise<unknown> } };
+  readonly settingsUi: {
+    danger: (title: string, description: string, confirm: string, run: () => Promise<string>, options?: { word?: string }) =>
+      { row: HTMLElement; start: HTMLButtonElement };
+  };
+  readonly profiles: () => { label: string; protocol: string; models: unknown }[];
+  readonly effort: { saving: boolean };
+  readonly agentForm: AutosaveForm;
+  readonly composerForm: AutosaveForm;
+  readonly notificationForm: AutosaveForm;
+  readonly restoreRuntimeForm: (id: string) => () => void;
+}
+
+export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
   const {
     $, el, button, icon, state, request, notice, ariaShortcut, formatModelName, modeOptions, manualForms,
     syncDefaultPermission, loadRuntimeSettings, saveRuntimeSettings, show, activeProject, runtimeNames,
@@ -7,32 +112,32 @@ export function mountPermissionsTrust(deps) {
     selectSettings, copyText, renderModel, reloadBoot,
   } = deps;
 
-  const permissionPresets = [
+  const permissionPresets: PresetRow[] = [
     ["read-only", "Read Only", "shield", "Reads only. Writes are blocked by the runtime sandbox."],
     ["workspace-write", "Workspace Write", "edit", "No approvals. Writes stay inside the workspace."],
     ["full-access", "Full Access", "warning", "No sandbox and no routine approval prompts. Penguin keeps core safety guards."],
     ["custom", "Custom", "adjustments", "Use the saved runtime defaults."],
   ];
 
-  function defaultPermissionPreset() {
+  function defaultPermissionPreset(): PermissionPreset {
     const saved = state.boot?.preferences?.defaults?.permissionPreset;
-    return permissionPresets.some(([id]) => id === saved) ? saved : "custom";
+    return permissionPresets.some(([id]) => id === saved) ? saved! : "custom";
   }
 
-  function activePermissionPreset() {
+  function activePermissionPreset(): PermissionPreset {
     return pendingHandoff()?.permission || state.permission || state.session?.settings?.permissionPreset || defaultPermissionPreset();
   }
 
-  function permissionShell(preset) {
+  function permissionShell(preset: PermissionPreset | ShellMode): ShellMode {
     if (preset === "read-only") return "read-only";
     if (preset === "workspace-write") return "workspace-write";
     if (preset === "full-access") return "off";
     return state.boot?.defaults?.customSandbox || state.boot?.preferences?.defaults?.sandbox || state.boot?.defaults?.sandbox || "workspace-write";
   }
 
-  $("default-permission-preset").onchange = ({ currentTarget: select }) => {
+  $("default-permission-preset").onchange = (({ currentTarget: select }: Event & { currentTarget: HTMLSelectElement }) => {
     const prev = defaultPermissionPreset();
-    const next = select.value;
+    const next = select.value as PermissionPreset;
     const full = permissionShell(next) === "off";
     const saveDefault = async (confirmed = false) => {
       deps.savingDefaultPermission = true;
@@ -41,13 +146,13 @@ export function mountPermissionsTrust(deps) {
         await request("/api/preferences", "PUT", {
           kind: "permissionPreset", preset: next, ...(confirmed ? { confirmFullAccess: true } : {}),
         });
-        state.boot.preferences.defaults.permissionPreset = next;
+        state.boot!.preferences.defaults.permissionPreset = next;
         if (deps.runtimeSettings) deps.runtimeSettings.sandbox.permissionPreset = next;
         renderPermission();
-        await loadRuntimeSettings().catch((error) => notice(error.message));
+        await loadRuntimeSettings().catch((error: Error) => notice(error.message));
       } catch (error) {
         select.value = prev;
-        notice(error.message);
+        notice((error as Error).message);
       } finally {
         deps.savingDefaultPermission = false;
         syncDefaultPermission();
@@ -61,9 +166,9 @@ export function mountPermissionsTrust(deps) {
       return;
     }
     void saveDefault(false);
-  };
+  }) as (event: Event) => void;
 
-  async function persistPermissionPreset(preset, confirmedFullAccess = false) {
+  async function persistPermissionPreset(preset: PermissionPreset, confirmedFullAccess = false) {
     const session = state.session;
     const previous = state.permission;
     state.permission = preset;
@@ -76,11 +181,11 @@ export function mountPermissionsTrust(deps) {
       session.settings = { ...session.settings, permissionPreset: preset };
     } catch (error) {
       if (state.session === session) state.permission = previous;
-      notice(error.message);
+      notice((error as Error).message);
     }
   }
 
-  function permissionNote(preset) {
+  function permissionNote(preset: PermissionPreset | ShellMode): string {
     const runtime = activeRuntime();
     if (permissionShell(preset) === "off") {
       switch (runtime) {
@@ -129,14 +234,14 @@ export function mountPermissionsTrust(deps) {
       : `Penguin will run ${runtimeNames[activeRuntime()]} without sandbox or approval restrictions in this chat. ${permissionNote("full-access")}`;
   }
 
-  function trustDescription(trust) {
+  function trustDescription(trust?: ProjectTrustState | null): string {
     if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled.";
     const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
       : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
     return source + " Project hooks, MCP servers, skills, providers and security policies can run or override your settings.";
   }
 
-  function renderTrust(trust) {
+  function renderTrust(trust?: ProjectTrustState | null) {
     $("trust-banner").hidden = !trust || trust.trusted;
     $("settings-trust").textContent = trustDescription(trust);
     $("project-trust").textContent = trust?.trusted ? "Trusted" : "Review trust";
@@ -144,18 +249,18 @@ export function mountPermissionsTrust(deps) {
     $("project-trust").title = trustDescription(trust);
   }
 
-  async function manageTrust() {
+  async function manageTrust(): Promise<void> {
     const project = activeProject();
     const scope = project?.workspace ? "?projectId=" + encodeURIComponent(project.id) : "";
     try {
-      const trust = await request("/api/trust" + scope);
-      if (project?.id !== activeProject()?.id || $("dialog").open) return;
+      const trust = await request<TrustDetails>("/api/trust" + scope);
+      if (project?.id !== activeProject()?.id || $<HTMLDialogElement>("dialog").open) return;
       renderTrust(trust);
       const workspace = el("strong", trust.workspace);
       workspace.id = "trust-workspace";
       const folders = el("div");
       folders.id = "trusted-folders";
-      const fields = [workspace, el("p", trustDescription(trust))];
+      const fields: HTMLElement[] = [workspace, el("p", trustDescription(trust))];
       const keys = trust.projectSettings?.requiresTrust;
       if (keys?.length) fields.push(el("p", "Project settings that require trust · " + keys.join(", ")));
       if (!trust.trusted) {
@@ -173,7 +278,7 @@ export function mountPermissionsTrust(deps) {
         }
         // The current folder can be trusted again in the reopened dialog.
         // Confirm changes that also affect other workspaces before saving.
-        const shared = path !== trust.workspace || projectIds?.length > 1;
+        const shared = path !== trust.workspace || projectIds?.length! > 1;
         const revoke = button("Revoke", async () => {
           if (shared && !revoke.dataset.confirm) {
             revoke.dataset.confirm = "true";
@@ -182,19 +287,19 @@ export function mountPermissionsTrust(deps) {
             return;
           }
           for (const control of folders.querySelectorAll("button")) control.disabled = true;
-          $("confirm").disabled = true;
+          $<HTMLButtonElement>("confirm").disabled = true;
           try {
             await request("/api/trust", "PATCH", { path, trusted: false, confirm: true });
             await reloadBoot();
-            if (folders.isConnected && $("dialog").open) {
-              $("dialog").close();
+            if (folders.isConnected && $<HTMLDialogElement>("dialog").open) {
+              $<HTMLDialogElement>("dialog").close();
               await manageTrust();
             }
           } catch (error) {
-            $("dialog-error").textContent = error.message;
+            $("dialog-error").textContent = (error as Error).message;
             $("dialog-error").hidden = false;
           } finally {
-            $("confirm").disabled = false;
+            $<HTMLButtonElement>("confirm").disabled = false;
             for (const control of folders.querySelectorAll("button")) control.disabled = false;
           }
         }, "danger");
@@ -208,28 +313,28 @@ export function mountPermissionsTrust(deps) {
         await reloadBoot();
       }, fields, "Changes apply from the next run. Trusted folders include all their subfolders.");
       $("cancel").hidden = trust.trusted;
-    } catch (error) { notice(error.message); }
+    } catch (error) { notice((error as Error).message); }
   }
 
   $("review-trust").onclick = $("manage-trust").onclick = manageTrust;
 
   function renderSettingsDanger() {
-    const zones = [["security-danger", []], ["advanced-danger", []]].map(([id, rows]) => [$(id), rows]);
-    const { trust, native } = state.boot;
+    const zones = ([["security-danger", []], ["advanced-danger", []]] as [string, HTMLElement[]][]).map(([id, rows]): [HTMLElement, HTMLElement[]] => [$(id), rows]);
+    const { trust, native } = state.boot!;
     const workspace = activeProject()?.workspace;
     const revoke = deps.settingsUi.danger("Revoke trust for this project", trust?.trusted ? "Project code, hooks and servers stop loading from the next run. This revokes " + (trust.folder ?? workspace) + " and its subfolders."
       : "This project is not trusted.", "Confirm revoke", async () => {
-      await request("/api/trust", "PATCH", { path: trust.folder ?? workspace, trusted: false, confirm: true });
+      await request("/api/trust", "PATCH", { path: trust!.folder ?? workspace, trusted: false, confirm: true });
       await reloadBoot();
       return "Trust revoked.";
     });
-    revoke.start.disabled = !trust?.trusted || !workspace || trust.canRevoke === false;
+    revoke.start.disabled = !trust?.trusted || !workspace || trust!.canRevoke === false;
     describeDisabled(revoke.start, !workspace ? "Select a project folder first." : !trust?.trusted ? "This project is not trusted." : "This folder’s trust is managed outside the app.");
     zones[0][1].push(revoke.row);
     const reset = deps.settingsUi.danger("Reset settings to defaults", "Resets appearance, chat input, desktop notifications, agent behavior and instructions. Providers, keys, integrations, projects and chats are kept.",
       "Reset settings", async () => {
         // Drop waiting autosaves and let sent ones finish, so none can write the old values back.
-        await Promise.all([deps.renderAppearance.cancel(), deps.agentForm.cancel(), deps.composerForm.cancel(), deps.notificationForm.cancel(), manualForms.get("prompt-settings").settled()]);
+        await Promise.all([deps.renderAppearance.cancel(), deps.agentForm.cancel(), deps.composerForm.cancel(), deps.notificationForm.cancel(), manualForms.get("prompt-settings")!.settled()]);
         try {
           await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: "green", systemColor: "penguin", density: "normal", palette: {} });
           await deps.renderAppearance.themes.reset();
@@ -254,8 +359,8 @@ export function mountPermissionsTrust(deps) {
 
   // An allow-list, so a new preference can never put a secret on the clipboard.
   $("copy-settings").onclick = async () => {
-    const { appearance, defaults, preferences, version } = state.boot;
-    const pick = (source, keys) => Object.fromEntries(keys.filter(key => source?.[key] !== undefined).map(key => [key, source[key]]));
+    const { appearance, defaults, preferences, version } = state.boot!;
+    const pick = (source: Record<string, unknown> | undefined, keys: string[]) => Object.fromEntries(keys.filter(key => source?.[key] !== undefined).map(key => [key, source![key]]));
     const data = {
       version, appearance,
       defaults: pick(defaults, ["enterToSend", "duringRunMode", "queueAfterRun", "notifyApprovals", "notifyFinishedRuns", "approvalSound", "autoContinue"]),
@@ -271,9 +376,9 @@ export function mountPermissionsTrust(deps) {
 
   function openChatPermissions() {
     show("chat");
-    const picker = $("permission-picker");
+    const picker = $<HTMLDetailsElement>("permission-picker");
     picker.open = true;
-    picker.firstElementChild.focus();
+    (picker.firstElementChild as HTMLElement).focus();
   }
   $("change-permission").onclick = event => {
     event.stopPropagation();
@@ -285,13 +390,13 @@ export function mountPermissionsTrust(deps) {
     if (!summary || !state.boot) return;
     const params = new URLSearchParams();
     if (state.session?.id) params.set("session", state.session.id);
-    if (activeProject()?.id) params.set("projectId", activeProject().id);
+    if (activeProject()?.id) params.set("projectId", activeProject()!.id);
     try {
-      const policy = await request("/api/permissions?" + params);
+      const policy = await request<PolicyView>("/api/permissions?" + params);
       if (!summary.isConnected) return;
       const { effective, sandbox, rules, trust } = policy;
       const mode = modeOptions.find(([value]) => value === effective.approval)?.[1] ?? effective.approval;
-      const policyLabel = value => permissionPresets.find(([id]) => id === value)?.[1] ?? formatModelName(value);
+      const policyLabel = (value: string) => permissionPresets.find(([id]) => id === value)?.[1] ?? formatModelName(value);
       const text = [policyLabel(policy.preset), effective.policy && effective.policy !== policy.preset && policyLabel(effective.policy), mode, "Shell " + sandbox.effectiveMode,
         "Shell network " + sandbox.effectiveNetwork,
         sandbox.externalMcpEnabled ? "External MCP enabled" : "External MCP blocked",
@@ -300,31 +405,31 @@ export function mountPermissionsTrust(deps) {
       $("settings-permissions").textContent = "This chat · " + text;
     } catch (error) {
       if (!summary.isConnected) return;
-      summary.textContent = "Could not read the effective policy. " + error.message;
+      summary.textContent = "Could not read the effective policy. " + (error as Error).message;
       $("settings-permissions").textContent = summary.textContent;
     }
   }
-  $("permission-picker").addEventListener("toggle", () => {
-    if ($("permission-picker").open) void loadEffectivePolicy();
+  $<HTMLDetailsElement>("permission-picker").addEventListener("toggle", () => {
+    if ($<HTMLDetailsElement>("permission-picker").open) void loadEffectivePolicy();
   });
 
   function renderPermission() {
     const active = activePermissionPreset();
     $("ultracode-note").textContent = "Claude plans and runs several agents for larger tasks. Uses your plan limits faster." +
       (active === "read-only" ? " Ultracode stays off under Read Only." : "");
-    const picker = $("permission-picker");
-    picker.firstElementChild.setAttribute("aria-keyshortcuts", ariaShortcut("cycle"));
+    const picker = $<HTMLDetailsElement>("permission-picker");
+    (picker.firstElementChild as HTMLElement).setAttribute("aria-keyshortcuts", ariaShortcut("cycle"));
     const [, label, symbol, description] = permissionPresets.find(([id]) => id === active) ?? permissionPresets[3];
     $("permission-label").textContent = label;
-    picker.firstElementChild.setAttribute("aria-label", "Permissions for this chat: " + label);
+    (picker.firstElementChild as HTMLElement).setAttribute("aria-label", "Permissions for this chat: " + label);
     if ($("picker-permission-label")) $("picker-permission-label").textContent = label;
     $("permission-icon").setAttribute("href", `#i-${symbol}`);
     picker.dataset.mode = active;
     picker.dataset.fullAccess = String(permissionShell(active) === "off");
-    picker.firstElementChild.title = providerRuntime() ? description : permissionNote(active);
+    (picker.firstElementChild as HTMLElement).title = providerRuntime() ? description : permissionNote(active);
 
-    const apply = (id, confirmedFullAccess = false) => {
-      if (pendingHandoff()) pendingHandoff().permission = id;
+    const apply = (id: PermissionPreset, confirmedFullAccess = false) => {
+      if (pendingHandoff()) pendingHandoff()!.permission = id;
       else {
         const save = persistPermissionPreset(id, confirmedFullAccess);
         if (state.session?.id) {
@@ -335,9 +440,9 @@ export function mountPermissionsTrust(deps) {
         }
       }
       renderPermission();
-      picker.firstElementChild.focus();
+      (picker.firstElementChild as HTMLElement).focus();
     };
-    const choose = (id) => {
+    const choose = (id: PermissionPreset) => {
       picker.open = false;
       if (state.busy || state.operation || deps.permissionSave) return;
       const targetSession = state.session;
@@ -372,8 +477,8 @@ export function mountPermissionsTrust(deps) {
     for (const control of controls) describeDisabled(control, deps.permissionSave ? "Saving permissions…" : "Wait for the current operation to finish.");
   }
 
-  function switchRuntime(next) {
-    $("model-search").value = "";
+  function switchRuntime(next: string) {
+    $<HTMLInputElement>("model-search").value = "";
     deps.closeSlash();
     closeMentions();
     const session = state.session;
@@ -390,7 +495,7 @@ export function mountPermissionsTrust(deps) {
       state.catalog = pendingHandoff()?.originalCatalog;
       handoffs.delete(session.id);
     } else {
-      const draft = pendingHandoff() ?? { originalCatalog: catalog() };
+      const draft: Handoff = pendingHandoff() ?? { originalCatalog: catalog() };
       draft.runtime = next;
       handoffs.set(session.id, draft);
     }
@@ -401,20 +506,20 @@ export function mountPermissionsTrust(deps) {
   }
 
   $("runtime").onchange = () => {
-    const next = $("runtime").value;
-    $("runtime").value = activeRuntime();
+    const next = $<HTMLSelectElement>("runtime").value;
+    $<HTMLSelectElement>("runtime").value = activeRuntime();
     if (next !== activeRuntime() && !state.busy && !state.operation && !deps.effort.saving) void switchRuntime(next);
   };
 
   function openSecuritySettings() {
-    $("permission-picker").open = false;
-    $("model-picker").open = false;
+    $<HTMLDetailsElement>("permission-picker").open = false;
+    $<HTMLDetailsElement>("model-picker").open = false;
     show("settings");
     selectSettings("security");
-    const select = $("default-permission-preset");
+    const select = $<HTMLSelectElement>("default-permission-preset");
     const target = select.disabled ? $("runtime-sandbox-summary") : select;
     target.focus({ preventScroll: true });
-    select.closest(".section-block").scrollIntoView({ block: "nearest" });
+    select.closest(".section-block")!.scrollIntoView({ block: "nearest" });
   }
 
   $("picker-permission").onclick = openSecuritySettings;
