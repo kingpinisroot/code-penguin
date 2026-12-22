@@ -1,4 +1,151 @@
-export function mountRuntimePicker(deps) {
+/// <reference lib="es2024.collection" />
+import type { desktopModelName, ModelCatalog } from "../llm/model-names.js";
+import type { RuntimeConfiguration, RuntimeDescriptor, RuntimeModel, RuntimeSelection } from "../runtime/agent.js";
+import type { Notice } from "./workbench-file-actions.js";
+
+/** IDs of index.html always exist. Name `null` for a node that is created on demand. */
+type DomQuery = <T extends HTMLElement | null = HTMLElement>(id: string) => T;
+type ElementFactory = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, cls?: string) => HTMLElementTagNameMap[K];
+type ChoiceOption = [value: string, label: string];
+type Disableable = HTMLElement & { disabled: boolean };
+type VendorMode = "fast" | "ultracode";
+/** The key that sends in another way than the main button. */
+type SendOverride = "alternate" | "after";
+
+interface ModelSelection { provider: string; model: string }
+
+/** The model list of the active runtime. Another `key` marks it as stale. */
+interface RuntimeCatalog {
+  key: string;
+  loading: boolean;
+  models?: RuntimeModel[];
+  error?: string;
+  /** Settles when loading ends. It never rejects; see `error`. */
+  ready?: Promise<void>;
+}
+
+/** A runtime switch in an open chat. The next message carries it out. */
+interface PendingHandoff { catalog?: RuntimeCatalog; model?: ModelSelection }
+
+interface RuntimeInfo extends Pick<RuntimeDescriptor, "id" | "label" | "loginCommand" | "steering" | "features"> { installed: boolean }
+
+interface ReasoningSpec { control: string | null; modes: string[] }
+
+interface ProviderProfile extends ModelCatalog {
+  id: string;
+  label: string;
+  models: string[];
+  reasoningByModel?: Record<string, ReasoningSpec>;
+}
+
+interface SelectionSettings { runtimeSelection?: RuntimeSelection | null; runtimeConfiguration?: RuntimeConfiguration }
+/** Saved for a chat: an external runtime's selection, or a provider model. */
+interface SelectionUpdate extends Partial<ModelSelection> { runtimeSelection?: RuntimeSelection }
+interface SessionWorktree { path: string; branch: string; missing?: boolean }
+
+/** The open chat. A provisional one has no `id` yet. */
+interface PickerSession {
+  id?: string;
+  settings?: SelectionSettings;
+  runtimeSegments?: Array<{ settings: SelectionSettings }>;
+  worktree?: SessionWorktree;
+}
+
+interface PickerState {
+  boot: {
+    native: boolean;
+    trust?: { trusted: boolean };
+    capabilities?: { activeByRuntime?: Record<string, number> };
+    defaults: { enterToSend: boolean; duringRunMode: string; queueAfterRun?: boolean };
+    mcp: Array<{ disabled?: boolean; enabledInProject?: boolean }>;
+  } | null;
+  session: PickerSession | null;
+  runtimes?: RuntimeInfo[];
+  catalog?: RuntimeCatalog | null;
+  draftModel: ModelSelection | null;
+  view: string;
+  busy: boolean;
+  operation: boolean;
+  picking: boolean;
+  steer: boolean;
+  run?: string | null;
+}
+
+/** One row of the model list. `apply` drives the native select that owns the state. */
+interface ModelRow {
+  key: string;
+  id: string;
+  name: string;
+  /** Provider profile. Models of an external runtime have none. */
+  provider?: string;
+  owner: string;
+  reasoning?: ReasoningSpec;
+  selected: boolean;
+  apply: () => void;
+}
+
+export interface RuntimePickerDeps {
+  $: DomQuery;
+  el: ElementFactory;
+  button: (label: string, action: () => void, cls?: string) => HTMLButtonElement;
+  icon: (name: string) => SVGSVGElement;
+  state: PickerState;
+  request: <T>(path: string, method?: string, data?: object) => Promise<T>;
+  notice: Notice;
+  shortcut: (key: string) => string;
+  ariaShortcut: (key: string) => string;
+  desktopModelName: typeof desktopModelName;
+  previewLinks: (text: string) => void;
+  syncNextRunNote: () => void;
+  syncDefaultPermission: () => void;
+  activeProject: () => { id: string; workspace?: string | null } | undefined;
+  runtimeNames: Record<string, string | undefined>;
+  pendingHandoff: () => PendingHandoff | undefined;
+  activeRuntime: () => string;
+  runtimeInfo: () => RuntimeInfo | undefined;
+  /** Unsaved runtime selections by `vendorKey`. */
+  vendorDrafts: Map<string, RuntimeSelection>;
+  vendorKey: () => string;
+  catalogKey: () => string;
+  catalog: () => RuntimeCatalog | undefined;
+  providerRuntime: () => boolean;
+  sessionRuntime: () => boolean;
+  worktreeBadge: (node: HTMLElement, tree: SessionWorktree | false | undefined) => void;
+  focusComposer: () => void;
+  syncPromptContext: () => void;
+  modelOptions: (provider: string) => ChoiceOption[];
+  /** Replaces the options. `preferred` is selected only when it is one of them. */
+  choices: (select: HTMLSelectElement, values: ChoiceOption[], preferred?: string | null) => void;
+  syncReasoningControls: () => void;
+  renderModel: () => void;
+  projectContext: () => void;
+  fitComposerMenus: () => void;
+  scheduleDraftSave: () => void;
+  renderPermission: () => void;
+  routeReady: boolean;
+  /** Tail of the queue of selection writes. */
+  modelSave: Promise<void>;
+  nonGitProject: string | undefined;
+  runs: Map<string, { projectId?: string | null }>;
+  runFor: (sessionId: string | undefined) => unknown;
+  navigationLocked: () => boolean;
+  settingsBusy: () => boolean;
+  refreshQueueRail: () => void;
+  currentView: { activity: unknown; stopping?: boolean };
+  guidance: { show: () => void; mode: string | null | undefined; sending: boolean };
+  pendingContext: () => unknown[];
+  pendingAttachments: () => unknown[];
+  attachedSkills: (context: unknown[]) => unknown[];
+  profiles: () => ProviderProfile[];
+  effort: { data: unknown; error: string; saving: boolean };
+  effortLabel: (mode: string) => string;
+  providerDialog: (profile: undefined, options: { testOnSave: boolean }) => void;
+  /** A running save of the permission preset. */
+  permissionSave: Promise<unknown> | undefined;
+  workbench: { syncChat: (sessionId: string | undefined, locked: boolean, activity: unknown, path: string | undefined) => void };
+}
+
+export function mountRuntimePicker(deps: RuntimePickerDeps) {
   const {
     $, el, button, icon, state, request, notice, shortcut, ariaShortcut, desktopModelName, previewLinks,
     syncNextRunNote, syncDefaultPermission, activeProject, runtimeNames, pendingHandoff, activeRuntime,
@@ -9,14 +156,14 @@ export function mountRuntimePicker(deps) {
 
   let providerModelOps = 0;
 
-  function runtimeLogo(id) {
+  function runtimeLogo(id: string) {
     const logo = icon(id);
     logo.classList.add("runtime-logo");
     logo.dataset.runtimeId = id;
     return logo;
   }
 
-  const modelFamilies = [
+  const modelFamilies: Array<[symbol: string, pattern: RegExp]> = [
     ["claude", /^(claude|fable|opus|sonnet|haiku)(?=\d|$)/],
     ["brand-moonshot", /^(kimi|moonshot)(?=\d|$)/],
     ["brand-openai", /^(gpt|o[134]|chatgpt|codex|astra|luna|sol|terra)(?=\d|$)/],
@@ -37,7 +184,7 @@ export function mountRuntimePicker(deps) {
     ["brand-huawei", /^(huawei|huaweicloud|pangu)(?=\d|$)/],
   ];
 
-  function modelFamilyLogo(modelId, modelName, fallback = activeRuntime()) {
+  function modelFamilyLogo(modelId: string | null | undefined, modelName?: string, fallback = activeRuntime()) {
     // Prefer the model over the hosting namespace (e.g. opencode/deepseek-v3).
     const parts = (modelId || "").split("/");
     for (const source of [parts.pop(), modelName, ...parts.reverse()]) {
@@ -50,17 +197,17 @@ export function mountRuntimePicker(deps) {
 
   const vendorSelection = () => vendorDrafts.get(vendorKey()) ?? (pendingHandoff() ? undefined : state.session?.settings?.runtimeSelection);
 
-  function vendorModels() {
-    const config = !pendingHandoff() && state.session?.settings?.runtimeConfiguration;
+  function vendorModels(): RuntimeModel[] {
+    const config = (!pendingHandoff() && state.session?.settings?.runtimeConfiguration) as RuntimeConfiguration | undefined;
     return catalog()?.models ?? config?.models?.map((model) => ({
-      ...model, defaultModel: model.id === config.model,
-      efforts: model.id === config.model ? config.efforts.map(({ id }) => id) : [],
-      defaultEffort: config.effort,
+      ...model, defaultModel: model.id === config!.model,
+      efforts: model.id === config!.model ? config!.efforts.map(({ id }) => id) : [],
+      defaultEffort: config!.effort,
     })) ?? [];
   }
 
   // A restored chat may have a selection before its vendor catalog has loaded.
-  function vendorModes(model, selection = vendorSelection()) {
+  function vendorModes(model: string, selection = vendorSelection()): RuntimeSelection {
     const models = catalog()?.models;
     const row = models?.find(item => item.id === model);
     const saved = !models && selection?.model === model;
@@ -74,13 +221,13 @@ export function mountRuntimePicker(deps) {
 
   function renderVendorModes() {
     const runtime = activeRuntime();
-    const model = ["claude", "codex"].includes(runtime) ? $(runtime + "-model").value : "";
+    const model = ["claude", "codex"].includes(runtime) ? $<HTMLSelectElement>(runtime + "-model").value : "";
     const row = catalog()?.models?.find(item => item.id === model);
     const modes = vendorModes(model);
-    for (const mode of ["fast", "ultracode"]) {
-      const control = $("picker-" + mode);
+    for (const mode of ["fast", "ultracode"] as const) {
+      const control = $<HTMLButtonElement>("picker-" + mode);
       const unavailable = mode === "fast" && row?.fast?.unavailable;
-      control.parentElement.hidden = !row?.[mode] || (mode === "ultracode" && runtime !== "claude");
+      control.parentElement!.hidden = !row?.[mode] || (mode === "ultracode" && runtime !== "claude");
       control.disabled = Boolean(state.busy || state.operation || unavailable);
       control.setAttribute("aria-checked", String(Boolean(modes[mode])));
     }
@@ -88,18 +235,18 @@ export function mountRuntimePicker(deps) {
   }
 
   function renderVendorSelection() {
-    const { id, label } = runtimeInfo();
+    const { id, label } = runtimeInfo()!;
     const selection = vendorSelection();
     const models = vendorModels();
     const selected = models.find((item) => selection?.model ? item.id === selection.model : item.defaultModel);
-    const model = $(id + "-model");
-    const effort = $(id + "-effort");
+    const model = $<HTMLSelectElement>(id + "-model");
+    const effort = $<HTMLSelectElement>(id + "-effort");
     choices(model, [["", sessionRuntime() ? "Use session setting" : label + " default"],
-      ...models.map(({ id, name }) => [id, name])], selection?.model || selected?.id);
+      ...models.map(({ id, name }): ChoiceOption => [id, name])], selection?.model || selected?.id);
     const levels = selected?.efforts ?? [];
     const labels = pendingHandoff() ? undefined : state.session?.settings?.runtimeConfiguration?.efforts;
     choices(effort, [["default", sessionRuntime() ? "Use session setting" : "Auto"],
-      ...levels.filter((key) => key !== "default").map((key) =>
+      ...levels.filter((key) => key !== "default").map((key): ChoiceOption =>
         [key, labels?.find(({ id }) => id === key)?.name ?? deps.effortLabel(key)])], selection?.effort);
     model.disabled = state.busy || !models.length;
     effort.disabled = state.busy || !selected;
@@ -111,8 +258,8 @@ export function mountRuntimePicker(deps) {
     return { selected, effort };
   }
 
-  function runtimeError(runtime, message) {
-    const login = state.runtimes.find(({ id }) => id === runtime)?.loginCommand;
+  function runtimeError(runtime: string, message: string) {
+    const login = state.runtimes!.find(({ id }) => id === runtime)?.loginCommand;
     return login && /auth|sign[ -]?in|log ?in|credentials|api key|401|403/i.test(message)
       && !message.includes(login) ? message + " Run " + login + ", then retry." : message;
   }
@@ -121,16 +268,16 @@ export function mountRuntimePicker(deps) {
     const runtime = activeRuntime();
     const projectId = activeProject()?.id;
     if (!projectId || !runtimeInfo()?.installed) return;
-    if (catalog()?.loading) return catalog().ready;
+    if (catalog()?.loading) return catalog()!.ready;
     const params = new URLSearchParams({ projectId });
     if (state.session?.id && !pendingHandoff()) params.set("session", state.session.id);
-    const pending = { key: catalogKey(), loading: true, models: catalog()?.models };
+    const pending: RuntimeCatalog = { key: catalogKey(), loading: true, models: catalog()?.models };
     state.catalog = pending;
-    if (pendingHandoff()) pendingHandoff().catalog = pending;
+    if (pendingHandoff()) pendingHandoff()!.catalog = pending;
     renderModelPicker();
-    pending.ready = request(`/api/runtimes/${runtime}/models?${params}`).then(
+    pending.ready = request<{ models: RuntimeModel[] }>(`/api/runtimes/${runtime}/models?${params}`).then(
       ({ models }) => { pending.models = models; },
-      error => { pending.error = runtimeError(runtime, error.message); },
+      (error: Error) => { pending.error = runtimeError(runtime, error.message); },
     ).finally(() => {
       pending.loading = false;
       if (catalog() === pending) renderModel();
@@ -140,15 +287,15 @@ export function mountRuntimePicker(deps) {
 
   function renderRuntime() {
     const id = activeRuntime();
-    const info = runtimeInfo();
+    const info = runtimeInfo()!;
     $("handoff-hint").hidden = !pendingHandoff() || state.busy;
     $("handoff-hint").textContent = pendingHandoff() ? "Next message hands off to " + info.label : "";
-    $("prompt").placeholder = info.features.commands ? "Ask Code Penguin · / skills & commands · @ plugins, files & sessions" : "Message " + info.label;
-    const select = $("runtime");
-    choices(select, state.runtimes.map(({ id, label }) => [id, label]), id);
+    $<HTMLTextAreaElement>("prompt").placeholder = info.features.commands ? "Ask Code Penguin · / skills & commands · @ plugins, files & sessions" : "Message " + info.label;
+    const select = $<HTMLSelectElement>("runtime");
+    choices(select, state.runtimes!.map(({ id, label }): ChoiceOption => [id, label]), id);
     select.disabled = Boolean(state.busy || state.operation || !state.boot);
-    for (const runtime of state.runtimes) $(runtime.id + "-selection").hidden = id !== runtime.id;
-    const count = state.boot.capabilities?.activeByRuntime?.[id] ?? 0;
+    for (const runtime of state.runtimes!) $(runtime.id + "-selection").hidden = id !== runtime.id;
+    const count = state.boot!.capabilities?.activeByRuntime?.[id] ?? 0;
     $("runtime-note").hidden = false;
     $("runtime-note").textContent = !info.installed ? `Install ${info.label} and sign in with ${info.loginCommand}.`
       : info.features.requiresWorkspace && !activeProject()?.workspace ? "Choose a workspace folder first."
@@ -157,36 +304,36 @@ export function mountRuntimePicker(deps) {
     deps.renderPermission();
   }
 
-  function pickerModelRows() {
+  function pickerModelRows(): ModelRow[] {
     if (providerRuntime()) {
-      const models = catalog()?.models ?? deps.profiles().flatMap((profile) => profile.models.map((id) =>
+      const models: Array<Pick<RuntimeModel, "id" | "name" | "provider">> = catalog()?.models ?? deps.profiles().flatMap((profile) => profile.models.map((id) =>
         ({ provider: profile.id, id, name: desktopModelName(profile, id) })));
       const groups = Map.groupBy(models, model => model.provider);
       return deps.profiles().flatMap(({ id: provider, label: owner, reasoningByModel }) => (groups.get(provider) ?? []).map(({ id, name }) => {
         return {
           key: `${provider}:${id}`, id, name, provider, owner, reasoning: reasoningByModel?.[id],
-          selected: $("provider").value === provider && $("model").value === id,
+          selected: $<HTMLSelectElement>("provider").value === provider && $<HTMLSelectElement>("model").value === id,
           apply: () => {
-            $("provider").value = provider;
-            choices($("model"), modelOptions(provider), id);
+            $<HTMLSelectElement>("provider").value = provider;
+            choices($<HTMLSelectElement>("model"), modelOptions(provider), id);
             $("model").dispatchEvent(new Event("change"));
           },
         };
       }));
     }
-    const model = $(activeRuntime() + "-model");
+    const model = $<HTMLSelectElement>(activeRuntime() + "-model");
     return vendorModels().map(({ id, name }) => ({
-      key: id, id, name, owner: runtimeInfo().label, selected: model.value === id,
+      key: id, id, name, owner: runtimeInfo()!.label, selected: model.value === id,
       apply: () => {
         model.value = id;
-        $(activeRuntime() + "-effort").value = "default";
+        $<HTMLSelectElement>(activeRuntime() + "-effort").value = "default";
         model.dispatchEvent(new Event("change"));
       },
     }));
   }
 
   function pickerEffortRows() {
-    const control = $(providerRuntime() ? "reasoning-mode" : activeRuntime() + "-effort");
+    const control = $<HTMLSelectElement>(providerRuntime() ? "reasoning-mode" : activeRuntime() + "-effort");
     // "Auto" alone is no choice.
     if (control.options.length < 2 && (!providerRuntime() || deps.effort.data)) return [];
     return Array.from(control.options, ({ value, textContent }) => ({
@@ -202,10 +349,10 @@ export function mountRuntimePicker(deps) {
   function renderModelPicker() {
     if (!state.boot) return;
     const runtime = activeRuntime();
-    $("runtime-tabs").replaceChildren(...state.runtimes.map(({ id, label }) => {
+    $("runtime-tabs").replaceChildren(...state.runtimes!.map(({ id, label }) => {
       const control = button(label, () => {
         if (id === runtime || state.busy) return;
-        $("runtime").value = id;
+        $<HTMLSelectElement>("runtime").value = id;
         $("runtime").dispatchEvent(new Event("change"));
       }, "runtime-tab");
       control.prepend(runtimeLogo(id));
@@ -215,17 +362,17 @@ export function mountRuntimePicker(deps) {
       return control;
     }));
 
-    const search = $("model-search").value.trim().toLowerCase();
+    const search = $<HTMLInputElement>("model-search").value.trim().toLowerCase();
     const rows = pickerModelRows();
     const visible = rows.filter((row) => !search || `${row.name} ${row.id} ${row.owner}`.toLowerCase().includes(search));
     if (!visible.length) {
       const message = search ? "No matching models." : catalog()?.error ??
         (catalog()?.loading ? "Loading models…" : sessionRuntime() ? "Start a turn to discover session models."
           : providerRuntime() ? "Add a provider in Settings to choose a model." : "No models available.");
-      const empty = [el("p", message, "picker-empty")];
+      const empty: HTMLElement[] = [el("p", message, "picker-empty")];
       if (!search && providerRuntime() && !deps.profiles().length) {
         const setup = button("Set up provider…", () => {
-          $("model-picker").open = false;
+          $<HTMLDetailsElement>("model-picker").open = false;
           deps.providerDialog(undefined, { testOnSave: true });
         }, "quiet-button model-picker-setup");
         setup.id = "picker-setup-provider";
@@ -235,8 +382,8 @@ export function mountRuntimePicker(deps) {
       }
       $("model-choices").replaceChildren(...empty);
     } else {
-      const items = [];
-      let provider;
+      const items: HTMLElement[] = [];
+      let provider: string | undefined;
       for (const row of visible) {
         if (row.provider !== provider) {
           provider = row.provider;
@@ -256,12 +403,12 @@ export function mountRuntimePicker(deps) {
         const logo = icon(modelFamilyLogo(row.id, row.name));
         logo.classList.add("runtime-logo");
         control.append(logo, copy);
-        if (row.reasoning?.modes.length > 1) {
-          const { modes, control: mapping } = row.reasoning;
+        if (row.reasoning?.modes.length! > 1) {
+          const { modes, control: mapping } = row.reasoning!;
           const levels = modes.filter(mode => mode !== "default");
-          const compact = mode => mode === "xhigh" ? "XHigh" : deps.effortLabel(mode);
+          const compact = (mode: string) => mode === "xhigh" ? "XHigh" : deps.effortLabel(mode);
           const label = mapping === "thinking.type" || levels.length <= 2 ? levels.map(deps.effortLabel).join(" · ")
-            : compact(levels[0]) + "–" + compact(levels.at(-1));
+            : compact(levels[0]) + "–" + compact(levels.at(-1)!);
           const badge = el("span", label, "picker-model-reasoning");
           badge.title = modes.map(deps.effortLabel).join(", ");
           control.setAttribute("aria-description", "Reasoning: " + badge.title);
@@ -287,14 +434,14 @@ export function mountRuntimePicker(deps) {
 
     renderVendorModes();
     const locked = state.busy || state.operation ? "Wait for the current operation to finish to change models or reasoning." : "";
-    for (const control of $("model-picker").querySelectorAll("button:disabled")) describeDisabled(control, locked);
+    for (const control of $("model-picker").querySelectorAll<HTMLButtonElement>("button:disabled")) describeDisabled(control, locked);
     const note = [locked, rows.length ? catalog()?.error : "", $(providerRuntime() ? "reasoning-status" : runtime + "-model-note").textContent,
       $("runtime-note").textContent].filter(Boolean).join(" ");
     $("picker-note").textContent = note;
     $("picker-note").hidden = !note;
   }
 
-  function describeDisabled(control, reason) {
+  function describeDisabled(control: Disableable, reason: string) {
     if (control.disabled) {
       if (!reason) return;
       if (control.title !== control.getAttribute("aria-description")) control.dataset.enabledTitle = control.title;
@@ -312,7 +459,7 @@ export function mountRuntimePicker(deps) {
     const reason = !project ? "Choose a project first." : !state.boot?.trust?.trusted
       ? "Trust this project to create a worktree." : deps.nonGitProject === project.id
         ? "This project is not a Git repository." : "";
-    $("new-worktree").disabled = $("new").disabled || Boolean(reason);
+    $<HTMLButtonElement>("new-worktree").disabled = $<HTMLButtonElement>("new").disabled || Boolean(reason);
     $("new-worktree").title = reason || "New chat in worktree";
   }
 
@@ -330,97 +477,97 @@ export function mountRuntimePicker(deps) {
     // configuration they started with.
     syncNextRunNote();
     const settingsLocked = deps.settingsBusy() || !booted;
-    for (const control of document.querySelectorAll("#onboarding-checklist-open, #setup-card button")) {
+    for (const control of document.querySelectorAll<HTMLButtonElement>("#onboarding-checklist-open, #setup-card button")) {
       control.disabled = !deps.routeReady || !booted || deps.navigationLocked() || Boolean(deps.permissionSave);
       describeDisabled(control, "Setup is available when the current operation finishes.");
     }
-    for (const control of document.querySelectorAll("#empty-setup-model, #composer-setup-model, #picker-setup-provider, #providers .state-action")) {
+    for (const control of document.querySelectorAll<HTMLButtonElement>("#empty-setup-model, #composer-setup-model, #picker-setup-provider, #providers .state-action")) {
       control.disabled = !state.boot?.native || deps.navigationLocked();
       describeDisabled(control, !state.boot?.native ? "Available in the desktop app." : "Wait for the current operation to finish.");
     }
     syncDefaultPermission();
-    $("reset-prompt").disabled = settingsLocked;
+    $<HTMLButtonElement>("reset-prompt").disabled = settingsLocked;
     // Rename, details, export and Stop and delete stay usable during a run.
     const runSafeLocked = operating || (state.busy && !runActive) || !booted;
     const chatActionsLocked = runSafeLocked || !state.session?.id;
-    $("plugin-controls").disabled = settingsLocked;
-    for (const control of document.querySelectorAll("[data-integration-action], #mcp-empty button, #hooks-empty button")) {
+    $<HTMLFieldSetElement>("plugin-controls").disabled = settingsLocked;
+    for (const control of document.querySelectorAll<HTMLButtonElement>("[data-integration-action], #mcp-empty button, #hooks-empty button")) {
       if (!state.boot?.native || control.dataset.integrationAction === "skills") continue;
       control.disabled = settingsLocked;
       describeDisabled(control, "Wait for the current operation to finish.");
     }
     for (const id of ["prompt-settings", "project-behavior"]) {
-      $(id).querySelector("button[type=submit]").disabled = settingsLocked;
+      $(id).querySelector<HTMLButtonElement>("button[type=submit]")!.disabled = settingsLocked;
     }
-    for (const toggle of document.querySelectorAll(".capability-toggle:not(#skills *, .picker-mode *)")) toggle.disabled = settingsLocked;
-    $("run-auto").disabled = runLocked || !providerRuntime();
-    $("run-auto").parentElement.hidden = !providerRuntime();
-    for (const id of ["rename", "delete", "export"]) $(id).disabled = chatActionsLocked;
-    $("delete").lastChild.textContent = runActive ? "Stop and delete chat…" : "Delete chat";
+    for (const toggle of document.querySelectorAll<HTMLButtonElement>(".capability-toggle:not(#skills *, .picker-mode *)")) toggle.disabled = settingsLocked;
+    $<HTMLInputElement>("run-auto").disabled = runLocked || !providerRuntime();
+    $("run-auto").parentElement!.hidden = !providerRuntime();
+    for (const id of ["rename", "delete", "export"]) $<HTMLButtonElement>(id).disabled = chatActionsLocked;
+    $("delete").lastChild!.textContent = runActive ? "Stop and delete chat…" : "Delete chat";
     $("delete").title = runActive ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
-    $("provider").disabled = $("model").disabled = runLocked || !deps.profiles().length;
-    $("runtime").disabled = runLocked;
-    for (const control of $("permission-mode").querySelectorAll("[data-permission]")) {
+    $<HTMLSelectElement>("provider").disabled = $<HTMLSelectElement>("model").disabled = runLocked || !deps.profiles().length;
+    $<HTMLSelectElement>("runtime").disabled = runLocked;
+    for (const control of $("permission-mode").querySelectorAll<HTMLButtonElement>("[data-permission]")) {
       control.disabled = runLocked || Boolean(deps.permissionSave);
       describeDisabled(control, deps.permissionSave ? "Saving permissions…" : "Wait for the current operation to finish.");
     }
-    for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = runLocked;
-    for (const control of document.querySelectorAll("[data-variant-step]")) {
+    for (const control of document.querySelectorAll<HTMLButtonElement>("[data-branch-action], #branch-origin button")) control.disabled = runLocked;
+    for (const control of document.querySelectorAll<HTMLButtonElement>("[data-variant-step]")) {
       const boundary = control.hasAttribute("data-variant-boundary");
       control.disabled = runLocked || boundary;
       describeDisabled(control, boundary ? "No more responses in this direction." : "Wait for the current operation to finish.");
     }
-    if ($("resume-branch")) $("resume-branch").hidden = runLocked;
+    if ($<HTMLElement | null>("resume-branch")) $("resume-branch").hidden = runLocked;
     syncDraft();
     $("stop").hidden = !state.run;
-    $("stop").disabled = Boolean(deps.currentView.stopping);
+    $<HTMLButtonElement>("stop").disabled = Boolean(deps.currentView.stopping);
     $("stop-label").hidden = !deps.currentView.stopping;
     $("stop").ariaLabel = $("stop").title = deps.currentView.stopping ? "Stopping…" : "Stop run";
     const project = activeProject();
-    for (const option of $("projects").children) {
+    for (const option of $("projects").children as HTMLCollectionOf<HTMLButtonElement>) {
       option.disabled = deps.navigationLocked() || !state.boot?.native;
       const count = [...deps.runs.values()].filter(view => view.projectId === option.dataset.project).length;
-      option.querySelector(".project-running").textContent = count ? count + " running" : "";
+      option.querySelector(".project-running")!.textContent = count ? count + " running" : "";
     }
     for (const id of ["rename-project", "delete-project", "edit-project-sources", "add-note", "import-note"]) {
-      $(id).disabled = settingsLocked || !state.boot?.native || !project;
+      $<HTMLButtonElement>(id).disabled = settingsLocked || !state.boot?.native || !project;
     }
     // Both change the project list. Removing a project also waits for its own runs.
-    const projectRunning = Boolean(project) && [...deps.runs.values()].some(view => view.projectId === project.id);
-    if (deps.navigationLocked()) $("rename-project").disabled = $("delete-project").disabled = true;
-    if (projectRunning) $("delete-project").disabled = true;
-    describeDisabled($("delete-project"), !state.boot?.native ? "Available in the desktop app." : !project ? "Select a project first."
+    const projectRunning = Boolean(project) && [...deps.runs.values()].some(view => view.projectId === project!.id);
+    if (deps.navigationLocked()) $<HTMLButtonElement>("rename-project").disabled = $<HTMLButtonElement>("delete-project").disabled = true;
+    if (projectRunning) $<HTMLButtonElement>("delete-project").disabled = true;
+    describeDisabled($<HTMLButtonElement>("delete-project"), !state.boot?.native ? "Available in the desktop app." : !project ? "Select a project first."
       : projectRunning ? "Stop this project’s runs first." : "Wait for the current operation to finish.");
-    $("new").disabled = deps.navigationLocked() || !project;
+    $<HTMLButtonElement>("new").disabled = deps.navigationLocked() || !project;
     syncWorktreeButton();
-    $("edit-attachments").disabled = runLocked || !state.session?.id;
+    $<HTMLButtonElement>("edit-attachments").disabled = runLocked || !state.session?.id;
     const picker = window.penguinDesktop?.chooseSources;
-    $("attach").disabled = $("attach-folder").disabled = !project || !picker || state.picking;
-    $("attach-image").disabled = !project || state.picking || !window.penguinDesktop?.readClipboardImage;
+    $<HTMLButtonElement>("attach").disabled = $<HTMLButtonElement>("attach-folder").disabled = !project || !picker || state.picking;
+    $<HTMLButtonElement>("attach-image").disabled = !project || state.picking || !window.penguinDesktop?.readClipboardImage;
     $("attach-image").title = window.penguinDesktop?.readClipboardImage ? "Attach clipboard image" : "Paste directly into the message";
-    $("attach-mention").disabled = !project || state.picking || !(runtimeInfo()?.features.localTools || runtimeInfo()?.features.commands);
+    $<HTMLButtonElement>("attach-mention").disabled = !project || state.picking || !(runtimeInfo()?.features.localTools || runtimeInfo()?.features.commands);
     $("attach").title = picker ? "Attach files" : "File selection is available in the desktop app";
-    $("insert-code").disabled = !project || state.picking;
+    $<HTMLButtonElement>("insert-code").disabled = !project || state.picking;
     $("dictation").hidden = !project;
-    describeDisabled($("insert-code"), state.picking ? "Finish choosing attachments." : "Select a project first.");
-    for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = state.picking;
-    $("files-open").disabled = $("memory-open").disabled = !project;
-    $("discover").disabled = runLocked || !project || !state.boot?.mcp.some(item => !item.disabled && item.enabledInProject !== false);
-    for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-hook,#defaults [type=submit],#fallback-form [type=submit],[data-edit]")) {
+    describeDisabled($<HTMLButtonElement>("insert-code"), state.picking ? "Finish choosing attachments." : "Select a project first.");
+    for (const control of $("pending-attachments").querySelectorAll<HTMLButtonElement>(".attachment-remove")) control.disabled = state.picking;
+    $<HTMLButtonElement>("files-open").disabled = $<HTMLButtonElement>("memory-open").disabled = !project;
+    $<HTMLButtonElement>("discover").disabled = runLocked || !project || !state.boot?.mcp.some(item => !item.disabled && item.enabledInProject !== false);
+    for (const node of document.querySelectorAll<HTMLButtonElement>("#add-mcp,#add-provider,#add-hook,#defaults [type=submit],#fallback-form [type=submit],[data-edit]")) {
       const local = node.matches("#add-project,#empty-add-project,#add-provider,#providers [data-edit]");
       node.disabled = (local ? deps.navigationLocked() : settingsLocked) || !state.boot?.native ||
         (node.matches("#add-note,#import-note") && !project) ||
         (node.id === "edit-fallbacks" && !deps.profiles().length);
     }
-    describeDisabled($("discover"), state.busy ? "Wait for this chat’s response to finish." : operating ? "Wait for the current operation to finish."
+    describeDisabled($<HTMLButtonElement>("discover"), state.busy ? "Wait for this chat’s response to finish." : operating ? "Wait for the current operation to finish."
       : !project ? "Select a project first." : "Enable an MCP server in this project first.");
-    $("add-skill").disabled = $("import-skill").disabled = !state.boot?.native;
-    for (const control of document.querySelectorAll("[data-catalog-native]")) {
+    $<HTMLButtonElement>("add-skill").disabled = $<HTMLButtonElement>("import-skill").disabled = !state.boot?.native;
+    for (const control of document.querySelectorAll<HTMLButtonElement>("[data-catalog-native]")) {
       control.disabled = !state.boot?.native;
       describeDisabled(control, "Available in the desktop app.");
     }
     syncSessionControls(runLocked, runSafeLocked);
-    for (const link of document.querySelectorAll('[data-open-view="memory"], [data-open-view="files"]')) {
+    for (const link of document.querySelectorAll<HTMLButtonElement>('[data-open-view="memory"], [data-open-view="files"]')) {
       link.disabled = !project;
       describeDisabled(link, "Select a project first.");
     }
@@ -429,7 +576,7 @@ export function mountRuntimePicker(deps) {
       : state.picking ? "Finish choosing attachments." : "";
     $("attachment-reason").hidden = !$("attachment-reason").textContent;
     const desktop = "Available in the desktop app.";
-    for (const node of document.querySelectorAll("#settings button, [data-edit], #add-mcp, #add-hook, #add-skill, #import-skill")) {
+    for (const node of document.querySelectorAll<HTMLButtonElement>("#settings button, [data-edit], #add-mcp, #add-hook, #add-skill, #import-skill")) {
       if (node.dataset.openView) continue;
       const nativeOnly = node.matches("[data-edit], #defaults button, #composer-settings button, #add-provider, #add-mcp, #add-hook, #add-skill, #import-skill");
       describeDisabled(node, nativeOnly && !state.boot?.native ? desktop :
@@ -437,32 +584,32 @@ export function mountRuntimePicker(deps) {
         locked);
     }
     for (const id of ["new", "files-open", "memory-open", "thread-picker-open", "attach", "attach-folder", "discover"]) {
-      describeDisabled($(id), !project ? "Select a project first." : id.startsWith("attach") && !picker ? desktop :
+      describeDisabled($<HTMLButtonElement>(id), !project ? "Select a project first." : id.startsWith("attach") && !picker ? desktop :
         id === "discover" && !runLocked ? "Enable an MCP server for this project first." : locked);
     }
-    for (const node of document.querySelectorAll("[data-branch-action], #branch-origin button, #run-auto, .attachment-remove")) {
+    for (const node of document.querySelectorAll<HTMLButtonElement>("[data-branch-action], #branch-origin button, #run-auto, .attachment-remove")) {
       describeDisabled(node, locked);
     }
     syncReasoningControls();
   }
 
-  function syncSessionControls(runLocked, runSafeLocked) {
+  function syncSessionControls(runLocked: boolean, runSafeLocked: boolean) {
     const project = activeProject();
-    for (const node of document.querySelectorAll("[data-session-control]")) {
-      const owner = node.closest(".session-row")?.dataset.sessionId;
+    for (const node of document.querySelectorAll<HTMLButtonElement>("[data-session-control]")) {
+      const owner = node.closest<HTMLElement>(".session-row")?.dataset.sessionId;
       node.disabled = node.hasAttribute("data-run-safe") ? runSafeLocked : owner ? deps.navigationLocked() || Boolean(deps.runFor(owner)) : runLocked;
       if (!node.hasAttribute("data-delete-chat")) describeDisabled(node, "Wait for the current operation to finish.");
     }
-    for (const node of document.querySelectorAll("[data-delete-chat]")) {
+    for (const node of document.querySelectorAll<HTMLButtonElement>("[data-delete-chat]")) {
       const running = deps.runFor(node.dataset.deleteChat);
       node.disabled = deps.navigationLocked();
-      node.lastChild.textContent = running ? "Stop and delete chat…" : "Delete chat";
+      node.lastChild!.textContent = running ? "Stop and delete chat…" : "Delete chat";
       node.title = running ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
     }
-    $("thread-picker-open").disabled = deps.navigationLocked() || !project;
+    $<HTMLButtonElement>("thread-picker-open").disabled = deps.navigationLocked() || !project;
     // The running chat stays clickable while its stream is active.
-    for (const row of document.querySelectorAll(".session-row")) {
-      const open = row.querySelector(".session");
+    for (const row of document.querySelectorAll<HTMLElement>(".session-row")) {
+      const open = row.querySelector<HTMLButtonElement>(".session");
       if (!open) continue;
       const run = deps.runFor(row.dataset.sessionId);
       row.classList.toggle("running", Boolean(run));
@@ -472,19 +619,19 @@ export function mountRuntimePicker(deps) {
 
   const canQueueAfterRun = () => Boolean(state.run && state.boot?.defaults?.queueAfterRun !== false && state.session?.id);
 
-  function sendAction(override) {
+  function sendAction(override?: SendOverride) {
     if (!state.run) return "Send";
     if (override === "after" || !state.steer || deps.pendingAttachments().length || deps.attachedSkills(deps.pendingContext()).length) return "Queue after run";
     if (deps.guidance.mode !== "queued") return "Steer";
-    const steer = state.boot.defaults.duringRunMode === "steer";
+    const steer = state.boot!.defaults.duringRunMode === "steer";
     return steer !== (override === "alternate") ? "Steer" : "Queue";
   }
 
   function syncDraft() {
     syncPromptContext();
-    previewLinks($("prompt").value);
-    const length = $("prompt").value.length;
-    const limit = $("prompt").maxLength;
+    previewLinks($<HTMLTextAreaElement>("prompt").value);
+    const length = $<HTMLTextAreaElement>("prompt").value.length;
+    const limit = $<HTMLTextAreaElement>("prompt").maxLength;
     $("prompt-count").hidden = length < limit * 0.8;
     $("prompt-count").textContent = length + " / " + limit;
     $("prompt-count").classList.toggle("near-limit", length >= limit * 0.9);
@@ -495,7 +642,7 @@ export function mountRuntimePicker(deps) {
     if (countStatus.textContent !== warning) countStatus.textContent = warning;
     const project = activeProject();
     const info = runtimeInfo();
-    const missingModel = !providerRuntime() && vendorSelection()?.model && vendorModels().length && !$(activeRuntime() + "-model").value;
+    const missingModel = !providerRuntime() && vendorSelection()?.model && vendorModels().length && !$<HTMLSelectElement>(activeRuntime() + "-model").value;
     const action = sendAction();
     const canAlternate = action !== "Queue after run" && state.run && state.steer && deps.guidance.mode === "queued";
     const enter = state.boot?.defaults.enterToSend;
@@ -511,18 +658,18 @@ export function mountRuntimePicker(deps) {
     const blocked = !state.boot ? "Loading settings." : !project ? "Select a project first."
       : deps.currentView.stopping ? "Stopping… Wait for the run to finish."
       : state.picking ? "Finish choosing attachments."
-      : $("editing-message") ? "Finish editing your message first."
+      : $<HTMLElement | null>("editing-message") ? "Finish editing your message first."
       : state.operation || (state.busy && !state.run) ? "Wait for the current operation to finish."
       : deps.guidance.sending ? "Sending guidance…"
       : state.run ? (action === "Queue after run" && !canQueueAfterRun() ? "Wait for the run to finish or enable follow-ups in Settings." : "")
       : missingModel ? "Configure a model first." : !info?.installed ? "Runtime unavailable."
       : info.features.requiresWorkspace && !project.workspace ? "Select a workspace first."
       : providerRuntime() && (deps.effort.saving || !(deps.effort.data || deps.effort.error)) ? "Waiting for model settings." : "";
-    if ($("resume-run")) $("resume-run").disabled = Boolean(blocked);
-    const drafted = $("prompt").value.trim() || deps.pendingAttachments().length;
+    if ($<HTMLElement | null>("resume-run")) $<HTMLButtonElement>("resume-run").disabled = Boolean(blocked);
+    const drafted = $<HTMLTextAreaElement>("prompt").value.trim() || deps.pendingAttachments().length;
     const reason = blocked || (length > limit ? "Shorten your message to 48000 characters." : "")
       || (drafted ? "" : state.run ? "Enter a message." : "Enter a message or attach a file.");
-    const send = $("send");
+    const send = $<HTMLButtonElement>("send");
     $("send-label").textContent = action;
     send.disabled = Boolean(reason);
     send.title = action + (hint.textContent ? " · " + hint.textContent : "");
@@ -547,43 +694,43 @@ export function mountRuntimePicker(deps) {
   $("model-search").oninput = renderModelPicker;
   $("model-picker").addEventListener("keydown", event => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const list = event.target === $("model-search") ? $("model-choices") : event.target.closest(".picker-list");
+    const list = event.target === $("model-search") ? $("model-choices") : (event.target as HTMLElement).closest(".picker-list");
     if (!list) return;
-    const options = [...list.querySelectorAll('[role="option"]:enabled')];
+    const options = [...list.querySelectorAll<HTMLElement>('[role="option"]:enabled')];
     if (!options.length) return;
     event.preventDefault();
-    const index = options.indexOf(event.target);
+    const index = options.indexOf(event.target as HTMLElement);
     const next = event.key === "ArrowDown" ? index + 1 : (index <= 0 ? options.length : index) - 1;
     options[next % options.length].focus();
   });
   $("run-auto").onkeydown = event => {
     if (event.key === "Enter") {
       event.preventDefault();
-      if ($("run-auto").reportValidity()) {
-        $("model-picker").open = false;
+      if ($<HTMLInputElement>("run-auto").reportValidity()) {
+        $<HTMLDetailsElement>("model-picker").open = false;
         focusComposer();
       }
     }
   };
 
   $("model-picker").addEventListener("toggle", () => {
-    if ($("model-picker").open) {
+    if ($<HTMLDetailsElement>("model-picker").open) {
       fitComposerMenus();
       void loadRuntimeModels();
     }
   });
 
   // Each write takes a session lease. Keep rapid model and effort changes in order.
-  function saveModelSelection(session, selection, draftKey) {
+  function saveModelSelection(session: PickerSession, selection: SelectionUpdate, draftKey?: string) {
     deps.modelSave = deps.modelSave.then(async () => {
-      const saved = await request(`/api/sessions/${session.id}/model-selection`, "PATCH", selection);
+      const saved = await request<SelectionSettings>(`/api/sessions/${session.id}/model-selection`, "PATCH", selection);
       session.settings = { ...session.settings, ...saved };
-      if (session.runtimeSegments?.length > 1) {
-        const segment = session.runtimeSegments.at(-1);
+      if (session.runtimeSegments?.length! > 1) {
+        const segment = session.runtimeSegments!.at(-1)!;
         segment.settings = { ...segment.settings, ...saved };
       }
       if (draftKey && vendorDrafts.get(draftKey) === selection.runtimeSelection) vendorDrafts.delete(draftKey);
-    }).catch(error => {
+    }).catch((error: Error) => {
       if (draftKey && vendorDrafts.get(draftKey) === selection.runtimeSelection) {
         vendorDrafts.delete(draftKey);
         if (state.session === session) renderModel();
@@ -593,13 +740,13 @@ export function mountRuntimePicker(deps) {
     return deps.modelSave;
   }
 
-  function changeVendorSelection(resetEffort, mode) {
+  function changeVendorSelection(resetEffort: boolean, mode?: VendorMode) {
     if (state.busy || state.operation || providerRuntime() || (sessionRuntime() && !state.session)) return;
     const runtime = activeRuntime();
     const key = vendorKey();
     const session = state.session;
-    const model = $(runtime + "-model").value;
-    const next = { model, effort: resetEffort ? "default" : $(runtime + "-effort").value, ...vendorModes(model) };
+    const model = $<HTMLSelectElement>(runtime + "-model").value;
+    const next: RuntimeSelection = { model, effort: resetEffort ? "default" : $<HTMLSelectElement>(runtime + "-effort").value, ...vendorModes(model) };
     if (mode) {
       if (next[mode]) delete next[mode];
       else next[mode] = true;
@@ -609,18 +756,18 @@ export function mountRuntimePicker(deps) {
     if (session?.id && !pendingHandoff()) void saveModelSelection(session, { runtimeSelection: next }, key);
   }
 
-  for (const select of document.querySelectorAll('.picker-state select[id$="-model"], .picker-state select[id$="-effort"]')) {
+  for (const select of document.querySelectorAll<HTMLSelectElement>('.picker-state select[id$="-model"], .picker-state select[id$="-effort"]')) {
     select.onchange = () => changeVendorSelection(select.id.endsWith("-model"));
   }
-  for (const mode of ["fast", "ultracode"]) {
+  for (const mode of ["fast", "ultracode"] as const) {
     $("picker-" + mode).onclick = () => changeVendorSelection(false, mode);
   }
 
   async function selectChatModel() {
     const session = state.session;
-    const selected = { provider: $("provider").value, model: $("model").value };
+    const selected = { provider: $<HTMLSelectElement>("provider").value, model: $<HTMLSelectElement>("model").value };
     if (pendingHandoff()) {
-      pendingHandoff().model = selected;
+      pendingHandoff()!.model = selected;
       renderModel();
       return;
     }
@@ -644,7 +791,7 @@ export function mountRuntimePicker(deps) {
   }
 
   $("provider").onchange = () => {
-    choices($("model"), modelOptions($("provider").value));
+    choices($<HTMLSelectElement>("model"), modelOptions($<HTMLSelectElement>("provider").value));
     void selectChatModel();
   };
   $("model").onchange = () => void selectChatModel();

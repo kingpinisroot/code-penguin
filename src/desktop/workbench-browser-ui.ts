@@ -1,13 +1,52 @@
+/// <reference lib="es2023.array" />
 import { screenshotReasons } from "./chat-turns.js";
+import type { BrowserActivity, BrowserAgentState } from "../browser/agent.js";
+import type { BrowserPoolState, BrowserSlotSummary } from "../browser/pool.js";
+import type { BrowserBridge, DomQuery, RendererDeps, StatePanelFn } from "./renderer-types.js";
 
-const BROWSER_ACTIONS = { navigate: "Opened", snapshot: "Read page", screenshot: "Browser screenshot", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
-const BROWSER_OUTCOMES = { error: "failed", declined: "declined", cancelled: "stopped" };
+/** The state the panel shows. It starts with an empty page, before the pool has reported its tabs. */
+type BrowserState = Partial<BrowserPoolState> & Pick<BrowserPoolState, "url" | "title" | "loading" | "canGoBack" | "canGoForward">;
 
-export function mountBrowser($, menus, { el, button, request, workbenchState, host, markBrowserPending, overlay }) {
+/** Methods that `invoke` calls. `select` is checked before use: the bridge may lack it. */
+type BrowserMethod = Exclude<keyof BrowserBridge, "onState">;
+
+/** The dock that holds the Browser tab. */
+interface BrowserPanelHost {
+  element: HTMLElement;
+  /** Name of the workbench tab. */
+  tab: string;
+  visible(): boolean;
+  fullscreen(): boolean;
+  reveal(): void;
+}
+
+interface BrowserPanelDeps extends Pick<RendererDeps, "el" | "button" | "request"> {
+  workbenchState: StatePanelFn;
+  host: BrowserPanelHost;
+  /** Marks the tab while a run uses a browser that is out of sight. */
+  markBrowserPending(pending: boolean): void;
+  /** Matches while the workbench is a modal drawer. */
+  overlay: MediaQueryList;
+}
+
+export interface BrowserPanel {
+  hide(): unknown;
+  layout(): unknown;
+  /** Hides the native view while `show` keeps a menu open. */
+  withMenu(show: () => unknown): unknown;
+  runStarted(info?: { available: boolean; reason?: string | null } | null): void;
+  syncChat(sessionId: string | null | undefined): void;
+  syncProject(projectId: string | null): void;
+}
+
+const BROWSER_ACTIONS: Record<BrowserActivity["action"], string> = { navigate: "Opened", snapshot: "Read page", screenshot: "Browser screenshot", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
+const BROWSER_OUTCOMES: Partial<Record<BrowserActivity["outcome"], string>> = { error: "failed", declined: "declined", cancelled: "stopped" };
+
+export function mountBrowser($: DomQuery, menus: readonly (HTMLElement & { open: boolean })[], { el, button, request, workbenchState, host, markBrowserPending, overlay }: BrowserPanelDeps): BrowserPanel {
   const bridge = window.penguinDesktop?.browser;
   const slots = $("browser-slots");
   const viewport = host.element;
-  const url = $("browser-url");
+  const url = $<HTMLInputElement>("browser-url");
   const status = $("browser-status");
   const toolbar = $("browser-toolbar");
   if (!bridge) {
@@ -23,22 +62,22 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     viewport.replaceChildren(panel);
     return { hide() {}, layout() {}, withMenu: (show) => show(), runStarted() {}, syncChat() {}, syncProject() {} };
   }
-  let lastState, currentSessionId, currentProjectId = null;
-  const slotEligible = (slot) => Boolean(slot && (slot.used !== false || slot.agentActive || slot.url || slot.loading));
+  let lastState: BrowserState | undefined, currentSessionId: string | null | undefined, currentProjectId: string | null = null;
+  const slotEligible = (slot: BrowserSlotSummary) => Boolean(slot && (slot.used !== false || slot.agentActive || slot.url || slot.loading));
   // The pool keeps every project's pages. Only this project's tabs, and slots without a project, show here.
-  const inProject = (slot) => !currentProjectId || !slot.projectId || slot.projectId === currentProjectId;
-  const projectSlots = (state) => Array.isArray(state?.slots) ? state.slots.filter(inProject) : [];
-  const chatSlot = (state) => currentSessionId
+  const inProject = (slot: BrowserSlotSummary) => !currentProjectId || !slot.projectId || slot.projectId === currentProjectId;
+  const projectSlots = (state: BrowserState | undefined) => Array.isArray(state?.slots) ? state.slots.filter(inProject) : [];
+  const chatSlot = (state: BrowserState | undefined) => currentSessionId
     ? projectSlots(state).find(slot => slot.sessionId === currentSessionId && slotEligible(slot)) : undefined;
-  const isForeign = (state) => Array.isArray(state?.slots) &&
+  const isForeign = (state: BrowserState) => Array.isArray(state?.slots) &&
     state.slots.some(slot => slot.id === state.activeSlotId && !inProject(slot));
   // The tab to show instead of another project's: this chat's, else this project's latest, else a shared one.
-  const ownSlot = (state) => {
+  const ownSlot = (state: BrowserState) => {
     const eligible = projectSlots(state).filter(slotEligible);
     return chatSlot(state) ?? eligible.findLast(slot => slot.projectId) ?? eligible.at(-1);
   };
-  const isClosable = (slot) => !slot.runId && (slot.kind === "run" || Boolean(slot.sessionId || slot.used || slot.url));
-  function renderSlots(state) {
+  const isClosable = (slot: BrowserSlotSummary) => !slot.runId && (slot.kind === "run" || Boolean(slot.sessionId || slot.used || slot.url));
+  function renderSlots(state: BrowserState) {
     const hadFocus = slots.contains(document.activeElement);
     const tabs = foreignActive && !ownSlot(state) ? [] : projectSlots(state);
     // A single blank browser needs no tab. One with a page keeps it, so it can be closed.
@@ -49,7 +88,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       return;
     }
     // Keep each surviving tab and its keyboard focus across page updates.
-    const previous = new Map([...slots.children].map(item => [item.dataset.slotId, item]));
+    const previous = new Map(([...slots.children] as HTMLElement[]).map((item): [string | undefined, HTMLElement] => [item.dataset.slotId, item]));
     tabs.forEach((slot, index) => {
       let item = previous.get(slot.id);
       previous.delete(slot.id);
@@ -63,13 +102,13 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
         item.append(tab);
       }
       if (slots.children[index] !== item) slots.insertBefore(item, slots.children[index] ?? null);
-      const tab = item.firstElementChild;
+      const tab = item.firstElementChild as HTMLElement;
       const active = slot.active || slot.id === state.activeSlotId;
       const label = slot.label || (slot.kind === "primary" ? "Browser" : "Chat browser");
       tab.classList.toggle("active", active);
       tab.ariaSelected = String(active);
       tab.tabIndex = active ? 0 : -1;
-      if (tab.title !== label) tab.lastElementChild.textContent = tab.title = label;
+      if (tab.title !== label) tab.lastElementChild!.textContent = tab.title = label;
       const dot = tab.querySelector(".browser-slot-dot");
       if (slot.runId && !dot) {
         tab.prepend(el("span", undefined, "browser-slot-dot"));
@@ -86,25 +125,25 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       } else if (!closable) tab.nextElementSibling?.remove();
     });
     for (const item of previous.values()) item.remove();
-    const selected = slots.querySelector(".active");
+    const selected = slots.querySelector<HTMLElement>(".active");
     if (hadFocus && !slots.contains(document.activeElement)) selected?.focus();
     if (state.activeSlotId !== lastState?.activeSlotId) selected?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
   // Move focus only. Activating a different tab can close an unused idle session.
   slots.onkeydown = (event) => {
-    const tabs = [...slots.querySelectorAll(".browser-slot")];
-    const index = tabs.indexOf(event.target);
+    const tabs = [...slots.querySelectorAll<HTMLElement>(".browser-slot")];
+    const index = tabs.indexOf(event.target as HTMLElement);
     if (index < 0) return;
     const count = tabs.length;
-    const next = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 }[event.key];
+    const next = ({ ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 } as Partial<Record<string, number>>)[event.key];
     if (next === undefined) return;
     event.preventDefault();
     tabs[next].focus();
   };
   // Agent control. Every string shown here comes from page content or the
   // model, so it is set as text only.
-  let agentRun = null;
-  function renderAgent(agent, state, wasForeign = false) {
+  let agentRun: string | null = null;
+  function renderAgent(agent: BrowserAgentState | null, state: BrowserState, wasForeign = false) {
     const box = $("browser-agent");
     if (foreignActive) {
       // Keep the known run, so returning to its project does not reveal the workbench again.
@@ -118,11 +157,11 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       agentRun = null;
       return;
     }
-    const activeSlot = Array.isArray(state.slots) && state.slots.find(slot => slot.active || slot.id === state.activeSlotId);
+    const activeSlot = (Array.isArray(state.slots) && state.slots.find(slot => slot.active || slot.id === state.activeSlotId)) as BrowserSlotSummary | undefined;
     const currentChat = !activeSlot?.sessionId || activeSlot.sessionId === currentSessionId;
     if (agent.runId !== agentRun) {
       agentRun = agent.runId;
-      $("browser-agent-log").open = true;
+      $<HTMLDetailsElement>("browser-agent-log").open = true;
       $("browser-run-note").hidden = true;
       // Opening the modal drawer would interrupt typing in the current chat.
       markBrowserPending(currentChat && overlay.matches && !host.visible());
@@ -139,27 +178,27 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       const item = document.createElement("li");
       item.dataset.outcome = entry.outcome;
       item.textContent = [BROWSER_ACTIONS[entry.action] ?? entry.action, entry.detail, BROWSER_OUTCOMES[entry.outcome],
-        entry.action === "screenshot" ? screenshotReasons[entry.code] : entry.code].filter(Boolean).join(" · ");
+        entry.action === "screenshot" ? screenshotReasons[entry.code!] : entry.code].filter(Boolean).join(" · ");
       item.title = item.textContent;
       return item;
     }));
-    const stop = $("browser-agent-stop");
+    const stop = $<HTMLButtonElement>("browser-agent-stop");
     stop.disabled = false;
     stop.onclick = async () => {
       stop.disabled = true;
       try { await request("/api/stop", "POST", { id: agent.runId }); }
-      catch (error) { stop.disabled = false; report(error.message); }
+      catch (error) { stop.disabled = false; report((error as Error).message); }
     };
   }
 
   let showing = false, visibilityGeneration = 0;
   // Another project's slot is active in the pool: its view stays hidden behind an empty browser.
-  let foreignActive = false, restoring, known = false;
+  let foreignActive = false, restoring: string | undefined, known = false;
   let nativeMenus = 0;
   let frame = 0;
   let currentUrl = "";
-  let emptyPanel;
-  function syncEmptyState(state) {
+  let emptyPanel: HTMLElement | null | undefined;
+  function syncEmptyState(state: BrowserState) {
     if (!state?.url && !state?.loading && !state?.error) {
       if (!emptyPanel?.isConnected || emptyPanel.dataset.state !== "empty") {
         emptyPanel = workbenchState("empty", "Start browsing",
@@ -183,13 +222,13 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
   }
   update({ url: "", title: "", canGoBack: false, canGoForward: false, loading: false });
   known = false;
-  function report(message) {
+  function report(message: string) {
     status.textContent = message;
     status.title = message;
     status.classList.add("wb-error");
     status.dataset.state = "error";
   }
-  function update(state) {
+  function update(state: BrowserState) {
     known = true;
     const wasForeign = foreignActive;
     foreignActive = isForeign(state);
@@ -207,15 +246,15 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     lastState = current;
     if (foreignActive) selectOwn(state);
     // Keep an explicit tab choice until this chat gains a browser or changes runs.
-    else if (match && match.id !== state.activeSlotId && bridge.select &&
+    else if (match && match.id !== state.activeSlotId && (bridge as Partial<BrowserBridge>).select &&
         (!prevMatch || prevMatch.id !== match.id || (Boolean(match.runId) && prevMatch.runId !== match.runId))) {
       void invoke("select", match.id);
     }
     if (document.activeElement !== url && (state.url !== currentUrl || state.loading)) url.value = state.url;
     currentUrl = state.url;
-    $("browser-back").disabled = !state.canGoBack;
-    $("browser-forward").disabled = !state.canGoForward;
-    $("browser-reload").disabled = !state.url;
+    $<HTMLButtonElement>("browser-back").disabled = !state.canGoBack;
+    $<HTMLButtonElement>("browser-forward").disabled = !state.canGoForward;
+    $<HTMLButtonElement>("browser-reload").disabled = !state.url;
     toolbar.ariaBusy = String(state.loading);
     status.classList.remove("wb-error");
     status.dataset.state = state.loading ? "loading" : !state.url ? "empty" : "ready";
@@ -228,29 +267,29 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
     renderAgent(state.agent ?? null, state, wasForeign);
     if (foreignActive !== wasForeign) layout();
   }
-  function selectOwn(state) {
-    const own = bridge.select && ownSlot(state);
+  function selectOwn(state: BrowserState) {
+    const own = (bridge as Partial<BrowserBridge>).select && ownSlot(state);
     if (!own || restoring === own.id) return;
     restoring = own.id;
     void invoke("select", own.id);
   }
 
-  async function invoke(method, ...args) {
+  async function invoke<M extends BrowserMethod>(method: M, ...args: Parameters<BrowserBridge[M]>) {
     const generation = visibilityGeneration;
     const stale = () => generation !== visibilityGeneration && ["show", "hide", "getState", "setBounds"].includes(method);
     try {
-      const result = await bridge[method](...args);
+      const result = await (bridge![method] as (...args: Parameters<BrowserBridge[M]>) => Promise<BrowserPoolState | void>)(...args);
       if (stale()) return false;
       if (result) update(result);
       return true;
     } catch (error) {
       if (stale()) return false;
       if (method === "show") showing = false;
-      report(error.message.split("Error: ").at(-1));
+      report((error as Error).message.split("Error: ").at(-1)!);
       return false;
     }
   }
-  for (const action of ["back", "forward", "reload"]) {
+  for (const action of ["back", "forward", "reload"] as const) {
     $(`browser-${action}`).onclick = () => void invoke(action);
   }
   toolbar.onsubmit = (event) => {
@@ -322,17 +361,17 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
   });
   new ResizeObserver(layout).observe(viewport);
   const observer = new MutationObserver(layout);
-  observer.observe($("toasts"), { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
-  for (let node = viewport; node; node = node.parentElement) {
+  observer.observe($<HTMLElement>("toasts"), { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
+  for (let node: HTMLElement | null = viewport; node; node = node.parentElement) {
     observer.observe(node, { attributes: true, attributeFilter: ["hidden", "inert", "class", "style"] });
     node.addEventListener("scroll", layout, { passive: true });
   }
   for (const node of [...menus, $("dialog"), $("onboarding"), $("onboarding-checklist"), $("approval-inbox"), $("quick-dialog"), $("command-palette"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
     if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
   }
-  if ($("composer")?.parentElement) observer.observe($("composer").parentElement, { subtree: true, childList: true });
-  observer.observe($("scroll"), { subtree: true, attributes: true, attributeFilter: ["open"] });
-  observer.observe($("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
+  if ($("composer")?.parentElement) observer.observe($("composer").parentElement!, { subtree: true, childList: true });
+  observer.observe($<HTMLElement>("scroll"), { subtree: true, attributes: true, attributeFilter: ["open"] });
+  observer.observe($<HTMLElement>("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
   $("run-cockpit").addEventListener("toggle", layout);
   $("workbench-tabs").addEventListener("toggle", layout);
   document.addEventListener("visibilitychange", layout);
@@ -353,7 +392,7 @@ export function mountBrowser($, menus, { el, button, request, workbenchState, ho
       const changed = sessionId !== currentSessionId;
       currentSessionId = sessionId;
       if (changed) markBrowserPending(false);
-      if (!changed || !sessionId || !bridge.select || !Array.isArray(lastState?.slots)) return;
+      if (!changed || !sessionId || !(bridge as Partial<BrowserBridge>).select || !Array.isArray(lastState?.slots)) return;
       const match = chatSlot(lastState);
       if (match && match.id !== lastState.activeSlotId) void invoke("select", match.id);
     },

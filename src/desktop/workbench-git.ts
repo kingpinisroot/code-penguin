@@ -1,7 +1,55 @@
 import { keymap, matchesKey, shortcut, ariaShortcut } from "./commands.js";
 import { sourceLink } from "./chat-activity.js";
+import type { gitCommit, gitPullRequest, gitPush } from "./git-write.js";
+import type { ApiError, GitStatusEntry, RendererDeps } from "./renderer-types.js";
 
-export function gitControls({ $, el, button, request, modal, field, projectId, current, refresh, list }) {
+type GitWriteOperation = "stage" | "unstage" | "commit" | "push" | "pull-request";
+type PushPreview = Awaited<ReturnType<typeof gitPush>>["preview"];
+type PullRequestPreview = Awaited<ReturnType<typeof gitPullRequest>>["preview"];
+
+/** Body of a Git write. Each operation reads its own fields. */
+interface GitWriteInput {
+  paths?: string[];
+  message?: string;
+  confirm?: boolean;
+  /** HEAD as the confirmed preview showed it. */
+  sha?: string;
+  title?: string;
+  body?: string;
+  base?: string;
+}
+
+/** The fields of all Git write responses. The one that is present tells what happened. */
+interface GitWriteResult {
+  projectId: string;
+  commit?: Awaited<ReturnType<typeof gitCommit>>["commit"];
+  pushed?: boolean;
+  /** Belongs to a push or a pull request, depending on the operation. */
+  preview?: PushPreview | PullRequestPreview;
+  // Pull requests
+  created?: boolean;
+  existing?: boolean;
+  via?: "gh" | "browser";
+  url?: string;
+}
+
+interface GitControlsDeps extends Pick<RendererDeps, "$" | "el" | "button" | "request" | "modal" | "field"> {
+  projectId: string;
+  /** False once another project replaced these controls. */
+  current(): boolean;
+  refresh(): void;
+  /** Scrolling container of the changed files. */
+  list: HTMLElement;
+}
+
+export interface GitControls {
+  box: HTMLElement;
+  /** `null` hides the controls outside a repository. */
+  status(files: GitStatusEntry[] | null): void;
+  indexButton(files: GitStatusEntry[], unstage: boolean, all?: boolean): HTMLButtonElement;
+}
+
+export function gitControls({ $, el, button, request, modal, field, projectId, current, refresh, list }: GitControlsDeps): GitControls {
   const box = el("div", undefined, "wb-git");
   const message = el("textarea");
   message.placeholder = "Commit message";
@@ -25,7 +73,7 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
     message.disabled = busy || !staged;
     commit.disabled = message.disabled || !message.value.trim();
     push.disabled = pr.disabled = busy;
-    for (const control of list.querySelectorAll(".wb-git-index")) control.disabled = busy;
+    for (const control of list.querySelectorAll<HTMLButtonElement>(".wb-git-index")) control.disabled = busy;
   }
   message.oninput = () => { commit.disabled = message.disabled || !message.value.trim(); };
   message.onkeydown = event => {
@@ -36,7 +84,7 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
     }
   };
 
-  function indexButton(files, unstage, all = false) {
+  function indexButton(files: GitStatusEntry[], unstage: boolean, all = false) {
     const label = unstage ? "Unstage" : "Stage";
     const control = button(label + (all ? " all" : ""), () => {
       const paths = files.flatMap(file => file.origPath && (unstage ? file.index : file.worktree) === "R"
@@ -48,7 +96,7 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
     return control;
   }
 
-  function status(files) {
+  function status(files: GitStatusEntry[] | null) {
     box.hidden = !files;
     bulk.replaceChildren();
     const added = files?.filter(file => file.staged) ?? [];
@@ -60,7 +108,7 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
   }
   status(null);
 
-  function previewPush(data) {
+  function previewPush(data: PushPreview) {
     const fields = [el("strong", `${data.branch} → ${data.remote}/${data.remoteBranch}`),
       el("p", data.url, "muted")];
     if (data.setsUpstream) fields.push(el("p", "This push sets the upstream for this branch."));
@@ -72,7 +120,7 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
     modal("Push changes?", "Push", () => { void write("push", { confirm: true, sha: data.sha }); }, fields);
   }
 
-  function previewRequest(data) {
+  function previewRequest(data: PullRequestPreview) {
     if (data.needsPush) {
       modal("Push before opening a pull request", "Push…", () => { void write("push"); },
         [el("p", `Push ${data.head} first, then reopen Pull request.`)]);
@@ -88,7 +136,7 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
       : "GitHub CLI (gh) will create this pull request.");
   }
 
-  async function write(operation, input = {}) {
+  async function write(operation: GitWriteOperation, input: GitWriteInput = {}) {
     if (busy || !current()) return;
     busy = true;
     sync();
@@ -96,10 +144,10 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
     feedback.textContent = "Working…";
     try {
       const paths = input.paths;
-      let result;
+      let result!: GitWriteResult;
       // The write API accepts at most 500 paths per request.
       for (let offset = 0; offset < (paths?.length ?? 1); offset += 500) {
-        result = await request("/api/git/" + operation, "POST", { projectId,
+        result = await request<GitWriteResult>("/api/git/" + operation, "POST", { projectId,
           ...(paths ? { paths: paths.slice(offset, offset + 500) } : input) });
         if (!current() || result.projectId !== projectId) return;
       }
@@ -118,10 +166,10 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
           link.click();
         }
       } else if ("pushed" in result) {
-        feedback.textContent = result.pushed ? "Pushed to " + result.preview.remote : "Already up to date";
+        feedback.textContent = result.pushed ? "Pushed to " + (result.preview as PushPreview).remote : "Already up to date";
       } else if (result.preview) {
-        if (operation === "push") previewPush(result.preview);
-        else previewRequest(result.preview);
+        if (operation === "push") previewPush(result.preview as PushPreview);
+        else previewRequest(result.preview as PullRequestPreview);
         return;
       }
       if (paths || result.commit) status([]);
@@ -129,17 +177,17 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
     } catch (error) {
       if (!current()) return;
       feedback.classList.add("wb-git-error");
-      feedback.textContent = error.message;
-      if (error.code === "not_trusted") {
+      feedback.textContent = (error as ApiError).message;
+      if ((error as ApiError).code === "not_trusted") {
         feedback.textContent = "Trust this project before making Git changes. ";
         feedback.append(button("Review trust", () => $("project-trust").click(), "wb-action"));
       }
-      if (error.details?.output) {
+      if ((error as ApiError).details?.output) {
         const details = el("details");
-        details.append(el("summary", "Command output"), el("pre", error.details.output));
+        details.append(el("summary", "Command output"), el("pre", (error as ApiError).details!.output as string));
         feedback.append(details);
       }
-      if (input.paths?.length > 500) refresh();
+      if (input.paths?.length! > 500) refresh();
     } finally {
       busy = false;
       if (current()) {

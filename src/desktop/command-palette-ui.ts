@@ -1,4 +1,115 @@
-export function mountCommandPalette(deps) {
+import type { PendingApproval, RunSummary } from "./run-registry.js";
+import type { SearchGroup, SearchItem, SearchKind } from "./search.js";
+
+type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
+type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
+type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
+type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal) => Promise<T>;
+type Notify = (message: string, severity?: "error" | "warning" | "info" | "success") => void;
+
+interface PaletteProject { id: string; name: string; workspace?: string; active?: boolean }
+interface PaletteSession { id: string; title?: string; archived?: boolean; tags?: string[] }
+
+/** One row. `kind` decides which of the optional target fields are set. */
+interface PaletteItem {
+  id: string;
+  label: string;
+  kind?: string;
+  sublabel?: string;
+  symbol?: string | null;
+  snippet?: string;
+  /** Mode rows switch the query prefix instead of running. */
+  prefix?: string;
+  chatId?: string;
+  eventIndex?: number;
+  filePath?: string;
+  command?: string;
+  settingsSection?: string;
+  anchor?: string | null;
+  view?: string;
+  integrationId?: string;
+  status?: string;
+  statusLabel?: string;
+  reason?: string | null;
+  reasonLabel?: string;
+  run?: () => unknown;
+}
+type PaletteGroup = [heading: string, rows: PaletteItem[]];
+interface PaletteOption { node: HTMLElement; item: PaletteItem }
+
+type RecentTarget = "filePath" | "settingsSection" | "anchor" | "view" | "integrationId" |
+  "status" | "statusLabel" | "reason" | "reasonLabel" | "command";
+/** What a chosen row leaves in local storage. */
+interface RecentRecord extends Partial<Record<RecentTarget | "sublabel" | "symbol" | "kind", string>> { id: string; label: string }
+/** A stored recent as read back. Local storage is not trusted, so every field is checked before use. */
+type RecentEntry = { [Key in keyof RecentRecord | "chatId"]?: unknown };
+
+interface LayoutAction { id: string; label: string; symbol: string; available: () => boolean; run: () => void }
+interface SearchResponse { groups: SearchGroup[]; truncated?: boolean }
+type RunTarget = Partial<Pick<PendingApproval, "id" | "runId" | "sessionId" | "projectId">> & { approvalId?: string };
+
+interface CommandPaletteDeps {
+  $: ById;
+  el: CreateElement;
+  button: CreateButton;
+  icon: (name: string) => SVGSVGElement;
+  state: {
+    boot?: { projects: PaletteProject[]; native?: boolean } | null;
+    sessions: PaletteSession[];
+    view: string;
+  };
+  request: SendRequest;
+  notice: Notify;
+  displayText: (value: unknown) => string;
+  matchesKey: (event: KeyboardEvent, key: string) => boolean;
+  ariaShortcut: (key: string) => string;
+  activeProject: () => PaletteProject | undefined;
+  changeProject: (path: string, method: string, data: unknown) => Promise<unknown>;
+  navigationLocked: () => boolean;
+  manageTrust: () => Promise<void>;
+  sessionInProject: (project: PaletteProject | undefined) => PaletteSession | null;
+  sessionStatus: (session: PaletteSession) => string;
+  cleanPaletteRecents: (key: string, sessions: PaletteSession[]) => (RecentEntry | null)[];
+  recentItems: (key: string) => (RecentEntry | null)[];
+  saveRecent: (key: string, items: (RecentEntry | null)[]) => void;
+  routeChatId: RegExp;
+  routeSection: RegExp;
+  routeAnchor: RegExp;
+  safeRouteFilePath: (value: unknown) => string | null;
+  insertComposerCommand: (name: string) => void;
+  show: (view: string, options?: { push?: boolean; cancelRestore?: boolean }) => void;
+  selectSettings: (section: string, anchor?: string | null) => void;
+  integrationStatusLabel: (status: string) => string;
+  integrationReasonLabel: (reason: string) => string;
+  openIntegration: (view: string, integrationId: string) => void;
+  newChat: (create?: boolean) => Promise<unknown>;
+  openSession: (id: string, eventIndex?: number, options?: { findQuery?: string }) => Promise<unknown>;
+  hideSessionPreview: () => void;
+  layoutActions: LayoutAction[];
+  runTitle: (run: PendingApproval | RunSummary) => string;
+  runPhase: (run: RunSummary) => string;
+  focusRun: (target: RunTarget) => Promise<unknown>;
+  highlightMatch: (value: string, query: string) => HTMLElement;
+  rankedMatches: (items: PaletteItem[], query: string, labels: (item: PaletteItem) => (string | undefined)[]) => PaletteItem[];
+  showShortcuts: () => void;
+  paletteCommands: () => PaletteItem[];
+  paletteHit: (kind: SearchKind, item: SearchItem, commands: PaletteItem[]) => PaletteItem | null;
+  readonly sessionsLoaded: boolean;
+  readonly inboxItems: PendingApproval[];
+  readonly runSummaries: RunSummary[];
+  readonly threads: { picker: () => unknown; manage: (id: string) => unknown };
+  readonly workbench: {
+    reveal: (name: string) => void;
+    openFile: (path: string, secondary?: boolean) => unknown;
+    dismissOverlay: () => void;
+    exitBrowserFullscreen: () => void;
+    route: { filePath?: string | null };
+    activity: { dismissOverlay: () => void };
+  };
+  refreshCommandPalette: () => void;
+}
+
+export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string) => void {
   const {
     $, el, button, icon, state, request, notice, displayText, matchesKey, ariaShortcut,
     activeProject, changeProject, navigationLocked, manageTrust, sessionInProject, sessionStatus,
@@ -7,33 +118,33 @@ export function mountCommandPalette(deps) {
     newChat, openSession, hideSessionPreview, layoutActions, runTitle, runPhase, focusRun,
     highlightMatch, rankedMatches, showShortcuts, paletteCommands, paletteHit,
   } = deps;
-  const dialog = $("command-palette");
-  const input = $("command-query");
+  const dialog = $<HTMLDialogElement>("command-palette");
+  const input = $<HTMLInputElement>("command-query");
   const results = $("command-results");
   const empty = $("command-empty");
   const status = $("command-status");
-  const modes = [...$("command-modes").children];
+  const modes = [...$("command-modes").children] as HTMLButtonElement[];
   const storageKey = () => "penguin-palette:" + activeProject()?.id;
-  let timer, controller, selected, options = [];
+  let timer: ReturnType<typeof setTimeout> | undefined, controller: AbortController | undefined, selected: number, options: PaletteOption[] = [];
   function cancel() {
     clearTimeout(timer);
     controller?.abort();
   }
-  function recentRecord(item) {
+  function recentRecord(item: PaletteItem): RecentRecord {
     if (item.kind === "chat" || (typeof item.id === "string" && item.id.startsWith("chat:"))) {
       return { id: item.id, label: item.label };
     }
-    const record = { id: item.id, label: item.label, sublabel: item.sublabel ?? "", symbol: item.symbol ?? "", kind: item.kind ?? "" };
+    const record: RecentRecord = { id: item.id, label: item.label, sublabel: item.sublabel ?? "", symbol: item.symbol ?? "", kind: item.kind ?? "" };
     for (const key of ["filePath", "settingsSection", "anchor", "view", "integrationId",
-      "status", "statusLabel", "reason", "reasonLabel", "command"]) {
+      "status", "statusLabel", "reason", "reasonLabel", "command"] as const) {
       if (typeof item[key] === "string" && item[key]) record[key] = item[key];
     }
     return record;
   }
-  function storedRecents() {
+  function storedRecents(): (RecentEntry | null)[] {
     return deps.sessionsLoaded ? cleanPaletteRecents(storageKey(), state.sessions) : recentItems(storageKey());
   }
-  function recentPaletteItem(entry) {
+  function recentPaletteItem(entry: RecentEntry | null): PaletteItem | null {
     if (!entry || typeof entry.id !== "string" || typeof entry.label !== "string" || !entry.label) return null;
     const id = entry.id;
     const label = displayText(entry.label);
@@ -58,7 +169,7 @@ export function mountCommandPalette(deps) {
     if (entry.kind === "settings" || id.startsWith("action:settings:")) {
       const parsed = typeof entry.settingsSection === "string" ? [entry.settingsSection, entry.anchor ?? ""]
         : id.slice("action:settings:".length).split(":");
-      const [section, anchor] = parsed;
+      const [section, anchor] = parsed as [string, unknown];
       if (!routeSection.test(section ?? "")) return null;
       const safeAnchor = typeof anchor === "string" && routeAnchor.test(anchor) ? anchor : null;
       return { id: "action:settings:" + section + (safeAnchor ? ":" + safeAnchor : ""), kind: "settings",
@@ -68,21 +179,21 @@ export function mountCommandPalette(deps) {
           selectSettings(section, safeAnchor);
         } };
     }
-    if (id.startsWith("integration:") && ["mcp", "skills", "hooks", "plugins"].includes(entry.view)
+    if (id.startsWith("integration:") && ["mcp", "skills", "hooks", "plugins"].includes(entry.view as string)
         && typeof entry.integrationId === "string" && entry.integrationId) {
       const statusKey = typeof entry.status === "string" ? entry.status : "";
       const reasonKey = typeof entry.reason === "string" ? entry.reason : "";
-      return { id, kind: "integration", view: entry.view, integrationId: entry.integrationId,
+      return { id, kind: "integration", view: entry.view as string, integrationId: entry.integrationId,
         status: statusKey, statusLabel: integrationStatusLabel(statusKey), reason: reasonKey || null,
         reasonLabel: integrationReasonLabel(reasonKey), label, sublabel,
-        symbol: symbol ?? (entry.view === "plugins" ? "plugin" : entry.view === "hooks" ? "hook" : entry.view),
-        run: () => openIntegration(entry.view, entry.integrationId) };
+        symbol: symbol ?? (entry.view === "plugins" ? "plugin" : entry.view === "hooks" ? "hook" : entry.view as string),
+        run: () => openIntegration(entry.view as string, entry.integrationId as string) };
     }
     if (id.startsWith("action:")) {
       const action = id.slice("action:".length);
       if (action === "new") {
         return { id, kind: "view", label, sublabel, symbol: symbol ?? "new-chat",
-          run: () => { if (!$("new").disabled) void newChat(true); } };
+          run: () => { if (!$<HTMLButtonElement>("new").disabled) void newChat(true); } };
       }
       if (action === "browse") {
         return { id, kind: "view", label, sublabel, symbol: symbol ?? "archive", run: deps.threads.picker };
@@ -96,7 +207,7 @@ export function mountCommandPalette(deps) {
           run: () => deps.workbench.reveal(name) };
       }
       if (routeSection.test(action) && $(action)?.matches("main > .view")) {
-        if (document.querySelector('[data-view="' + action + '"]')?.disabled) return null;
+        if (document.querySelector<HTMLButtonElement>('[data-view="' + action + '"]')?.disabled) return null;
         return { id, kind: "view", view: action, label, sublabel, symbol: symbol ?? "right",
           run: () => show(action) };
       }
@@ -104,19 +215,19 @@ export function mountCommandPalette(deps) {
     return null;
   }
   function projects() {
-    const rows = (state.boot?.projects ?? []).filter(project => project.active || (state.boot.native && !navigationLocked())).map(project => ({
+    const rows: PaletteItem[] = (state.boot?.projects ?? []).filter(project => project.active || (state.boot!.native && !navigationLocked())).map(project => ({
       id: "project:" + project.id, kind: "project", label: displayText(project.name), symbol: "folder",
       sublabel: project.active ? "Current project" : displayText(project.workspace),
       run: () => {
         if (project.active) return show("chat");
-        void changeProject("/api/projects/active", "PUT", { id: project.id }).catch(error => notice(error.message));
+        void changeProject("/api/projects/active", "PUT", { id: project.id }).catch((error: Error) => notice(error.message));
       },
     }));
-    if (!$("add-project").disabled) rows.push({ id: "action:add-project", label: "New project…", symbol: "folder", run: () => $("add-project").click() });
+    if (!$<HTMLButtonElement>("add-project").disabled) rows.push({ id: "action:add-project", label: "New project…", symbol: "folder", run: () => $("add-project").click() });
     if (activeProject()) rows.push({ id: "action:trust", label: "Review project trust", symbol: "shield", run: manageTrust });
     return rows;
   }
-  function liveActions() {
+  function liveActions(): PaletteItem[] {
     return [
       ...deps.inboxItems.map(item => ({ id: "approval:" + item.id, label: "Approval · " + displayText(item.tool),
         sublabel: runTitle(item), symbol: "shield", run: () => focusRun({ ...item, approvalId: item.id }) })),
@@ -132,7 +243,7 @@ export function mountCommandPalette(deps) {
   function context() {
     const scope = $("command-scope");
     scope.replaceChildren();
-    function segment(label, prefix) {
+    function segment(label: string | null, prefix: string) {
       if (!label) return;
       if (scope.childElementCount) scope.append("›");
       scope.append(button(label, () => setQuery(prefix), "quiet-button"));
@@ -144,7 +255,7 @@ export function mountCommandPalette(deps) {
     segment($("breadcrumb-stage").textContent, ">Workbench");
     segment(displayText(deps.workbench.route.filePath), "@");
   }
-  async function copyLink(item) {
+  async function copyLink(item: PaletteItem) {
     const id = item.id;
     const params = new URLSearchParams();
     const noLink = () => { status.textContent = "No link for this item."; };
@@ -190,7 +301,7 @@ export function mountCommandPalette(deps) {
       status.textContent = "Link copied.";
     } catch { status.textContent = "Could not copy the link."; }
   }
-  function choose(item, secondary = false) {
+  function choose(item: PaletteItem | undefined, secondary = false) {
     if (!item) return;
     if (item.prefix) return setQuery(item.prefix);
     const id = item.kind === "message" ? "chat:" + item.chatId : item.id;
@@ -201,12 +312,12 @@ export function mountCommandPalette(deps) {
     dialog.close();
     if (secondary && id.startsWith("chat:")) return deps.threads.manage(id.slice(5));
     if (secondary && id.startsWith("file:")) return deps.workbench.openFile(id.slice(5), true);
-    if (item.kind === "message") void openSession(item.chatId, item.eventIndex, { findQuery: input.value.trim() });
+    if (item.kind === "message") void openSession(item.chatId!, item.eventIndex, { findQuery: input.value.trim() });
     else if (item.run) item.run();
     else if (id.startsWith("file:")) deps.workbench.openFile(id.slice(5));
     else if (id.startsWith("chat:")) void openSession(id.slice(5));
   }
-  function select(index) {
+  function select(index: number) {
     if (!options.length) return;
     if (options[selected]) options[selected].node.ariaSelected = "false";
     selected = (index + options.length) % options.length;
@@ -215,13 +326,13 @@ export function mountCommandPalette(deps) {
     input.setAttribute("aria-activedescendant", node.id);
     node.scrollIntoView({ block: "nearest" });
   }
-  function render(groups, query, message, preserve = false) {
+  function render(groups: PaletteGroup[], query: string, message?: string, preserve = false) {
     const previous = preserve && options[selected]?.item.id;
     input.removeAttribute("aria-activedescendant");
     results.replaceChildren();
     options = [];
     selected = -1;
-    const seen = new Set();
+    const seen = new Set<string>();
     for (const [heading, rows] of groups) {
       const group = el("div");
       group.role = "group";
@@ -268,32 +379,32 @@ export function mountCommandPalette(deps) {
   }
   function update() {
     cancel();
-    const prefix = modes.find(mode => input.value.startsWith(mode.dataset.prefix))?.dataset.prefix ?? "";
+    const prefix = modes.find(mode => input.value.startsWith(mode.dataset.prefix!))?.dataset.prefix ?? "";
     const query = input.value.slice(prefix.length).trim().toLowerCase();
     for (const mode of modes) mode.ariaPressed = String(prefix === mode.dataset.prefix);
-    const rank = rows => rankedMatches(rows, query, item => [item.label, item.sublabel]);
-    const groups = [];
+    const rank = (rows: PaletteItem[]) => rankedMatches(rows, query, item => [item.label, item.sublabel]);
+    const groups: PaletteGroup[] = [];
     if (prefix === "~" || prefix === "!") {
       results.ariaBusy = "false";
       return render([[prefix === "~" ? "Projects" : "Runs and approvals", rank(prefix === "~" ? projects() : liveActions())]], query);
     }
     if (prefix === "?") {
-      const help = modes.filter(mode => mode.dataset.prefix !== "?").map(mode => ({
-        id: mode.dataset.prefix, prefix: mode.dataset.prefix, label: mode.textContent.trim(), symbol: "search" }));
+      const help: PaletteItem[] = modes.filter(mode => mode.dataset.prefix !== "?").map(mode => ({
+        id: mode.dataset.prefix!, prefix: mode.dataset.prefix, label: mode.textContent.trim(), symbol: "search" }));
       help.push({ id: "action:keys", label: "Keyboard shortcuts", symbol: "right", run: showShortcuts });
       results.ariaBusy = "false";
       return render([["Choose a mode or type its prefix", rank(help)]], query);
     }
     const commands = paletteCommands();
-    const chats = state.sessions.filter(item => !item.archived).map(item => {
+    const chats: PaletteItem[] = state.sessions.filter(item => !item.archived).map(item => {
       const status = sessionStatus(item);
       return { id: "chat:" + item.id, kind: "chat", chatId: item.id, label: displayText(item.title || "New chat"),
         symbol: "chat", sublabel: displayText(item.tags?.join(" · ")), status,
-        statusLabel: { running: "Running", approval: "Approval", unread: "Unread", error: "Failed", done: "Completed" }[status] };
+        statusLabel: ({ running: "Running", approval: "Approval", unread: "Unread", error: "Failed", done: "Completed" } as Record<string, string | undefined>)[status] };
     });
     if (!prefix && !query) {
-      const available = new Map([...commands, ...chats, ...projects(), ...liveActions()].map(item => [item.id, item]));
-      const recent = storedRecents().map(entry => available.get(entry?.id) ?? recentPaletteItem(entry)).filter(Boolean);
+      const available = new Map<unknown, PaletteItem>([...commands, ...chats, ...projects(), ...liveActions()].map((item): [string, PaletteItem] => [item.id, item]));
+      const recent = storedRecents().map(entry => available.get(entry?.id) ?? recentPaletteItem(entry)).filter(Boolean) as PaletteItem[];
       groups.push(["Recent", recent]);
     }
     const actions = rank(commands);
@@ -302,7 +413,7 @@ export function mountCommandPalette(deps) {
     if (!prefix || prefix === ">") groups.push(["Commands", prefix ? actions : actions.slice(0, 6)]);
     if (!prefix || prefix === "#") groups.push(["Chats", rank(chats).slice(0, prefix ? 40 : 6)]);
     const projectId = activeProject()?.id;
-    const kinds = { "@": "files", "#": "threads", ">": "commands", "/": "commands,integrations", ":": "settings" };
+    const kinds: Record<string, string> = { "@": "files", "#": "threads", ">": "commands", "/": "commands,integrations", ":": "settings" };
     const load = projectId && (query || (prefix && prefix !== "@"));
     render(groups, query, load ? "Searching…" : prefix === "@" ? "Type a file name or path." : "");
     results.ariaBusy = String(Boolean(load));
@@ -310,9 +421,9 @@ export function mountCommandPalette(deps) {
     controller = new AbortController();
     const { signal } = controller;
     timer = setTimeout(async () => {
-      const params = new URLSearchParams({ q: query, projectId, limit: prefix ? 40 : 10 });
+      const params = new URLSearchParams({ q: query, projectId, limit: prefix ? 40 : 10 } as unknown as Record<string, string>);
       if (prefix) params.set("kinds", kinds[prefix]);
-      const search = () => request("/api/search?" + params, "GET", undefined, false, signal);
+      const search = () => request<SearchResponse>("/api/search?" + params, "GET", undefined, false, signal);
       try {
         const data = await search();
         if (signal.aborted || projectId !== activeProject()?.id) return;
@@ -320,7 +431,7 @@ export function mountCommandPalette(deps) {
         for (const group of data.groups) {
           const heading = prefix === "/" ? "Skills and commands" : headings[group.kind];
           if (!heading || group.error || (group.kind === "messages" && query.length < 3)) continue;
-          let items = group.items.map(item => paletteHit(group.kind, item, commands)).filter(Boolean);
+          let items = group.items.map(item => paletteHit(group.kind, item, commands)).filter(Boolean) as PaletteItem[];
           if (prefix === "/" && group.kind === "integrations") items = items.filter(item => item.view === "skills");
           // The file index matches whole terms. For abbreviations, ask for a
           // bounded set of candidates, then require the letters in order.
@@ -329,7 +440,7 @@ export function mountCommandPalette(deps) {
             const broad = await search();
             if (signal.aborted || projectId !== activeProject()?.id) return;
             const files = broad.groups.find(entry => entry.kind === "files")?.items ?? [];
-            items = rankedMatches(files.map(item => paletteHit("files", item, commands)).filter(Boolean),
+            items = rankedMatches(files.map(item => paletteHit("files", item, commands)).filter(Boolean) as PaletteItem[],
               query, item => [item.label, item.id.slice(5)]);
           }
           const existing = groups.find(([name]) => name === heading);
@@ -348,7 +459,7 @@ export function mountCommandPalette(deps) {
       }
     }, 120);
   }
-  function setQuery(value) {
+  function setQuery(value: string) {
     input.value = value;
     input.focus();
     update();
@@ -356,7 +467,7 @@ export function mountCommandPalette(deps) {
   input.oninput = update;
   input.onkeydown = event => {
     if (event.isComposing || event.keyCode === 229) return;
-    const next = { ArrowDown: selected + 1, ArrowUp: selected - 1 }[event.key];
+    const next = ({ ArrowDown: selected + 1, ArrowUp: selected - 1 } as Record<string, number | undefined>)[event.key];
     if (next !== undefined) { event.preventDefault(); select(next); }
     if (event.key === "Enter") {
       event.preventDefault();
@@ -388,19 +499,19 @@ export function mountCommandPalette(deps) {
   };
   dialog.onclose = () => { if (!dialog.open) { cancel(); results.ariaBusy = "false"; } };
   for (const mode of modes) mode.onclick = () => {
-    const value = input.value.slice(modes.some(item => input.value.startsWith(item.dataset.prefix)) ? 1 : 0);
-    setQuery((mode.ariaPressed === "true" ? "" : mode.dataset.prefix) + value);
+    const value = input.value.slice(modes.some(item => input.value.startsWith(item.dataset.prefix!)) ? 1 : 0);
+    setQuery((mode.ariaPressed === "true" ? "" : mode.dataset.prefix!) + value);
   };
   $("command-close").onclick = () => dialog.close();
   deps.refreshCommandPalette = () => { if (dialog.open && input.value === "") update(); };
-  function open(prefix) {
+  function open(prefix?: string) {
     deps.workbench.exitBrowserFullscreen();
     hideSessionPreview();
     const fromSidebar = document.activeElement === $("search") || document.activeElement === $("command-open");
     deps.workbench.activity.dismissOverlay();
     dialog.showModal();
     context();
-    setQuery(prefix ?? (fromSidebar && $("search").value ? "#" + $("search").value : ""));
+    setQuery(prefix ?? (fromSidebar && $<HTMLInputElement>("search").value ? "#" + $<HTMLInputElement>("search").value : ""));
   }
   $("command-open").onclick = () => open();
   $("command-open").setAttribute("aria-keyshortcuts", ariaShortcut("search"));

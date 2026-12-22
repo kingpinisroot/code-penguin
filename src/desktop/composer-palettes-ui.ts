@@ -1,4 +1,130 @@
-export function mountComposerPalettes(deps) {
+import type { PluginManifest } from "../plugins/index.js";
+import type { ChatCommand } from "./chat.js";
+import type { IntegrationItem, IntegrationKind } from "./integrations.js";
+import type { CatalogSkill } from "./skill-catalog.js";
+import type { Notice } from "./workbench-file-actions.js";
+
+/** IDs of index.html always exist. Name the element type for anything beyond `HTMLElement`. */
+type DomQuery = <T extends HTMLElement = HTMLElement>(id: string) => T;
+type ElementFactory = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, cls?: string) => HTMLElementTagNameMap[K];
+type ClickHandler = (event: PointerEvent) => void;
+type PickerTab = "skills" | "plugins";
+
+/** An installed plugin (`kind: "penguin"`) or an inventory entry, which lacks the optional fields. */
+interface PluginRecord extends Partial<Pick<PluginManifest, "displayName" | "description" | "version" | "skills" | "agents">> {
+  kind: string;
+  id: string;
+  name: string;
+  enabled: boolean;
+  iconUrl?: string;
+  error?: string;
+  mcpServers?: readonly unknown[];
+}
+
+/** What a picker row shows of a skill or a plugin. */
+interface PickerItem {
+  id: string;
+  name: string;
+  displayName?: string;
+  description?: string;
+  iconUrl?: string;
+  source?: { label: string; kind: string };
+  tags?: string[];
+}
+
+interface TextRange { start: number; end: number }
+interface MentionRange extends TextRange { query: string }
+
+interface MentionBase {
+  label: string;
+  description?: string;
+  iconUrl?: string;
+  /** Contents of a plugin, such as "3 skills · 1 agent". */
+  detail?: string;
+  /** Opens the plugin's own list of skills. */
+  menu?: boolean;
+  /** First row of that list: the model or the primary skill decides. */
+  automatic?: boolean;
+  command?: ChatCommand;
+}
+type PluginMention = MentionBase & { kind: "plugin"; id: string };
+type WorkflowMention = MentionBase & { kind: "workflow"; id: string | undefined; command: ChatCommand };
+type FileMention = MentionBase & { kind: "file"; path: string };
+type SessionMention = MentionBase & { kind: "session"; id: string };
+type MentionRow = PluginMention | WorkflowMention | FileMention | SessionMention;
+
+interface MentionSearch { files: string[]; unavailable?: boolean }
+
+interface MentionState {
+  generation: number;
+  active: number;
+  rows: MentionRow[];
+  timer: ReturnType<typeof setTimeout> | undefined;
+  range: MentionRange | null;
+  menu: PluginRecord | undefined;
+  /** Row to select again once a running search has answered. */
+  preferred?: MentionRow | null;
+  workspaceSearch?: boolean;
+}
+
+interface SlashState { open: boolean; active: number; items: ChatCommand[] }
+
+interface MentionedSkill { id?: string; name: string; command?: boolean; revision?: string }
+
+/** The server's record of a file added to the message. */
+interface MentionedFile { id?: string; name: string; path: string; kind: string }
+
+/** One exchange of another chat that can be quoted. */
+interface ExcerptChoice { index: number; role: string; preview?: string; reply?: string }
+
+interface ComposerPalettesState {
+  boot: { plugins: PluginRecord[] } | null;
+  session: { id?: string; projectId?: string } | null;
+  sessions: Array<{ id: string; title?: string }>;
+  commands: ChatCommand[];
+  commandsLoading: boolean;
+  view: string;
+  busy: boolean;
+  picking: boolean;
+  steer: boolean;
+  run?: string | null;
+}
+
+export interface ComposerPalettesDeps {
+  $: DomQuery;
+  el: ElementFactory;
+  button: (label: string, action: ClickHandler, cls?: string) => HTMLButtonElement;
+  icon: (name: string) => SVGSVGElement;
+  state: ComposerPalettesState;
+  request: <T>(path: string, method?: string, data?: object) => Promise<T>;
+  notice: Notice;
+  displayText: (value: unknown) => string;
+  prependPluginIcon: (parent: Element, url: string | undefined, cls: string, fallback?: string) => void;
+  rankedMatches: <T>(items: T[], query: string, labels: (item: T) => Array<string | undefined>) => T[];
+  statePanel: (state: string, title: string, text?: string, actionLabel?: string | null, onAction?: ClickHandler | null) => HTMLElement;
+  statusChip: (status: string, reason?: string) => HTMLElement;
+  modal: (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[], description?: string) => void;
+  activeProject: () => { id: string } | undefined;
+  runtimeInfo: () => { features: { localTools: boolean; commands: boolean } } | undefined;
+  integrationItemFor: (kind: IntegrationKind, id: string) => Pick<IntegrationItem, "status" | "reason"> | undefined;
+  show: (view: string) => void;
+  viewInstalledPlugin: (id: string) => void;
+  mentions: MentionState;
+  mentionRange: () => MentionRange | null;
+  closeMentions: () => void;
+  slash: SlashState;
+  composerKey: () => string;
+  replaceRange: (range: TextRange, text: string) => void;
+  addMention: (range: TextRange, text: string, file?: MentionedFile, excerpt?: string, skill?: MentionedSkill) => void;
+  syncControls: () => void;
+  syncDraft: () => void;
+  focusComposer: () => void;
+  canQueueAfterRun: () => boolean;
+  promptEditor: () => HTMLElement;
+  codeComposer: { open: boolean };
+}
+
+export function mountComposerPalettes(deps: ComposerPalettesDeps) {
   const {
     $, el, button, icon, state, request, notice, displayText, prependPluginIcon, rankedMatches, statePanel,
     statusChip, modal, activeProject, runtimeInfo, integrationItemFor, show, viewInstalledPlugin,
@@ -6,22 +132,22 @@ export function mountComposerPalettes(deps) {
     syncControls, syncDraft, focusComposer, canQueueAfterRun,
   } = deps;
 
-  function matchingMentionPlugins(query) {
+  function matchingMentionPlugins(query: string) {
     const plugins = (state.boot?.plugins ?? [])
       .filter(plugin => plugin.kind === "penguin" && plugin.enabled && !plugin.error)
       .sort((a, b) => (a.displayName || a.name).localeCompare(b.displayName || b.name));
     return rankedMatches(plugins, query, plugin => [plugin.id, plugin.name, plugin.displayName, plugin.description])
-      .map(plugin => ({ kind: "plugin", id: plugin.id, label: plugin.displayName || plugin.name,
+      .map((plugin): PluginMention => ({ kind: "plugin", id: plugin.id, label: plugin.displayName || plugin.name,
         description: plugin.description, iconUrl: plugin.iconUrl,
         detail: pluginContents(plugin), menu: !!pluginSkills(plugin).choices.length }));
   }
 
-  const pluginContents = plugin => [[plugin.skills, "skill"], [plugin.agents, "agent"], [plugin.mcpServers, "MCP server"]]
-    .filter(([items]) => items?.length).map(([items, noun]) => items.length + " " + noun + (items.length === 1 ? "" : "s")).join(" · ");
+  const pluginContents = (plugin: PluginRecord) => ([[plugin.skills, "skill"], [plugin.agents, "agent"], [plugin.mcpServers, "MCP server"]] as Array<[readonly unknown[] | undefined, string]>)
+    .filter(([items]) => items?.length).map(([items, noun]) => items!.length + " " + noun + (items!.length === 1 ? "" : "s")).join(" · ");
 
   // The server runs a plugin's primary skill for a leading `@plugin`. Every other
   // skill has its own `/plugin:skill` command. One skill leaves nothing to choose.
-  function pluginSkills(plugin) {
+  function pluginSkills(plugin: PluginRecord) {
     const commands = state.commands.filter(item => item.kind === "skill" && item.pluginId === plugin.id);
     const primary = commands.find(item => item.name === `${plugin.id}:${plugin.id}`)
       ?? commands.find(item => item.name === plugin.id) ?? (commands.length === 1 ? commands[0] : undefined);
@@ -30,41 +156,41 @@ export function mountComposerPalettes(deps) {
     return { primary, choices };
   }
 
-  function pluginSkillLabel(plugin, command) {
-    const id = command.skillId.split(":").at(-1);
+  function pluginSkillLabel(plugin: PluginRecord, command: ChatCommand) {
+    const id = command.skillId!.split(":").at(-1)!;
     if (command.label && command.label !== id && command.label !== command.skillId) return command.label;
     return id.replace(plugin.id + "-", "").split("-").map(word => word[0]?.toUpperCase() + word.slice(1)).join(" ");
   }
 
   // `@plugin/` in the draft opens that plugin's skills, and text after it filters
   // them. Without a match it stays an ordinary search, so `@folder/file` still works.
-  function pluginMenu(query) {
+  function pluginMenu(query: string) {
     const [, id, filter] = /^([a-z0-9][a-z0-9-]*)\/(.*)$/i.exec(query) ?? [];
     const plugin = id && (state.boot?.plugins ?? []).find(item =>
       item.kind === "penguin" && item.enabled && !item.error && item.id === id.toLowerCase());
     if (!plugin) return;
     const { primary, choices } = pluginSkills(plugin);
     if (!choices.length) return;
-    const items = rankedMatches([
+    const items = rankedMatches<PluginMention | WorkflowMention>([
       { kind: "plugin", id: plugin.id, label: "Automatic selection", automatic: true,
         description: primary ? primary.description || `Runs /${primary.name}` : "The model chooses from this plugin’s skills." },
-      ...choices.map(command => ({ kind: "workflow", id: command.skillId, command, label: pluginSkillLabel(plugin, command),
+      ...choices.map((command): WorkflowMention => ({ kind: "workflow", id: command.skillId, command, label: pluginSkillLabel(plugin, command),
         description: command.description })),
     ], filter, item => [item.label, item.command?.name]);
     return items.length ? { plugin, items } : undefined;
   }
 
-  function mentionKey(item) {
+  function mentionKey(item: MentionRow | null | undefined) {
     return item ? `${item.kind}:${item.kind === "file" ? item.path : item.id}` : null;
   }
 
-  function renderMentionPalette(plugins, files, chats, note, preferred) {
+  function renderMentionPalette(plugins: MentionRow[], files: MentionRow[], chats: MentionRow[], note: string | null, preferred?: string | null) {
     const palette = $("mention-palette");
     const prevKey = preferred ?? mentionKey(mentions.rows[mentions.active]);
     mentions.rows = [...plugins, ...files, ...chats];
     const preservedIndex = prevKey ? mentions.rows.findIndex((item) => mentionKey(item) === prevKey) : -1;
     mentions.active = preservedIndex >= 0 ? preservedIndex : 0;
-    const nodes = [];
+    const nodes: HTMLElement[] = [];
     let index = 0;
     const { menu } = mentions;
     if (menu) {
@@ -76,7 +202,7 @@ export function mountComposerPalettes(deps) {
       back.append(el("strong", menu.displayName || menu.name));
       nodes.push(back);
     }
-    const appendGroup = (heading, items) => {
+    const appendGroup = (heading: string, items: MentionRow[]) => {
       if (!items.length) return;
       if (!menu) nodes.push(el("p", heading, "palette-group"));
       for (const item of items) {
@@ -151,14 +277,14 @@ export function mountComposerPalettes(deps) {
     renderMentionPalette(initialPlugins, localFiles, [], "Searching files and chats…");
     mentions.preferred = previous;
     mentions.timer = setTimeout(async () => {
-      const params = new URLSearchParams({ projectId, q: range.query });
+      const params = new URLSearchParams({ projectId, q: range.query } as Record<string, string>);
       if (session) params.set("session", session);
       const plugins = features?.commands ? matchingMentionPlugins(query) : [];
       const chats = rankedMatches(state.sessions.filter(item => item.id !== session), query, item => [item.title])
-        .slice(0, 5).map((item) => ({ kind: "session", id: item.id, label: displayText(item.title || "Untitled chat") }));
-      const { files, unavailable } = await request(`/api/mentions?${params}`).catch(() => ({ files: [], unavailable: true }));
+        .slice(0, 5).map((item): SessionMention => ({ kind: "session", id: item.id, label: displayText(item.title || "Untitled chat") }));
+      const { files, unavailable } = await request<MentionSearch>(`/api/mentions?${params}`).catch((): MentionSearch => ({ files: [], unavailable: true }));
       if (generation !== mentions.generation) return;
-      const results = files.map(file => ({ kind: "file", path: file, label: file }));
+      const results = files.map((file): FileMention => ({ kind: "file", path: file, label: file }));
       if (!unavailable) {
         for (const item of localFiles) if (!files.includes(item.path)) results.push(item);
       }
@@ -173,16 +299,16 @@ export function mountComposerPalettes(deps) {
 
   // Navigation edits the mention itself, so typing, Backspace and a restored
   // draft all lead to the same menu. Without a plugin it returns to the list.
-  function openPluginMenu(id) {
+  function openPluginMenu(id?: string) {
     if (!mentions.range || state.picking) return;
     try { replaceRange(mentions.range, id ? `@${id}/` : "@"); }
-    catch (error) { notice(error.message, "warning"); }
+    catch (error) { notice((error as Error).message, "warning"); }
   }
 
   // `range` is the typed mention, or the caret when a context menu adds a file.
-  async function selectMention(item, range = mentions.range) {
-    if (item.menu) return openPluginMenu(item.id);
-    const input = $("prompt");
+  async function selectMention(item: MentionRow, range: TextRange | null = mentions.range) {
+    if (item.menu) return openPluginMenu((item as PluginMention).id);
+    const input = $<HTMLTextAreaElement>("prompt");
     const key = composerKey();
     const original = input.value;
     closeMentions();
@@ -200,7 +326,7 @@ export function mountComposerPalettes(deps) {
       }
       const projectId = state.session?.projectId ?? activeProject()?.id;
       if (item.kind === "session") {
-        const { messages } = await request("/api/mentions", "POST",
+        const { messages } = await request<{ messages: ExcerptChoice[] }>("/api/mentions", "POST",
           { kind: "session", id: item.id, list: true, projectId, session: state.session?.id });
         if (key !== composerKey() || original !== input.value) return;
         const list = el("fieldset", undefined, "excerpt-choices");
@@ -218,10 +344,10 @@ export function mountComposerPalettes(deps) {
           list.append(label);
         });
         modal(`Reference from ${item.label}`, "Insert excerpt", async (form) => {
-          if (key !== composerKey() || original !== $("prompt").value) {
+          if (key !== composerKey() || original !== $<HTMLTextAreaElement>("prompt").value) {
             throw new Error("The message changed. Reopen the reference picker.");
           }
-          const { excerpt } = await request("/api/mentions", "POST", {
+          const { excerpt } = await request<{ excerpt: string }>("/api/mentions", "POST", {
             kind: "session", id: item.id, messageIndex: Number(form.get("message")),
             projectId, session: state.session?.id,
           });
@@ -231,56 +357,56 @@ export function mountComposerPalettes(deps) {
         }, [list], "Choose the exchange to quote. Select the excerpt chip to edit its text.");
         return;
       }
-      const { file } = await request("/api/mentions", "POST", { ...item, projectId, session: state.session?.id });
+      const { file } = await request<{ file: MentionedFile }>("/api/mentions", "POST", { ...item, projectId, session: state.session?.id });
       if (key !== composerKey() || original !== input.value) return;
       addMention(range, `@${item.path}`, file);
-    } catch (error) { notice(error.message); }
+    } catch (error) { notice((error as Error).message); }
     finally {
       state.picking = false;
       syncControls();
     }
   }
 
-  const leadingCommand = text => /^\s*(?:\/[\w:-]+|@[a-z0-9-]+(?=\s|$))\s*/i.exec(text)?.[0].length ?? 0;
+  const leadingCommand = (text: string) => /^\s*(?:\/[\w:-]+|@[a-z0-9-]+(?=\s|$))\s*/i.exec(text)?.[0].length ?? 0;
 
   const skillGroups = new Map([
     ["penguin", "Yours"], ["builtin", "Built-in"], ["plugin", "Plugin"],
     ["project", "This project"], ["config", "Configured"], ["other", "Discovered"],
   ]);
   // Every plugin gets its own group. Discovered locations share one.
-  function skillGroup({ source }) {
+  function skillGroup({ source }: CatalogSkill) {
     if (source.kind === "plugin") return "Plugin: " + source.label.replace(/^Plugin: /, "");
-    return skillGroups.get(source.kind) ?? skillGroups.get("other");
+    return skillGroups.get(source.kind) ?? skillGroups.get("other")!;
   }
-  const groupOrder = label => {
+  const groupOrder = (label: string) => {
     const index = [...skillGroups.values()].indexOf(label.replace(/^Plugin: .*/, "Plugin"));
     return index < 0 ? skillGroups.size : index;
   };
-  function skillStatus(skill) {
+  function skillStatus(skill: CatalogSkill) {
     const integration = integrationItemFor("skills", "skill:" + skill.id);
     if (integration) return statusChip(integration.status, integration.reason);
     const status = skill.state === "active" ? "active" : skill.state === "untrusted" ? "needs-trust"
-      : { "missing-permission": "permission-required", "opt-in": "opt-in" }[skill.reason] ?? (skill.enabled ? "unavailable" : "off");
+      : ({ "missing-permission": "permission-required", "opt-in": "opt-in" } as Record<string, string | undefined>)[skill.reason!] ?? (skill.enabled ? "unavailable" : "off");
     return statusChip(status, skill.reason ?? (skill.state === "conflict" ? "conflict" : undefined));
   }
-  const skillScope = project => "?projectId=" + encodeURIComponent(project);
-  const readSkill = (id, project) => request("/api/skills/" + encodeURIComponent(id) + skillScope(project));
+  const skillScope = (project: string) => "?projectId=" + encodeURIComponent(project);
+  const readSkill = (id: string, project: string) => request<{ skill: CatalogSkill & { instructions: string } }>("/api/skills/" + encodeURIComponent(id) + skillScope(project));
 
-  function openSkillPicker(tab = "skills", preferred) {
-    const picker = $("skill-picker");
-    const search = $("skill-search");
+  function openSkillPicker(tab: PickerTab = "skills", preferred?: string) {
+    const picker = $<HTMLDialogElement>("skill-picker");
+    const search = $<HTMLInputElement>("skill-search");
     const list = $("skill-results");
     const project = state.session?.projectId ?? activeProject()?.id;
     const key = composerKey();
-    const input = $("prompt");
-    const plugins = state.boot.plugins.filter(plugin => plugin.kind === "penguin");
-    let catalog, error, renders = 0;
-    $("attachment-menu").open = false;
+    const input = $<HTMLTextAreaElement>("prompt");
+    const plugins = state.boot!.plugins.filter(plugin => plugin.kind === "penguin");
+    let catalog: CatalogSkill[] | undefined, error: string | undefined, renders = 0;
+    $<HTMLDetailsElement>("attachment-menu").open = false;
     closeSlash();
     closeMentions();
     if (!project || state.picking || deps.codeComposer.open) return notice("Finish choosing context and select a project first.", "warning");
 
-    function insert(text, skill, leading = false) {
+    function insert(text: string, skill?: MentionedSkill, leading = false) {
       if (key !== composerKey() || state.picking) return picker.close();
       const start = leading ? 0 : input.selectionStart;
       const end = leading ? (/^\s*\/[\w:-]+\s*/.exec(input.value)?.[0].length ?? 0) : input.selectionEnd;
@@ -288,12 +414,12 @@ export function mountComposerPalettes(deps) {
         addMention({ start, end }, text, undefined, undefined, skill);
         picker.close();
         focusComposer();
-      } catch (error) { notice(error.message, "warning"); }
+      } catch (error) { notice((error as Error).message, "warning"); }
     }
 
     // The search field stays focused. It points at the selected row of this grid.
-    function select(row) {
-      const previous = list.querySelector("[data-selected]");
+    function select(row?: HTMLElement) {
+      const previous = list.querySelector<HTMLElement>("[data-selected]");
       if (previous) {
         delete previous.dataset.selected;
         previous.setAttribute("aria-selected", "false");
@@ -305,7 +431,7 @@ export function mountComposerPalettes(deps) {
       row.scrollIntoView({ block: "nearest" });
     }
 
-    function result(group, item, chip, source) {
+    function result(group: HTMLElement, item: PickerItem, chip: HTMLElement, source: string) {
       const row = el("article", undefined, "picker-result");
       row.dataset.id = item.id;
       row.id = "picker-row-" + renders + "-" + list.querySelectorAll(".picker-result").length;
@@ -323,7 +449,7 @@ export function mountComposerPalettes(deps) {
       return actions;
     }
 
-    function section(label, items, add) {
+    function section<T>(label: string, items: readonly T[], add: (group: HTMLElement, item: T) => void) {
       const group = el("section", undefined, "picker-group");
       group.setAttribute("role", "rowgroup");
       group.ariaLabel = label;
@@ -334,7 +460,7 @@ export function mountComposerPalettes(deps) {
       for (const item of items) add(group, item);
     }
 
-    function skillRow(group, skill) {
+    function skillRow(group: HTMLElement, skill: CatalogSkill) {
       const command = state.commands.find(item => item.kind === "skill" && item.skillId === skill.id);
       const chip = skillStatus(skill);
       const actions = result(group, skill, chip, [skill.source.label, command ? "/" + command.name : "No slash command",
@@ -342,20 +468,20 @@ export function mountComposerPalettes(deps) {
       const inspect = button("Inspect", async () => {
         inspect.disabled = true;
         try {
-          const { skill: detail } = await readSkill(skill.id, project);
+          const { skill: detail } = await readSkill(skill.id, project!);
           if (!picker.open || !inspect.isConnected) return;
           modal(skill.name, "Done", () => {}, [el("p", detail.description), el("pre", detail.instructions, "skill-instructions")], skill.source.label);
           $("cancel").hidden = true;
-        } catch (error) { actions.append(el("small", error.message)); }
+        } catch (error) { actions.append(el("small", (error as Error).message)); }
         finally { inspect.disabled = false; }
       });
-      const insertSkill = button("Insert", () => insert("/" + command.name, { id: skill.id, name: skill.name, command: true }, true));
+      const insertSkill = button("Insert", () => insert("/" + command!.name, { id: skill.id, name: skill.name, command: true }, true));
       const attach = button("Attach", () => insert("[Skill: " + skill.id + "]",
         { id: skill.id, name: skill.name, revision: skill.revision }));
       const unavailable = skill.state !== "active" || !runtimeInfo()?.features.commands;
       insertSkill.disabled = unavailable || !command;
       attach.disabled = unavailable || skill.invocation === "explicit";
-      insertSkill.title = insertSkill.disabled ? "No active slash command for this runtime" : "Insert /" + command.name;
+      insertSkill.title = insertSkill.disabled ? "No active slash command for this runtime" : "Insert /" + command!.name;
       attach.title = attach.disabled ? "Requires an active, model-invocable skill" : "Include instructions in the next message";
       actions.append(inspect, insertSkill, attach);
     }
@@ -363,10 +489,10 @@ export function mountComposerPalettes(deps) {
     function render() {
       picker.dataset.tab = tab;
       const isSkills = tab === "skills";
-      for (const control of picker.querySelectorAll("[data-tab]")) control.setAttribute("aria-pressed", String(control.dataset.tab === tab));
+      for (const control of picker.querySelectorAll<HTMLElement>("[data-tab]")) control.setAttribute("aria-pressed", String(control.dataset.tab === tab));
       $("picker-manage").textContent = isSkills ? "Manage skills" : "Manage plugins";
       renders++;
-      const kept = list.querySelector("[data-selected]")?.dataset.id ?? preferred;
+      const kept = list.querySelector<HTMLElement>("[data-selected]")?.dataset.id ?? preferred;
       list.replaceChildren();
       select();
       const loading = isSkills && !catalog && !error;
@@ -376,7 +502,7 @@ export function mountComposerPalettes(deps) {
         return list.append(error ? statePanel("error", "Could not load skills", error, "Retry", load)
           : statePanel("loading", "Loading skills…", "Fetching available skills for this project."));
       }
-      const items = rankedMatches(isSkills ? catalog : plugins, search.value.trim().toLowerCase(),
+      const items = rankedMatches<PickerItem>(isSkills ? catalog! : plugins, search.value.trim().toLowerCase(),
         item => [item.id, item.name, item.displayName, item.description, item.source?.label, item.source?.kind, ...(item.tags ?? [])]);
       const query = search.value.trim();
       $("skill-status").textContent = items.length + " " + (items.length === 1 ? tab.slice(0, -1) : tab);
@@ -386,14 +512,14 @@ export function mountComposerPalettes(deps) {
         search.focus();
       }) : statePanel("empty", "No " + tab + " yet", "Add one to use it in this chat.", $("picker-manage").textContent, $("picker-manage").onclick));
       if (isSkills) {
-        const groups = new Map();
-        for (const skill of items) {
+        const groups = new Map<string, CatalogSkill[]>();
+        for (const skill of items as CatalogSkill[]) {
           const label = skillGroup(skill);
           if (!groups.has(label)) groups.set(label, []);
-          groups.get(label).push(skill);
+          groups.get(label)!.push(skill);
         }
         for (const [label, skills] of [...groups].sort(([a], [b]) => groupOrder(a) - groupOrder(b))) section(label, skills, skillRow);
-      } else if (items.length) section("Installed plugins", items, (group, plugin) => {
+      } else if (items.length) section("Installed plugins", items as PluginRecord[], (group, plugin) => {
         const active = plugin.enabled && !plugin.error;
         const actions = result(group, plugin, statusChip(plugin.error ? "unavailable" : active ? "active" : "off"),
           [plugin.version && "Version " + plugin.version, pluginContents(plugin)].filter(Boolean).join(" · "));
@@ -404,11 +530,11 @@ export function mountComposerPalettes(deps) {
           const { selectionStart: start, selectionEnd: end, value } = input;
           picker.close();
           try { replaceRange({ start, end }, (start && !/\s/.test(value[start - 1]) ? " @" : "@") + plugin.id + "/"); }
-          catch (error) { notice(error.message, "warning"); }
+          catch (error) { notice((error as Error).message, "warning"); }
         }));
         actions.append(mention, button("Details", () => { picker.close(); show("plugins"); viewInstalledPlugin(plugin.id); }));
       });
-      const rows = [...list.querySelectorAll(".picker-result")];
+      const rows = [...list.querySelectorAll<HTMLElement>(".picker-result")];
       select(rows.find(row => row.dataset.id === kept) ?? rows[0]);
     }
     search.value = "";
@@ -416,11 +542,11 @@ export function mountComposerPalettes(deps) {
     search.onkeydown = event => {
       if (event.isComposing || !["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
       event.preventDefault();
-      const rows = [...list.querySelectorAll(".picker-result")];
+      const rows = [...list.querySelectorAll<HTMLElement>(".picker-result")];
       const index = rows.findIndex(row => row.hasAttribute("data-selected"));
       if (index < 0) return;
       if (event.key === "Enter") {
-        const buttons = rows[index].querySelectorAll(".picker-actions button");
+        const buttons = rows[index].querySelectorAll<HTMLButtonElement>(".picker-actions button");
         const primary = tab === "skills" && !event.ctrlKey && !event.metaKey && !buttons[1].disabled ? buttons[1] : buttons[0];
         return primary?.click();
       }
@@ -428,8 +554,8 @@ export function mountComposerPalettes(deps) {
       preferred = next.dataset.id;
       select(next);
     };
-    for (const control of picker.querySelectorAll("[data-tab]")) control.onclick = () => {
-      tab = control.dataset.tab;
+    for (const control of picker.querySelectorAll<HTMLElement>("[data-tab]")) control.onclick = () => {
+      tab = control.dataset.tab as PickerTab;
       search.value = "";
       render();
       search.focus();
@@ -439,7 +565,7 @@ export function mountComposerPalettes(deps) {
     function load() {
       error = undefined;
       render();
-      request("/api/skills" + skillScope(project)).then(data => { catalog = data.skills; }, reason => { error = reason.message; })
+      request<{ skills: CatalogSkill[] }>("/api/skills" + skillScope(project!)).then(data => { catalog = data.skills; }, (reason: Error) => { error = reason.message; })
         .finally(() => { if (picker.open && search.oninput === render && tab === "skills") render(); });
     }
     picker.onclose = () => { if (state.view === "chat") focusComposer(); };
@@ -459,7 +585,7 @@ export function mountComposerPalettes(deps) {
   }
 
   function updateSlash() {
-    const input = $("prompt");
+    const input = $<HTMLTextAreaElement>("prompt");
     const caret = input.selectionStart ?? input.value.length;
     const match = /^\s*\/([a-z0-9-]{0,63}(?::[a-z0-9-]{0,63})?)$/i.exec(input.value.slice(0, caret));
     if (!match) {
@@ -488,7 +614,7 @@ export function mountComposerPalettes(deps) {
       palette.append(el("p", "Prefix with // to send a leading slash as plain text.", "slash-note"));
     } else {
       let index = 0;
-      const appendSlashGroup = (heading, items) => {
+      const appendSlashGroup = (heading: string, items: ChatCommand[]) => {
         if (!items.length) return;
         palette.append(el("p", heading, "palette-group"));
         for (const command of items) {
@@ -523,7 +649,7 @@ export function mountComposerPalettes(deps) {
     }
   }
 
-  function moveSlashActive(step) {
+  function moveSlashActive(step: number) {
     if (!slash.items.length) return;
     const count = slash.items.length;
     slash.active = (slash.active + step + count) % count;
@@ -534,8 +660,8 @@ export function mountComposerPalettes(deps) {
     });
   }
 
-  function completeSlash(command) {
-    const input = $("prompt");
+  function completeSlash(command: ChatCommand) {
+    const input = $<HTMLTextAreaElement>("prompt");
     const caret = input.selectionStart ?? input.value.length;
     const before = input.value.slice(0, caret).replace(/(^|\s)\/[a-z0-9-]{0,63}(?::[a-z0-9-]{0,63})?$/i, `$1/${command.name} `);
     const after = input.value.slice(caret);
@@ -550,7 +676,7 @@ export function mountComposerPalettes(deps) {
 
   function updateCommandHint() {
     const hint = $("command-hint");
-    const text = $("prompt").value;
+    const text = $<HTMLTextAreaElement>("prompt").value;
     const match = /^\s*\/([a-z][a-z0-9-]*(?::[a-z][a-z0-9-]*)?)(?=\s|$)/i.exec(text);
     const settled = !match || /\s/.test(text.trimStart().slice(1 + match[1].length));
     if (!match) {

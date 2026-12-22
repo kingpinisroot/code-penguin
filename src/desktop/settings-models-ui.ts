@@ -1,3 +1,147 @@
+import type { ModelCapabilities } from "../llm/models.js";
+import type { ReasoningControl, ReasoningLevel, ReasoningMode } from "../llm/reasoning.js";
+import type { DesktopModelPreference, desktopModelDetails, ModelPricing, ModelReasoningMetadata } from "./providers.js";
+import type { Notice } from "./workbench-file-actions.js";
+
+/** IDs of index.html always exist. Name `null` for a node that is created on demand. */
+type DomQuery = <T extends HTMLElement | null = HTMLElement>(id: string) => T;
+type ElementFactory = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, cls?: string) => HTMLElementTagNameMap[K];
+type ButtonFactory = (label: string, action: () => void, cls?: string) => HTMLButtonElement;
+type ChoiceOption = [value: string, label: string];
+
+/**
+ * A label around one control. The control is the last child only until a note is
+ * appended; from then on `lastElementChild` is that note.
+ */
+type Field<C extends HTMLInputElement | HTMLSelectElement> = HTMLLabelElement & { readonly lastElementChild: C };
+interface FieldOptions {
+  type?: string;
+  min?: number;
+  max?: number;
+  placeholder?: string;
+  pattern?: string;
+  title?: string;
+}
+interface FieldFactory {
+  (label: string, name: string, value: string, options: { choices: ChoiceOption[] }): Field<HTMLSelectElement>;
+  (label: string, name: string, value: string | number | boolean, options: FieldOptions): Field<HTMLInputElement>;
+}
+
+type ModelDetails = ReturnType<typeof desktopModelDetails>;
+type ValueSource = ModelReasoningMetadata["source"];
+type PriceKey = "input" | "output" | "read" | "write";
+type AtelierView = "cards" | "matrix" | "pricing";
+type ModelFilter = "all" | "enabled" | "disabled" | "reasoning" | "tools" | "images" | "unpriced";
+
+interface ProviderProfile {
+  id: string;
+  label: string;
+  baseUrl: string;
+  hasKey?: boolean;
+  protocol?: string;
+  /** Enabled models. */
+  models: string[];
+  disabledModels?: string[];
+  modelPreferences?: Record<string, DesktopModelPreference>;
+  modelDetails?: Record<string, ModelDetails | undefined>;
+  reasoningByModel?: Record<string, { modes: ReasoningMode[] } | undefined>;
+}
+
+/** One model with everything a card, table row or the inspector shows. */
+interface ModelItem extends Pick<ModelDetails, "id" | "name" | "enabled" | "contextWindow" | "contextWindowSource" | "maxTokens" |
+  "pricing" | "pricingSource" | "capabilities" | "capabilitySources" | "reasoning"> {
+  profile: ProviderProfile;
+}
+
+interface ModelTarget { provider: string; model: string }
+interface SavedDefaults extends Partial<ModelTarget> {
+  maxTurns?: string | number;
+  autoContinue?: string | number;
+  fallbacks?: ModelTarget[];
+}
+interface BootPayload {
+  native: boolean;
+  preferences: { providers?: ProviderProfile[]; defaults?: SavedDefaults };
+  defaults: { autoContinue?: string | number };
+}
+
+/** Answer to a saved preference. Removing or disabling a model can change the default and the fallbacks. */
+interface SaveResult {
+  activeRuns?: number;
+  selectionChanges?: { default?: { to: ModelTarget | null }; removedFallbacks?: ModelTarget[] };
+}
+
+interface ProviderStatus { state: string; text: string }
+interface ConnectionTest extends ProviderStatus { models?: Array<string | { id?: unknown } | null> }
+/** Result of the last connection test, kept in local storage and therefore unchecked. */
+interface SavedTest { state?: string; at?: number }
+interface ModelDiff { added?: string[]; updated?: string[]; unlisted?: string[]; available?: string[] }
+type SpecRow = [name: string, value: string, note?: string];
+
+/** The open chat and the composer controls that change it. */
+interface CurrentChat {
+  title: string;
+  provider: string;
+  model: string;
+  data: { modes: ReasoningMode[]; effective?: string; modelDefault?: string; reasoningSupported?: boolean } | null;
+  mode: string;
+  busy: boolean;
+  setReasoning: (mode: string) => void;
+  setModel: (provider: string, model: string) => void;
+  open: () => void;
+}
+
+interface SettingsUi {
+  setState: (id: string, value: string, retry?: () => void) => void;
+  action: (text: string, symbol: string, run: () => void) => HTMLButtonElement;
+  openPopover: (owner: HTMLElement, title: string, children: Node[]) => void;
+  linkActions: (id: string) => HTMLButtonElement[];
+  manual: (id: string, form: { read: () => string; restore: () => void; save: () => Promise<void> }) =>
+    { sync: () => void; rebase: () => void; dirty: () => boolean };
+  danger: (title: string, description: string, confirm: string, run: () => Promise<string>) => { row: HTMLElement; start: HTMLButtonElement };
+  locked: (id: string) => boolean;
+}
+
+export interface ModelAtelierDeps {
+  $: DomQuery;
+  el: ElementFactory;
+  button: ButtonFactory;
+  icon: (name: string) => SVGSVGElement;
+  state: { boot: BootPayload | null; operation: boolean };
+  ui: SettingsUi;
+  request: <T>(path: string, method?: string, data?: object) => Promise<T>;
+  save: (update: { kind: string } & Record<string, unknown>) => Promise<SaveResult | undefined>;
+  saveDefaults: (values: ModelTarget & { maxTurns: string | number; autoContinue: string }) => Promise<void>;
+  notice: Notice;
+  savedNotice: (message: string, result: SaveResult | undefined) => void;
+  modal: (title: string, action: string, submit: () => unknown, fields?: Node[], description?: string) => void;
+  field: FieldFactory;
+  editorButton: ButtonFactory;
+  profiles: () => ProviderProfile[];
+  modelPreference: (profile: ProviderProfile, model: string) => DesktopModelPreference | undefined;
+  desktopModelName: (profile: ProviderProfile, model: string) => string;
+  formatModelName: (id: string) => string;
+  formatTokens: Intl.NumberFormat;
+  effortLabel: (mode: string) => string;
+  reasoningLevels: (control: ReasoningControl) => ReasoningLevel[];
+  providerDialog: (profile: ProviderProfile | undefined, options?: { testOnSave?: boolean }) => void;
+  modelSettingsDialog: (profile: ProviderProfile) => void;
+  testProviderConnection: (profile: ProviderProfile) => Promise<ConnectionTest>;
+  statusChip: (status: string, reason?: string, label?: string) => HTMLElement;
+  statePanel: (state: string, title: string, text: string, actionLabel: string, onAction: () => void,
+    options?: { disabled?: boolean; disabledTitle?: string }) => HTMLElement;
+  reloadBoot: () => Promise<void>;
+  syncControls: () => void;
+  settingsBusy: () => boolean;
+  describeDisabled: (control: HTMLButtonElement, reason: string) => void;
+  modelFamilyLogo: (modelId: string, modelName?: string) => string;
+  navigate: (section: string, anchor: string) => void;
+  /** `null` while no saved chat with a provider model is open. */
+  chat: () => CurrentChat | null;
+  show: (view: string) => void;
+  focusComposer: () => void;
+}
+
 // Values a fresh profile starts with. Resetting writes them through the live
 // controls, so the same validation and save path applies.
 export const defaults = {
@@ -16,23 +160,23 @@ export const defaults = {
   "workspace.project-instructions": "", "workspace.load-instruction-files": true,
 };
 
-const reasoningSources = {
+const reasoningSources: Record<ValueSource, [label: string, help: string]> = {
   discovered: ["Reported", "The provider reports these reasoning options."],
   documented: ["Documented", "From the provider's API documentation."],
   configured: ["Set by you", "Configured by you. The provider does not confirm it."],
   unknown: ["Unverified", "Neither reported by the provider nor configured. Options may be inferred from the model name."],
 };
-const capabilityInfo = [["reasoning", "Reasoning", "reason"], ["tools", "Tools", "hook"], ["images", "Images", "artifacts"], ["cache", "Prompt cache", "drafts"]];
-const modelFilters = [["all", "All"], ["enabled", "Enabled"], ["disabled", "Disabled"], ["reasoning", "Reasoning"],
+const capabilityInfo: Array<[name: keyof ModelCapabilities, label: string, symbol: string]> = [["reasoning", "Reasoning", "reason"], ["tools", "Tools", "hook"], ["images", "Images", "artifacts"], ["cache", "Prompt cache", "drafts"]];
+const modelFilters: Array<[id: ModelFilter, label: string]> = [["all", "All"], ["enabled", "Enabled"], ["disabled", "Disabled"], ["reasoning", "Reasoning"],
   ["tools", "Tools"], ["images", "Images"], ["unpriced", "No price"]];
 const testKey = "penguin.providerTests";
 const cardLimit = 24;
-const shortHash = value => {
+const shortHash = (value: string) => {
   let hash = 2166136261;
-  for (const character of value) hash = Math.imul(hash ^ character.codePointAt(0), 16777619);
+  for (const character of value) hash = Math.imul(hash ^ character.codePointAt(0)!, 16777619);
   return (hash >>> 0).toString(36);
 };
-const slug = value => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "model";
+const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "model";
 
 /**
  * Models & Providers: default, spec cards, reasoning, prices and fallback order.
@@ -40,28 +184,28 @@ const slug = value => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^
  */
 export function mountModelAtelier({ $, el, button, icon, state, ui, request, save, saveDefaults, notice, savedNotice, modal, field, editorButton,
   profiles, modelPreference, desktopModelName, formatModelName, formatTokens, effortLabel, reasoningLevels, providerDialog, modelSettingsDialog,
-  testProviderConnection, statusChip, statePanel, reloadBoot, syncControls, settingsBusy, describeDisabled, modelFamilyLogo, navigate, chat, show, focusComposer }) {
-  let view = "cards", filter = "all";
-  const expanded = new Set(), diffs = new Map(), statuses = new Map();
+  testProviderConnection, statusChip, statePanel, reloadBoot, syncControls, settingsBusy, describeDisabled, modelFamilyLogo, navigate, chat, show, focusComposer }: ModelAtelierDeps) {
+  let view: AtelierView = "cards", filter: ModelFilter = "all";
+  const expanded = new Set<string>(), diffs = new Map<string, ModelDiff>(), statuses = new Map<string, ProviderStatus>();
   const native = () => Boolean(state.boot?.native);
 
   // ---- Data ---------------------------------------------------------------
-  const modelsOf = profile => [...new Set([...profile.models, ...(profile.disabledModels ?? [])])];
+  const modelsOf = (profile: ProviderProfile) => [...new Set([...profile.models, ...(profile.disabledModels ?? [])])];
   // Bootstrap describes enabled models. Details of disabled ones load once, when there are any.
-  const managed = new WeakMap();
-  function managedDetails(profile, model) {
-    const boot = state.boot;
+  const managed = new WeakMap<BootPayload, { details?: Map<string, NonNullable<ProviderProfile["modelDetails"]>> }>();
+  function managedDetails(profile: ProviderProfile, model: string) {
+    const boot = state.boot!;
     const entry = managed.get(boot);
     if (entry) return entry.details?.get(profile.id)?.[model];
     managed.set(boot, {});
-    void request("/api/bootstrap?includeDisabled=true").then(data => {
+    void request<BootPayload>("/api/bootstrap?includeDisabled=true").then(data => {
       managed.set(boot, { details: new Map((data.preferences.providers ?? []).map(item => [item.id, item.modelDetails ?? {}])) });
       if (boot === state.boot) render();
     }).catch(() => { /* Cards keep showing what the preferences contain. */ });
     return undefined;
   }
-  function describe(profile, model) {
-    const saved = modelPreference(profile, model) ?? {};
+  function describe(profile: ProviderProfile, model: string): ModelItem {
+    const saved: DesktopModelPreference = modelPreference(profile, model) ?? {};
     const disabled = Boolean(profile.disabledModels?.includes(model));
     const details = profile.modelDetails?.[model] ?? (disabled ? managedDetails(profile, model) : undefined);
     return {
@@ -75,22 +219,22 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     };
   }
   const allModels = () => profiles().flatMap(profile => modelsOf(profile).map(model => describe(profile, model)));
-  const find = (provider, model) => {
+  const find = (provider?: string, model?: string) => {
     const profile = profiles().find(({ id }) => id === provider);
-    return profile && modelsOf(profile).includes(model) ? describe(profile, model) : null;
+    return profile && modelsOf(profile).includes(model!) ? describe(profile, model!) : null;
   };
-  const selected = () => state.boot?.preferences.defaults ?? {};
-  const isDefault = item => selected().provider === item.profile.id && selected().model === item.id;
+  const selected = (): SavedDefaults => state.boot?.preferences.defaults ?? {};
+  const isDefault = (item: ModelItem) => selected().provider === item.profile.id && selected().model === item.id;
   const locked = () => !native() || settingsBusy();
   // Different models can share a slug ("gpt-4.1" and "gpt-4-1"). The first keeps the plain
   // anchor, so saved links stay valid; the others add a hash of their exact ids.
-  const anchorMaps = new WeakMap();
-  const modelKey = (profile, model) => JSON.stringify([profile.id, model]);
-  function anchorOf(item) {
-    let anchors = anchorMaps.get(state.boot);
+  const anchorMaps = new WeakMap<BootPayload, Map<string, string>>();
+  const modelKey = (profile: ProviderProfile, model: string) => JSON.stringify([profile.id, model]);
+  function anchorOf(item: ModelItem) {
+    let anchors = anchorMaps.get(state.boot!);
     if (!anchors) {
-      const all = profiles(), used = new Set();
-      anchors = new Map();
+      const all = profiles(), used = new Set<string>();
+      anchors = new Map<string, string>();
       for (const profile of all) {
         for (const model of modelsOf(profile)) {
           const id = modelKey(profile, model);
@@ -101,32 +245,32 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
           anchors.set(id, anchor);
         }
       }
-      anchorMaps.set(state.boot, anchors);
+      anchorMaps.set(state.boot!, anchors);
     }
     return anchors.get(modelKey(item.profile, item.id)) ?? "reasoning." + slug(item.id);
   }
 
-  function price(pricing, key = "input") {
+  function price(pricing: ModelPricing | null, key: PriceKey = "input") {
     const value = key === "read" || key === "write" ? pricing?.cache?.[key] : pricing?.[key];
     if (value === undefined || value === null) return null;
     try {
-      return new Intl.NumberFormat(undefined, { style: "currency", currency: pricing.currency, maximumFractionDigits: 4 }).format(value);
-    } catch { return value + " " + pricing.currency; }
+      return new Intl.NumberFormat(undefined, { style: "currency", currency: pricing!.currency, maximumFractionDigits: 4 }).format(value);
+    } catch { return value + " " + pricing!.currency; }
   }
-  const priceText = item => item.pricing
+  const priceText = (item: ModelItem) => item.pricing
     ? price(item.pricing) + " in · " + price(item.pricing, "output") + " out" : "Not set";
 
   // ---- Writes ---------------------------------------------------------------
   // One model update at a time; each answer carries the state the next one needs.
-  let writes = Promise.resolve();
-  function report(message, stateName = "") {
+  let writes: Promise<unknown> = Promise.resolve();
+  function report(message: string, stateName = "") {
     $("atelier-status").textContent = message;
     $("atelier-status").dataset.state = stateName;
   }
-  function explainSelection(result) {
+  function explainSelection(result: SaveResult | undefined) {
     const changes = result?.selectionChanges;
     if (!changes) return;
-    const parts = [];
+    const parts: string[] = [];
     if (changes.default) {
       const to = changes.default.to && find(changes.default.to.provider, changes.default.to.model);
       parts.push(to ? to.name + " is now the default model" : "No default model is set");
@@ -134,7 +278,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     if (changes.removedFallbacks) parts.push("removed from the fallback order: " + changes.removedFallbacks.map(({ provider, model }) => find(provider, model)?.name ?? formatModelName(model)).join(", "));
     notice(parts.join("; ").replace(/^[a-z]/, letter => letter.toUpperCase()) + ".", "warning");
   }
-  function patch(item, update, message) {
+  function patch(item: ModelItem, update: Record<string, unknown>, message: string) {
     const write = async () => {
       ui.setState("providers", "saving");
       report("Saving " + item.name + "…", "saving");
@@ -146,7 +290,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
         return true;
       } catch (error) {
         ui.setState("providers", "failed", () => void patch(item, update, message));
-        report("Not saved. " + error.message, "failed");
+        report("Not saved. " + (error as Error).message, "failed");
         render();
         throw error;
       }
@@ -155,36 +299,36 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     writes = result.catch(() => {});
     return result;
   }
-  const quietly = promise => void promise.catch(error => notice(error.message));
-  const setReasoning = (item, mode) => quietly(patch(item, { reasoning: { default: mode === "default" ? null : mode } },
+  const quietly = (promise: Promise<unknown>) => void promise.catch((error: Error) => notice(error.message));
+  const setReasoning = (item: ModelItem, mode: ReasoningMode) => quietly(patch(item, { reasoning: { default: mode === "default" ? null : mode } },
     item.name + " · Reasoning " + effortLabel(mode)));
-  const configure = (item, reasoning, message) => quietly(patch(item, { reasoning }, item.name + " · " + message));
-  async function makeDefault(item) {
+  const configure = (item: ModelItem, reasoning: object | null, message: string) => quietly(patch(item, { reasoning }, item.name + " · " + message));
+  async function makeDefault(item: ModelItem) {
     const { maxTurns, autoContinue } = selected();
     try {
-      await saveDefaults({ provider: item.profile.id, model: item.id, maxTurns: maxTurns ?? "", autoContinue: String(autoContinue ?? state.boot.defaults.autoContinue ?? "0") });
-    } catch (error) { notice(error.message); }
+      await saveDefaults({ provider: item.profile.id, model: item.id, maxTurns: maxTurns ?? "", autoContinue: String(autoContinue ?? state.boot!.defaults.autoContinue ?? "0") });
+    } catch (error) { notice((error as Error).message); }
   }
 
   // ---- Shared pieces --------------------------------------------------------
   // Re-rendering must not lose the keyboard position, so controls carry a stable key.
-  const keyed = (node, key) => { node.dataset.focusKey = key; return node; };
-  function keepFocus(update) {
-    const active = document.activeElement;
+  const keyed = <T extends HTMLElement>(node: T, key: string) => { node.dataset.focusKey = key; return node; };
+  function keepFocus(update: () => void) {
+    const active = document.activeElement as HTMLElement | null;
     const key = active?.dataset?.focusKey;
     update();
-    if (key && !active.isConnected) document.querySelector('[data-focus-key="' + CSS.escape(key) + '"]')?.focus({ preventScroll: true });
+    if (key && !active!.isConnected) document.querySelector<HTMLElement>('[data-focus-key="' + CSS.escape(key) + '"]')?.focus({ preventScroll: true });
   }
-  const key = (item, name) => name + ":" + item.profile.id + ":" + item.id;
+  const key = (item: ModelItem, name: string) => name + ":" + item.profile.id + ":" + item.id;
   const lockNote = () => native() ? "Wait for the current operation to finish." : "Available in the desktop app.";
-  function guard(control) {
+  function guard(control: HTMLButtonElement) {
     control.dataset.edit = "";
     control.disabled = locked();
     describeDisabled(control, lockNote());
     return control;
   }
 
-  function capabilityRail(item) {
+  function capabilityRail(item: ModelItem) {
     const list = el("ul", undefined, "capability-rail");
     list.setAttribute("aria-label", "Capabilities");
     for (const [name, label, symbol] of capabilityInfo) {
@@ -201,7 +345,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   }
 
   /** The four states a user can see: on, off, an effort level, or unknown. */
-  function reasoningState({ reasoning }) {
+  function reasoningState({ reasoning }: ModelItem): [state: string, label: string] {
     const { supported, modes, toggle } = reasoning;
     const mode = reasoning.default;
     if (supported === false) return ["unsupported", "Not supported"];
@@ -212,7 +356,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     return ["effort", effortLabel(mode)];
   }
 
-  function modeChips(item, modes, active, choose, name) {
+  function modeChips(item: ModelItem, modes: ReasoningMode[], active: string, choose: (mode: ReasoningMode) => void, name: string) {
     const group = el("div", undefined, "mode-chips");
     group.setAttribute("role", "group");
     group.setAttribute("aria-label", name);
@@ -226,7 +370,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     return group;
   }
 
-  function reasoningRow(item) {
+  function reasoningRow(item: ModelItem) {
     const { reasoning } = item;
     const [stateName, label] = reasoningState(item);
     const row = el("div", undefined, "reasoning-row");
@@ -247,7 +391,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     const group = el("div", undefined, "mode-chips");
     group.setAttribute("role", "group");
     group.setAttribute("aria-label", "Configure reasoning for " + item.name);
-    const option = (text, name, value, message) =>
+    const option = (text: string, name: string, value: object | null, message: string) =>
       guard(keyed(button(text, () => configure(item, value, message), "mode-chip"), key(item, name)));
     if (stateName === "unknown") {
       // Two actions at most. "Not supported" is also available under Details and pricing.
@@ -260,7 +404,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     return row;
   }
 
-  function spec(rows) {
+  function spec(rows: SpecRow[]) {
     const list = el("dl", undefined, "spec");
     for (const [name, value, note] of rows) {
       const entry = el("div");
@@ -271,14 +415,14 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     }
     return list;
   }
-  const specRows = item => [
+  const specRows = (item: ModelItem): SpecRow[] => [
     ["Context", item.contextWindow ? formatTokens.format(item.contextWindow) : "Unknown",
       item.contextWindowSource ? reasoningSources[item.contextWindowSource][0] : "Set it in the model details."],
     ["Max output", item.maxTokens ? formatTokens.format(item.maxTokens) : "Provider default"],
     ["Price / 1M tokens", priceText(item), item.pricingSource === "config" ? "From cost.prices in your configuration file." : "Prices are entered by you and never downloaded."],
   ];
 
-  function enableSwitch(item) {
+  function enableSwitch(item: ModelItem) {
     const toggle = keyed(button("", () => quietly(patch(item, { enabled: !item.enabled }, item.name + (item.enabled ? " disabled" : " enabled"))), "capability-toggle"), key(item, "enable"));
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", String(item.enabled));
@@ -287,9 +431,9 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   }
 
   // A provider keeps at least one model, so its last one goes with the provider.
-  const lastModel = item => modelsOf(item.profile).length < 2;
-  const removeHelp = item => lastModel(item) ? "The provider’s only model. Remove the provider instead." : "";
-  function removeModel(item) {
+  const lastModel = (item: ModelItem) => modelsOf(item.profile).length < 2;
+  const removeHelp = (item: ModelItem) => lastModel(item) ? "The provider’s only model. Remove the provider instead." : "";
+  function removeModel(item: ModelItem) {
     modal("Remove " + item.name + "?", "Remove model", async () => {
       // Read the list again: it can have changed while the dialog was open.
       const profile = profiles().find(({ id }) => id === item.profile.id);
@@ -303,7 +447,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       ". Chats keep their history. Add the model again at any time with Edit or Refresh model list.");
   }
 
-  function modelMenu(item, owner) {
+  function modelMenu(item: ModelItem, owner: HTMLElement) {
     const id = "models." + anchorOf(item);
     const standard = ui.action("Set as default", "check", () => void makeDefault(item));
     standard.disabled = locked() || isDefault(item) || !item.enabled;
@@ -317,7 +461,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   }
 
   // ---- Cards ------------------------------------------------------------------
-  function card(item) {
+  function card(item: ModelItem) {
     const node = el("article", undefined, "model-card");
     node.dataset.model = item.id;
     node.dataset.enabled = String(item.enabled);
@@ -330,7 +474,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     const name = keyed(button(item.name, () => inspect(item), "model-name"), key(item, "name"));
     name.title = "Open details for " + item.name;
     title.append(name, el("code", item.id));
-    const more = keyed(button("", () => modelMenu(item, more), "icon"), key(item, "menu"));
+    const more: HTMLButtonElement = keyed(button("", () => modelMenu(item, more), "icon"), key(item, "menu"));
     more.append(icon("kebab"));
     more.ariaLabel = more.title = "Options for " + item.name;
     more.setAttribute("aria-haspopup", "dialog");
@@ -339,8 +483,8 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     return node;
   }
 
-  function matches(item) {
-    const words = $("model-filter-search").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  function matches(item: ModelItem) {
+    const words = $<HTMLInputElement>("model-filter-search").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const terms = (item.name + " " + item.id + " " + item.profile.label).toLowerCase();
     if (!words.every(word => terms.includes(word))) return false;
     switch (filter) {
@@ -354,36 +498,36 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   }
 
   // ---- Providers ----------------------------------------------------------------
-  function savedTests() {
+  function savedTests(): Record<string, SavedTest | undefined> {
     try { return JSON.parse(localStorage.getItem(testKey) ?? "{}") ?? {}; } catch { return {}; }
   }
-  function recordTest(profile, result) {
+  function recordTest(profile: ProviderProfile, result: ConnectionTest) {
     const tests = savedTests();
     tests[profile.id] = { state: result.state, at: Date.now() };
     try { localStorage.setItem(testKey, JSON.stringify(tests)); } catch { /* Private window. */ }
   }
-  function health(profile) {
+  function health(profile: ProviderProfile) {
     const test = savedTests()[profile.id];
-    const at = Number.isFinite(test?.at) ? new Date(test.at) : null;
+    const at = Number.isFinite(test?.at) ? new Date(test!.at!) : null;
     const chip = !at ? statusChip("off", undefined, "Not tested")
-      : test.state === "active" ? statusChip("active", undefined, "Reachable") : statusChip("unavailable", undefined, "Unreachable");
+      : test!.state === "active" ? statusChip("active", undefined, "Reachable") : statusChip("unavailable", undefined, "Unreachable");
     chip.title = at ? "Last checked on this device · " + at.toLocaleString() : "Run Test connection to check this provider.";
     return chip;
   }
 
-  function differences(before, profile) {
+  function differences(before: { models: string[]; details: ProviderProfile["modelDetails"] }, profile: ProviderProfile): ModelDiff {
     const now = modelsOf(profile);
-    const signature = (details, model) => JSON.stringify(details?.[model] ?? null);
+    const signature = (details: ProviderProfile["modelDetails"], model: string) => JSON.stringify(details?.[model] ?? null);
     return { added: now.filter(model => !before.models.includes(model)),
       updated: before.models.filter(model => now.includes(model) && signature(before.details, model) !== signature(profile.modelDetails, model)) };
   }
-  function diffPanel(profile) {
+  function diffPanel(profile: ProviderProfile) {
     const diff = diffs.get(profile.id);
     if (!diff) return [];
     const panel = el("div", undefined, "refresh-diff");
     panel.setAttribute("role", "status");
-    const names = models => models.slice(0, 6).map(model => desktopModelName(profile, model)).join(", ") + (models.length > 6 ? " and " + (models.length - 6) + " more" : "");
-    const line = (stateName, title, models) => {
+    const names = (models: string[]) => models.slice(0, 6).map(model => desktopModelName(profile, model)).join(", ") + (models.length > 6 ? " and " + (models.length - 6) + " more" : "");
+    const line = (stateName: string, title: string, models: string[]) => {
       const row = el("p");
       row.dataset.change = stateName;
       row.append(el("strong", title), " " + names(models));
@@ -399,32 +543,32 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     return [panel];
   }
 
-  async function refreshModels(profile) {
+  async function refreshModels(profile: ProviderProfile) {
     if (state.operation) return;
     const before = { models: modelsOf(profile), details: profile.modelDetails };
-    const status = stateName => { statuses.set(profile.id, stateName); render(); };
+    const status = (stateName: ProviderStatus) => { statuses.set(profile.id, stateName); render(); };
     state.operation = true;
     status({ state: "loading", text: "Refreshing model list…" });
     syncControls();
     let updated = false;
     try {
-      const { models } = await request(`/api/providers/${encodeURIComponent(profile.id)}/models/refresh`, "POST");
+      const { models } = await request<{ models: unknown[] }>(`/api/providers/${encodeURIComponent(profile.id)}/models/refresh`, "POST");
       await reloadBoot();
       updated = true;
       const next = profiles().find(({ id }) => id === profile.id);
       if (next) diffs.set(profile.id, differences(before, next));
       statuses.delete(profile.id);
       notice(`Refreshed ${profile.label}. ${models.length} model${models.length === 1 ? "" : "s"} available.`, "success");
-    } catch (error) { statuses.set(profile.id, { state: "error", text: error.message }); }
+    } catch (error) { statuses.set(profile.id, { state: "error", text: (error as Error).message }); }
     finally {
       state.operation = false;
       render();
       syncControls();
-      if (updated) $("providers").querySelector(`[data-provider-id="${CSS.escape(profile.id)}"] button`)?.focus();
+      if (updated) $("providers").querySelector<HTMLElement>(`[data-provider-id="${CSS.escape(profile.id)}"] button`)?.focus();
     }
   }
 
-  async function testModels(profile) {
+  async function testModels(profile: ProviderProfile) {
     if (state.operation || statuses.get(profile.id)?.state === "loading") return;
     statuses.set(profile.id, { state: "loading", text: "Testing connection…" });
     render();
@@ -441,7 +585,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     render();
   }
 
-  function providerSection(profile, items, searching) {
+  function providerSection(profile: ProviderProfile, items: ModelItem[], searching: boolean) {
     const section = el("section", undefined, "provider-section");
     section.dataset.providerId = profile.id;
     const head = el("header", undefined, "provider-head");
@@ -456,7 +600,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     facts.append(health(profile), el("span", profile.hasKey ? "Key saved" : "No key saved"), el("span", profile.protocol === "anthropic" ? "Anthropic API" : "OpenAI-compatible API"));
     copy.append(title, address, facts, line);
     const actions = el("div", undefined, "row-actions");
-    const provider = (name, run, cls) => guard(keyed(editorButton(name, run, cls), "provider-" + name + ":" + profile.id));
+    const provider = (name: string, run: () => void, cls?: string) => guard(keyed(editorButton(name, run, cls), "provider-" + name + ":" + profile.id));
     actions.append(provider("Refresh model list", () => void refreshModels(profile)), provider("Test connection", () => void testModels(profile)),
       provider("Model settings", () => modelSettingsDialog(profile)), provider("Edit", () => providerDialog(profile)),
       provider("Remove", () => modal("Remove provider?", "Remove provider", async () => explainSelection(await save({ kind: "removeProvider", id: profile.id })), [],
@@ -474,7 +618,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   }
 
   // ---- Tables ---------------------------------------------------------------------
-  function table(caption, headings, rows) {
+  function table(caption: string, headings: string[], rows: HTMLElement[]) {
     const host = el("table", undefined, "atelier-table");
     const head = el("tr");
     head.append(...headings.map(text => { const cell = el("th", text); cell.scope = "col"; return cell; }));
@@ -486,14 +630,14 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     scroll.append(host);
     return scroll;
   }
-  function modelCell(item) {
+  function modelCell(item: ModelItem) {
     const cell = el("th");
     cell.scope = "row";
     cell.append(keyed(button(item.name, () => inspect(item), "model-name"), key(item, "table")), el("small", item.profile.label));
     return cell;
   }
-  function matrix(items) {
-    const order = ["default", "none", "on", "minimal", "low", "medium", "high", "xhigh", "max"];
+  function matrix(items: ModelItem[]) {
+    const order: ReasoningMode[] = ["default", "none", "on", "minimal", "low", "medium", "high", "xhigh", "max"];
     const modes = order.filter(mode => mode === "default" || items.some(item => item.reasoning.modes.includes(mode)));
     return table("Default reasoning per model", ["Model", ...modes.map(effortLabel), "Source"], items.map(item => {
       const row = el("tr");
@@ -523,15 +667,15 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       return row;
     }));
   }
-  function prices(items) {
+  function prices(items: ModelItem[]) {
     return table("Prices per million tokens", ["Model", "Input", "Output", "Cache read", "Cache write", "Source", ""], items.map(item => {
       const row = el("tr");
       const edit = keyed(button(item.pricing ? "Edit" : "Add price", () => inspect(item, "input"), "quiet-button"), key(item, "price"));
       const last = el("td");
       last.append(guard(edit));
       edit.ariaLabel = edit.textContent + " for " + item.name;
-      row.append(modelCell(item), ...["input", "output", "read", "write"].map(name => el("td", price(item.pricing, name) ?? "–")),
-        el("td", { model: "Set by you", config: "Configuration file" }[item.pricingSource] ?? "Not set"), last);
+      row.append(modelCell(item), ...(["input", "output", "read", "write"] as const).map(name => el("td", price(item.pricing, name) ?? "–")),
+        el("td", { model: "Set by you", config: "Configuration file" }[item.pricingSource!] ?? "Not set"), last);
       return row;
     }));
   }
@@ -558,7 +702,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     const row = reasoningRow(item);
     // The card below owns the link target.
     delete row.dataset.settingId;
-    for (const control of row.querySelectorAll("[data-focus-key]")) control.dataset.focusKey = "hero-" + control.dataset.focusKey;
+    for (const control of row.querySelectorAll<HTMLElement>("[data-focus-key]")) control.dataset.focusKey = "hero-" + control.dataset.focusKey;
     host.replaceChildren(eyebrow, title, el("p", item.profile.label + " · " + item.id, "muted"), spec(specRows(item)), capabilityRail(item), row, actions);
   }
 
@@ -577,16 +721,16 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     copy.append(el("p", title, "hero-eyebrow"), name, scope,
       el("small", [other ? "Uses another model than the global default" : "Uses the global default model",
         !data ? "" : overridden ? "reasoning is set for this chat" : "reasoning follows the model default"].filter(Boolean).join(" · "), "muted"));
-    const parts = [copy];
-    if (data?.modes.length > 1 && item) {
-      const chips = modeChips(item, data.modes, mode, current.setReasoning, "Reasoning for this chat");
-      for (const control of chips.children) {
+    const parts: HTMLElement[] = [copy];
+    if (data?.modes.length! > 1 && item) {
+      const chips = modeChips(item, data!.modes, mode, current.setReasoning, "Reasoning for this chat");
+      for (const control of chips.children as HTMLCollectionOf<HTMLButtonElement>) {
         control.dataset.focusKey = "chat-" + control.dataset.mode;
         delete control.dataset.edit;
         control.disabled = busy;
         describeDisabled(control, "Wait for this chat’s response to finish.");
         if (control.dataset.mode === "default") {
-          const inherited = data.modelDefault && data.modelDefault !== "default" ? effortLabel(data.modelDefault) : "Auto";
+          const inherited = data!.modelDefault && data!.modelDefault !== "default" ? effortLabel(data!.modelDefault) : "Auto";
           control.textContent = "Model default · " + inherited;
           control.title = "Use the global setting of this model";
         }
@@ -606,7 +750,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   }
 
   // ---- Fallback order ------------------------------------------------------------------
-  let order = [];
+  let order: ModelTarget[] = [];
   const savedOrder = () => (selected().fallbacks ?? []).map(({ provider, model }) => ({ provider, model }));
   const fallbackForm = ui.manual("fallback-form", {
     read: () => JSON.stringify(order),
@@ -616,18 +760,18 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       savedNotice("Fallback order saved.", result);
     },
   });
-  function move(from, to) {
+  function move(from: number, to: number) {
     if (to < 0 || to >= order.length || from === to) return;
     order.splice(to, 0, ...order.splice(from, 1));
     changedOrder("fallback-" + (to > from ? "down" : "up") + ":" + JSON.stringify(order[to]));
   }
-  function changedOrder(focus) {
+  function changedOrder(focus?: string) {
     renderFallbacks();
     fallbackForm.sync();
-    const target = focus && document.querySelector('[data-focus-key="' + CSS.escape(focus) + '"]');
-    (target?.disabled ? target.parentElement.querySelector("button:enabled") : target)?.focus();
+    const target = (focus && document.querySelector('[data-focus-key="' + CSS.escape(focus) + '"]')) as HTMLButtonElement | null | undefined;
+    (target?.disabled ? target.parentElement!.querySelector<HTMLButtonElement>("button:enabled") : target)?.focus();
   }
-  let dragged = null;
+  let dragged: number | null = null;
   function renderFallbacks() {
     const list = $("fallback-list");
     list.replaceChildren(...order.map((target, index) => {
@@ -635,16 +779,16 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       const id = JSON.stringify(target);
       const row = el("li", undefined, "fallback-row");
       row.draggable = !locked();
-      row.ondragstart = event => { dragged = index; event.dataTransfer.effectAllowed = "move"; row.classList.add("dragging"); };
+      row.ondragstart = event => { dragged = index; event.dataTransfer!.effectAllowed = "move"; row.classList.add("dragging"); };
       row.ondragend = () => { dragged = null; row.classList.remove("dragging"); };
       row.ondragover = event => { if (dragged !== null) event.preventDefault(); };
       row.ondrop = event => { event.preventDefault(); if (dragged !== null) move(dragged, index); };
       const copy = el("div");
       copy.append(el("strong", item?.name ?? formatModelName(target.model)), el("small", item ? item.profile.label : "No longer available"));
-      const control = (name, symbol, run, disabled) => {
+      const control = (name: "up" | "down" | "remove", symbol: string, run: () => void, disabled?: boolean) => {
         const node = keyed(button("", run, "icon"), "fallback-" + name + ":" + id);
         node.append(icon(symbol));
-        node.ariaLabel = node.title = { up: "Move up", down: "Move down", remove: "Remove" }[name] + " · " + copy.firstElementChild.textContent;
+        node.ariaLabel = node.title = { up: "Move up", down: "Move down", remove: "Remove" }[name] + " · " + copy.firstElementChild!.textContent;
         node.disabled = disabled || locked();
         return node;
       };
@@ -656,9 +800,9 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     if (!order.length) list.append(el("li", "No fallbacks. A failed request is reported instead.", "muted"));
     if (!$("fallback-picker").hidden) renderPicker();
   }
-  function renderPicker(query = $("fallback-search")?.value ?? "") {
+  function renderPicker(query = $<HTMLInputElement | null>("fallback-search")?.value ?? "") {
     const host = $("fallback-picker");
-    if (!$("fallback-search")) {
+    if (!$<HTMLElement | null>("fallback-search")) {
       const label = el("label", "Add a fallback model");
       const input = el("input");
       input.id = "fallback-search";
@@ -668,7 +812,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       input.oninput = () => renderPicker();
       input.onkeydown = event => {
         if (event.key === "Escape") { event.stopPropagation(); host.hidden = true; $("edit-fallbacks").focus(); }
-        if (event.key === "Enter") { event.preventDefault(); host.querySelector(".fallback-choice")?.click(); }
+        if (event.key === "Enter") { event.preventDefault(); host.querySelector<HTMLElement>(".fallback-choice")?.click(); }
       };
       label.append(input);
       host.replaceChildren(label, el("div", undefined, "fallback-choices"));
@@ -677,7 +821,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     const used = new Set(order.map(target => JSON.stringify(target)));
     const open = allModels().filter(item => item.enabled && !isDefault(item) && !used.has(JSON.stringify({ provider: item.profile.id, model: item.id })) &&
       words.every(word => (item.name + " " + item.id + " " + item.profile.label).toLowerCase().includes(word)));
-    const choices = host.lastElementChild;
+    const choices = host.lastElementChild!;
     choices.replaceChildren(...open.slice(0, 30).map(item => {
       const choice = button("", () => {
         order.push({ provider: item.profile.id, model: item.id });
@@ -695,26 +839,26 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     host.hidden = !host.hidden;
     if (host.hidden) return;
     renderPicker("");
-    $("fallback-search").value = "";
+    $<HTMLInputElement>("fallback-search").value = "";
     $("fallback-search").focus();
   };
 
   // ---- Inspector ------------------------------------------------------------------------
-  const inspector = $("model-inspector");
-  const inspectorForm = $("model-inspector-form");
-  let inspected = null, inspectorBaseline = "", discardArmed = false;
+  const inspector = $<HTMLDialogElement>("model-inspector");
+  const inspectorForm = $<HTMLFormElement>("model-inspector-form");
+  let inspected: ModelItem | null = null, inspectorBaseline = "", discardArmed = false;
   const inspectorValues = () => JSON.stringify([...new FormData(inspectorForm)]);
-  function inspect(item, focus) {
+  function inspect(item: ModelItem, focus?: string) {
     inspected = item;
     discardArmed = false;
-    const saved = modelPreference(item.profile, item.id) ?? {};
+    const saved: DesktopModelPreference = modelPreference(item.profile, item.id) ?? {};
     const advertised = saved.discovered?.reasoning;
     const reported = Boolean(advertised && !advertised.levelsUnknown) || item.reasoning.source === "documented";
     $("model-inspector-title").textContent = item.name;
     $("model-inspector-id").textContent = item.profile.label + " · " + item.id;
     $("model-inspector-error").textContent = "";
     $("model-inspector-discard").textContent = "Cancel";
-    const group = (title, ...nodes) => {
+    const group = (title: string, ...nodes: Node[]) => {
       const block = el("fieldset", undefined, "inspector-group");
       block.append(el("legend", title), ...nodes);
       return block;
@@ -734,12 +878,12 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     const graded = configured?.levels?.some(level => !["none", "on"].includes(level));
     const initial = reported || !configured ? "automatic" : configured.reasoningSupported === false ? "unsupported"
       : configured.control === "thinking.type" ? "toggle" : "levels";
-    const support = field("Support", "support", initial, { choices: [["automatic", "Automatic"], ...(anthropic ? [] : [["toggle", "On/off switch"]]), ["levels", "Effort levels"], ["unsupported", "Not supported"]] });
+    const support = field("Support", "support", initial, { choices: [["automatic", "Automatic"], ...(anthropic ? [] : [["toggle", "On/off switch"]] as ChoiceOption[]), ["levels", "Effort levels"], ["unsupported", "Not supported"]] });
     support.lastElementChild.disabled = reported;
     if (reported) support.append(el("small", "Stated by the provider, so it cannot be changed here.", "muted"));
     const levels = el("div", undefined, "inspector-levels");
     levels.append(...reasoningLevels(anthropic ? "output_config.effort" : "reasoning_effort").map(level => {
-      const choice = field(effortLabel(level), "level", graded ? configured.levels.includes(level) : ["low", "medium", "high"].includes(level), { type: "checkbox" });
+      const choice = field(effortLabel(level), "level", graded ? configured!.levels.includes(level) : ["low", "medium", "high"].includes(level), { type: "checkbox" });
       choice.lastElementChild.value = level;
       choice.prepend(choice.lastElementChild);
       return choice;
@@ -748,7 +892,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     const syncReasoning = () => {
       const kind = support.lastElementChild.value;
       levels.hidden = kind !== "levels";
-      const modes = kind === "toggle" ? ["none", "on"] : kind === "levels" ? [...levels.querySelectorAll("input:checked")].map(input => input.value)
+      const modes = kind === "toggle" ? ["none", "on"] : kind === "levels" ? [...levels.querySelectorAll<HTMLInputElement>("input:checked")].map(input => input.value)
         : kind === "unsupported" ? [] : initial === "automatic" ? item.reasoning.modes.filter(mode => mode !== "default") : [];
       const chosen = standard.lastElementChild.value === "default" && !standard.dataset.ready ? item.reasoning.default : standard.lastElementChild.value;
       standard.lastElementChild.replaceChildren(...["default", ...modes].map(mode => new Option(effortLabel(mode), mode)));
@@ -761,12 +905,12 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     syncReasoning();
 
     const rates = saved.pricing;
-    const rate = (label, key, value) => field(label, key, value ?? "", { type: "number", min: 0, placeholder: "Not set" });
+    const rate = (label: string, key: PriceKey, value: number | undefined) => field(label, key, value ?? "", { type: "number", min: 0, placeholder: "Not set" });
     const priceFields = el("div", undefined, "fields");
     priceFields.append(rate("Input", "input", rates?.input), rate("Output", "output", rates?.output),
       rate("Cache read", "read", rates?.cache?.read), rate("Cache write", "write", rates?.cache?.write),
       field("Currency", "currency", rates?.currency ?? item.pricing?.currency ?? "USD", { pattern: "[A-Za-z]{3}", title: "Three-letter currency code" }));
-    for (const input of priceFields.querySelectorAll('input[type="number"]')) input.step = "any";
+    for (const input of priceFields.querySelectorAll<HTMLInputElement>('input[type="number"]')) input.step = "any";
     const shared = item.pricingSource === "config" ? "Currently " + priceText(item) + " from cost.prices in your configuration file. A price here overrides it." : "";
 
     const capabilities = el("div", undefined, "fields");
@@ -782,16 +926,16 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     $("model-inspector-body").replaceChildren(
       group("Identity", name, enabled), group("Limits", context, output), group("Reasoning", support, levels, standard),
       group("Price per 1M tokens", priceFields, el("small", shared || "Used for cost estimates. Penguin never downloads prices.", "muted")), group("Capabilities", capabilities));
-    if (locked()) for (const control of $("model-inspector-body").querySelectorAll("input, select")) control.disabled = true;
-    const remove = $("model-inspector-remove");
+    if (locked()) for (const control of $("model-inspector-body").querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select")) control.disabled = true;
+    const remove = $<HTMLButtonElement>("model-inspector-remove");
     remove.disabled = locked() || lastModel(item);
     remove.title = removeHelp(item);
-    const submit = inspectorForm.querySelector("[type=submit]");
+    const submit = inspectorForm.querySelector<HTMLButtonElement>("[type=submit]")!;
     submit.disabled = locked();
     describeDisabled(submit, lockNote());
     inspectorBaseline = inspectorValues();
     if (!inspector.open) inspector.showModal();
-    (focus ? inspectorForm.elements.namedItem(focus) : $("model-inspector-title")).focus();
+    (focus ? inspectorForm.elements.namedItem(focus) as HTMLElement : $("model-inspector-title")).focus();
   }
   /** Close, or ask once more while there are unsaved edits. */
   function closeInspector() {
@@ -808,7 +952,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   $("model-inspector-close").onclick = $("model-inspector-discard").onclick = closeInspector;
   $("model-inspector-remove").onclick = () => {
     inspector.close();
-    removeModel(inspected);
+    removeModel(inspected!);
   };
   inspectorForm.oninput = () => {
     if (!discardArmed) return;
@@ -818,49 +962,49 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   };
   inspectorForm.onsubmit = async event => {
     event.preventDefault();
-    const item = inspected, submit = event.submitter ?? inspectorForm.querySelector("[type=submit]");
+    const item = inspected, submit = (event.submitter ?? inspectorForm.querySelector("[type=submit]")) as HTMLButtonElement;
     const error = $("model-inspector-error");
     if (!item || submit.disabled) return;
-    const invalid = inspectorForm.querySelector(":invalid:not(fieldset)");
+    const invalid = inspectorForm.querySelector<HTMLInputElement>(":invalid:not(fieldset)");
     if (invalid) {
-      error.textContent = (invalid.closest("label")?.firstChild.textContent ?? "Field") + ": " + invalid.validationMessage;
+      error.textContent = (invalid.closest("label")?.firstChild!.textContent ?? "Field") + ": " + invalid.validationMessage;
       return invalid.focus();
     }
     const fields = inspectorForm.elements;
-    const value = name => fields.namedItem(name).value.trim();
+    const value = (name: string) => (fields.namedItem(name) as HTMLInputElement).value.trim();
     const empty = ["input", "output", "read", "write"].every(name => !value(name));
-    const support = fields.namedItem("support");
+    const support = fields.namedItem("support") as HTMLSelectElement;
     const chosen = value("default") === "default" ? null : value("default");
     const reasoning = support.disabled || support.value === "automatic" ? { default: chosen }
       : support.value === "unsupported" ? { supported: false }
       : support.value === "toggle" ? { toggle: { off: "none", on: "on" }, default: chosen }
-      : { supported: true, modes: [...inspectorForm.querySelectorAll('[name="level"]:checked')].map(input => input.value), default: chosen,
+      : { supported: true, modes: [...inspectorForm.querySelectorAll<HTMLInputElement>('[name="level"]:checked')].map(input => input.value), default: chosen,
         // Keep a separate off switch that was configured beside the effort levels.
         ...(modelPreference(item.profile, item.id)?.reasoning?.toggle ? { toggle: { off: "none", on: "on" } } : {}) };
     // "Automatic" drops an earlier configuration before the default is applied.
     const clears = !support.disabled && support.value === "automatic" && modelPreference(item.profile, item.id)?.reasoning;
-    const capabilities = Object.fromEntries(capabilityInfo.slice(1).filter(([key]) => !fields.namedItem("capability-" + key).disabled)
-      .map(([key]) => [key, { true: true, false: false }[value("capability-" + key)] ?? null]));
+    const capabilities = Object.fromEntries(capabilityInfo.slice(1).filter(([key]) => !(fields.namedItem("capability-" + key) as HTMLSelectElement).disabled)
+      .map(([key]) => [key, ({ true: true, false: false } as Record<string, boolean | undefined>)[value("capability-" + key)] ?? null]));
     submit.disabled = true;
     error.textContent = "";
     try {
-      await patch(item, { name: value("name"), contextWindow: value("contextWindow"), maxTokens: value("maxTokens"), enabled: fields.namedItem("enabled").checked,
+      await patch(item, { name: value("name"), contextWindow: value("contextWindow"), maxTokens: value("maxTokens"), enabled: (fields.namedItem("enabled") as HTMLInputElement).checked,
         pricing: empty ? null : { input: value("input"), output: value("output"), cache: { read: value("read"), write: value("write") }, currency: value("currency") },
         capabilities, reasoning: clears ? null : reasoning }, item.name + " saved");
       inspector.close();
-    } catch (failure) { error.textContent = failure.message; }
+    } catch (failure) { error.textContent = (failure as Error).message; }
     finally { submit.disabled = locked(); }
   };
 
   // ---- Page ------------------------------------------------------------------------------
-  function renderTools(items) {
+  function renderTools(items: ModelItem[]) {
     $("atelier-toolbar").hidden = !items.length;
     $("model-filters").replaceChildren(...modelFilters.map(([id, label]) => {
       const chip = keyed(button(label, () => { filter = id; render(); }, "filter-chip"), "filter-" + id);
       chip.setAttribute("aria-pressed", String(filter === id));
       return chip;
     }));
-    $("atelier-views").replaceChildren(...[["cards", "Cards"], ["matrix", "Reasoning"], ["pricing", "Pricing"]].map(([id, label]) => {
+    $("atelier-views").replaceChildren(...([["cards", "Cards"], ["matrix", "Reasoning"], ["pricing", "Pricing"]] as Array<[AtelierView, string]>).map(([id, label]) => {
       const tab = keyed(button(label, () => { view = id; render(); }, "filter-chip"), "view-" + id);
       tab.dataset.atelierView = id;
       tab.setAttribute("aria-pressed", String(view === id));
@@ -882,7 +1026,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     keepFocus(() => {
       const items = allModels();
       const visible = items.filter(matches);
-      const searching = Boolean($("model-filter-search").value.trim());
+      const searching = Boolean($<HTMLInputElement>("model-filter-search").value.trim());
       renderTools(items);
       renderHero();
       renderChat();
@@ -904,7 +1048,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
         (view === "cards" || !items.length ? container : view === "matrix" ? $("reasoning-matrix") : $("pricing-table")).replaceChildren(
           statePanel("empty", "No matching models", "Try another search or filter.", "Clear filters", () => {
             filter = "all";
-            $("model-filter-search").value = "";
+            $<HTMLInputElement>("model-filter-search").value = "";
             render();
           }));
       }
@@ -915,8 +1059,8 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       if (!$("models-danger").querySelector(".armed")) renderDanger();
     });
   }
-  let searchTimer;
-  $("model-filter-search").oninput = () => {
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  $<HTMLInputElement>("model-filter-search").oninput = () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(render, 120);
   };
@@ -925,16 +1069,16 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     render, inspect,
     renderChat: () => keepFocus(renderChat),
     /** Draw the row a link points to: tables on demand, cards beyond the first page, models behind a filter. */
-    reveal(anchor) {
+    reveal(anchor: string) {
       if (!state.boot) return;
-      const wanted = anchor === "reasoning" ? "matrix" : anchor === "pricing" ? "pricing" : anchor.startsWith("reasoning.") ? "cards" : null;
+      const wanted: AtelierView | null = anchor === "reasoning" ? "matrix" : anchor === "pricing" ? "pricing" : anchor.startsWith("reasoning.") ? "cards" : null;
       if (!wanted) return;
       const item = wanted === "cards" && allModels().find(entry => anchorOf(entry) === anchor);
       if (wanted === "cards" && !item) return;
       if (view === wanted && (!item || document.querySelector('[data-setting-id="models.' + CSS.escape(anchor) + '"]'))) return;
       view = wanted;
       filter = "all";
-      $("model-filter-search").value = "";
+      $<HTMLInputElement>("model-filter-search").value = "";
       if (item) expanded.add(item.profile.id);
       render();
     },

@@ -2,6 +2,8 @@
 // Live Markdown for the chat composer. The textarea keeps the Markdown source at
 // all times. This editor is a view of it: every edit turns the DOM into a list of
 // items, changes that list, writes Markdown, and patches only the nodes that differ.
+import type { ContextToken } from "./renderer-types.js";
+
 export const CHIP = "\uFFFC";
 export const PLACEHOLDER = "\u200b";
 const PUNCTUATION = /[!-/:-@[-`{-~\p{P}\p{S}]/u;
@@ -9,8 +11,14 @@ const LINK = /\[((?:\\.|[^[\]\\])+)\]\((https?:\/\/[^\s()<>\uFFFC]+(?:\([^\s()<>
 const BARE_URL = /https?:\/\/[^\s<>*~`()[\]\uFFFC]+/iy;
 const MAX_NESTING = 6;
 
-/** The composer keeps more on a token. This module only needs its text and place. */
-export interface ChipToken { text: string; at: number }
+/** A context chip of the composer. This module only needs its text and place. */
+export interface ChipToken {
+  text: string;
+  at: number;
+  file?: ContextToken["file"];
+  skill?: ContextToken["skill"];
+  excerpt?: ContextToken["excerpt"];
+}
 export interface Chip { token: ChipToken; node?: Node }
 
 /** The block format of a line, as its Markdown marker says. */
