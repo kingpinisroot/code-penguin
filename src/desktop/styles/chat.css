@@ -446,6 +446,7 @@
 .source-controls { display: flex; flex-wrap: wrap; gap: 8px; }
 .section-actions, .row-actions { display: flex; align-items: center; gap: 8px; }
 .section-actions { justify-content: space-between; }
+.section-actions + .section-actions { margin-top: 10px; }
 .row-actions { flex-wrap: wrap; }
 .section-block { padding: 16px 0; margin-top: 16px; border-top: 1px solid var(--stroke); }
 #builtin-tools .record:first-child { padding-top: 0; }
