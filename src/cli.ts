@@ -1,104 +1,23 @@
-import { hookId } from "./runtime/capabilities.js";
-import { runtimeLink } from "./sessions/index.js";
-import { SubagentTranscriptStore, type SubagentTranscript } from "./subagents/transcript.js";
 // Code Penguin: command-line interface.
 //
 // The CLI is intentionally thin: it loads layered configuration, constructs the
 // security/runtime objects, and delegates the agent loop to src/core/loop.ts.
 // All commands are usable without TTY; write approval is opt-in in headless mode.
 import fs from "node:fs";
-import fsPromises from "node:fs/promises";
-import path from "node:path";
-import { discoverCodexSkills } from "./skills/codex.js";
-import { readSkillActivation } from "./skills/activation.js";
-import { spawn, spawnSync } from "node:child_process";
-import { homedir } from "node:os";
-import { constants as fsConstants } from "node:fs";
-import { createInterface } from "node:readline/promises";
 
 import { VERSION } from "./version.js";
-import {
-  DEFAULT_CONFIG,
-  getConfigValue,
-  loadConfig,
-  readUserSettings,
-  readProjectSettings,
-  saveUserConfig,
-  withUserConfigLock,
-  setConfigValue,
-  untrustedProjectSettings,
-  type PenguinConfig,
-  type SandboxMode,
-  type SkillConfig,
-} from "./config/index.js";
-import { runAgentLoop, runStandaloneTool, type CompactionInfo, type LoopResult, type PriorCompaction, type ResponseMetadata } from "./core/loop.js";
-import { compactedMessages, compactionBoundary, COMPACTION_SUMMARY_LIMIT, type CompactionBoundary } from "./sessions/threads.js";
-import { resolveTelemetry, telemetryRequested } from "./telemetry/otel.js";
-import { DEFAULT_REPO_MAP_TOKENS, MAX_REPO_MAP_TOKENS } from "./context/repomap.js";
-import {
-  configuredTarget,
-  createProviderRoute,
-  type LlmProvider,
-  type ProviderSpec,
-} from "./llm/registry.js";
-import { isValidMaxTokens, MAX_OUTPUT_TOKENS_LIMIT, type ChatMessage, type ProviderStatus, type ProviderToolCall } from "./llm/provider.js";
 import { isContextLimitError } from "./llm/errors.js";
-import type { ReasoningMode } from "./llm/reasoning.js";
-import type { ProviderTarget } from "./llm/routing.js";
-import { PermissionEngine } from "./permissions/engine.js";
-import type { PermissionRule } from "./permissions/index.js";
-import { readRuntimeSettings } from "./runtime/settings.js";
-import { createRuntimeSandbox, type SandboxManager } from "./sandbox/manager.js";
-import { HookManager } from "./hooks/manager.js";
-import { HOOK_EVENTS, type HookDef, type HookEvent } from "./hooks/index.js";
-import { MemoryFileManager } from "./memory/filesystem.js";
-import {
-  appendResponseVariant,
-  appendSessionEvent,
-  chatSettings,
-  runtimeMessages,
-  createSession,
-  deleteSession,
-  exportSessionMarkdown,
-  listSessions,
-  loadSession,
-  messagesFromEvents,
-  redactSecretsInString,
-  type Session,
-  type SessionEvent,
-} from "./sessions/index.js";
-import {
-  createCheckpointStore,
-  type CheckpointMeta,
-} from "./checkpoints/index.js";
-import { McpManager, type McpResource } from "./mcp/client.js";
-import type { McpServerDef } from "./mcp/index.js";
-import { NullUI, type Ui } from "./ui/index.js";
-import { TTYUI } from "./ui/tty.js";
-import { sanitizeTerminalText } from "./ui/terminalText.js";
-import type { ToolApprover, PermissionMode } from "./core/loop.js";
-import { SubagentManager } from "./subagents/manager.js";
 import { DEFAULT_SUBAGENTS } from "./subagents/index.js";
-import { TOOL_REGISTRY } from "./tools/index.js";
-import type { AgentSource, SourceReference } from "./sources.js";
-import { activePluginComponents, PluginRegistry } from "./plugins/index.js";
-import { expandSkillArguments } from "./plugins/markdown.js";
 import { activateProject, importDesktopProjects, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry } from "./projects/index.js";
 import { runApplicationHost } from "./application/host.js";
-import { CHANGE_LIMITS, withoutPatches, type ChangeArtifact } from "./core/changes.js";
-
 import {
   boolFlag,
-  expandHome,
   HELP_TEXT,
   jsonLine,
   line,
-  maxTokensFlag,
   messageOf,
   parseArgs,
-  parseIntegerFlag,
   penguinHomeFromEnv,
-  stringFlag,
   workspaceFromFlags,
   write,
   type CliInput,
@@ -107,114 +26,13 @@ import {
   type MainOptions,
   type ParsedArgs,
 } from "./cli/args.js";
-
-export { HELP_TEXT, parseArgs, penguinHomeFromEnv, workspaceFromFlags, type MainOptions, type ParsedArgs };
-
-import {
-  askLine,
-  buildSecurity,
-  connectConfiguredMcp,
-  makeApprover,
-  makeUi,
-  mcpDefs,
-  prepareProvider,
-  readConfig,
-  runtimePlugins,
-  trustsProject,
-} from "./cli/runtime.js";
-
-import {
-  boundedChanges,
-  resolveSession,
-  sessionCommand,
-  sessionEventFor,
-  sessionHistory,
-} from "./cli/sessions.js";
-
-export { sessionHistory };
-
+import { sessionCommand, sessionHistory } from "./cli/sessions.js";
 import { runCommand } from "./cli/run.js";
-
 import { checkpointCommand, runDoctor, tuiCommand } from "./cli/doctor.js";
-
 import { configCommand, initCommand } from "./cli/config.js";
+import { mcpCommand } from "./cli/mcp.js";
 
-
-async function mcpCommand(ctx: Ctx): Promise<number> {
-  const config = await readConfig(ctx);
-  const defs = mcpDefs(config);
-  const sub = ctx.args.shift() ?? "list";
-  if (sub === "list" || sub === "ls") {
-    const rows = Object.entries(defs).map(([name, def]) => ({
-      name,
-      transport: def.transport,
-      target: def.transport === "stdio" ? [def.command, ...(def.args ?? [])].filter(Boolean).join(" ") : def.url,
-      disabled: Boolean(def.disabled),
-    }));
-    if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, rows);
-    else if (rows.length === 0) line(ctx.stdout, "no MCP servers configured");
-    else for (const row of rows) line(ctx.stdout, `${row.disabled ? "off" : "on "} ${row.name} (${row.transport}) ${row.target ?? ""}`);
-    return 0;
-  }
-  if (Object.keys(defs).length === 0) throw new Error("no MCP servers configured");
-
-  const plugins = await runtimePlugins(ctx);
-  const security = await buildSecurity(ctx, config, undefined, plugins.hooks, plugins.pluginRoots);
-  if (!security.sandbox.permitsExternalMcp()) throw new Error("MCP is disabled by the sandbox policy.");
-  const manager = new McpManager();
-  const controller = new AbortController();
-  const interrupt = () => controller.abort();
-  process.on("SIGINT", interrupt);
-  try {
-    const result = await manager.connectAll(defs, {
-      env: security.sandbox.sanitizeEnv(ctx.env as NodeJS.ProcessEnv), sandbox: security.sandbox, signal: controller.signal,
-    });
-    for (const failure of result.errors) line(ctx.stderr, `MCP unavailable: ${failure.server}: ${failure.error}`);
-    if (result.connected.length === 0) throw new Error("no MCP servers connected");
-    if (sub === "tools") {
-      const tools = await manager.tools();
-      if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, tools);
-      else for (const tool of tools) line(ctx.stdout, `${tool.name}\t${tool.description}`);
-      return 0;
-    }
-    if (sub === "test") {
-      const name = ctx.args.shift();
-      if (name && !manager.list().includes(name)) throw new Error(`MCP server not connected: ${name}`);
-      line(ctx.stdout, `connected: ${manager.list().join(", ")}`);
-      for (const tool of await manager.tools()) line(ctx.stdout, `  tool ${tool.name}`);
-      return 0;
-    }
-    if (sub === "call") {
-      const tool = ctx.args.shift();
-      const rawArgs = ctx.args.join(" ") || "{}";
-      if (!tool) throw new Error("mcp call requires a qualified tool name");
-      let args: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(rawArgs);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("object required");
-        args = parsed as Record<string, unknown>;
-      } catch {
-        throw new Error("mcp call arguments must be a JSON object");
-      }
-      const call = await runStandaloneTool({ id: "mcp-cli", name: tool, args }, {
-        workspace: ctx.workspace, prompt: tool, permissionMode: security.mode, permissionEngine: security.permissions,
-        sandboxManager: security.sandbox, hookManager: security.hooks, mcpManager: manager, memoryManager: security.memory,
-        approveTool: makeApprover(ctx, security), signal: controller.signal,
-      });
-      if (call.error) throw new Error(call.error);
-      const resultValue = JSON.parse(call.content);
-      if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, resultValue);
-      else for (const block of resultValue.content) {
-        line(ctx.stdout, block.type === "text" ? block.text : JSON.stringify(block));
-      }
-      return resultValue.isError ? 1 : 0;
-    }
-    throw new Error(`unknown mcp command: ${sub}`);
-  } finally {
-    process.off("SIGINT", interrupt);
-    await manager.closeAll();
-  }
-}
+export { HELP_TEXT, parseArgs, penguinHomeFromEnv, sessionHistory, workspaceFromFlags, type MainOptions, type ParsedArgs };
 
 /* -------------------------------------------------------------------------- */
 /* Main                                                                        */
