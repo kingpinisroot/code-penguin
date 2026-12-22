@@ -28,9 +28,14 @@ jobs:
         # Ubuntu 24.04 blocks unprivileged user namespaces, which Bubblewrap needs.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap ripgrep
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --unshare-all --ro-bind / / true
+          # The sandbox sees /usr (without /usr/local) but not the tool cache, so Node moves to /usr/lib.
+          sudo mkdir -p /usr/lib/ci-node
+          sudo cp -a "$(dirname "$(dirname "$(command -v node)")")"/. /usr/lib/ci-node/
+          sudo ln -sf /usr/lib/ci-node/bin/node /usr/bin/node
+          echo /usr/lib/ci-node/bin >> "$GITHUB_PATH"
       - run: npm ci
       - run: npm run typecheck
       - run: npm test -- --test-reporter=dot
