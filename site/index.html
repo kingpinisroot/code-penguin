@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en" data-system="penguin" data-accent="green" data-mode="dive">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code Penguin: five coding agents, one Linux desktop</title>
+  <meta name="description" content="Code Penguin is a Linux desktop workspace for coding agents. Run Penguin, Claude Code, Codex, OpenCode and Antigravity in one chat, with shell commands kept inside your project.">
+  <meta property="og:title" content="Code Penguin">
+  <meta property="og:description" content="Five coding agents, one Linux desktop.">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#f6f8f9">
+  <link rel="icon" type="image/png" href="./assets/code-penguin.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<!-- Runtime marks come from src/desktop/partials/icons.svg. The birds are the app icon, traced into paths so the wings and face can move. -->
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-penguin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke-width="1.7" d="M7 8 8 4l4-2 4 2 1 4-5 4ZM7 8l-3 5-1 6 3-3 2 5 4 1 4-1 2-5 3 3-1-6-3-5M6 16l2-6m10 6-2-6"/>
+    <path fill="currentColor" stroke="none" d="m9.5 7 2.5 3 2.5-3Z"/>
+  </symbol>
+  <symbol id="i-codex" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd">
+    <path clip-rule="evenodd" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"/>
+  </symbol>
+  <symbol id="i-opencode" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/></symbol>
+  <symbol id="i-claude" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd">
+    <path clip-rule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z"/>
+  </symbol>
+  <symbol id="i-antigravity" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd">
+    <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>
+  </symbol>
+
+  <symbol id="bird" viewBox="0 0 120 150">
+    <g class="wing wing-l"><path fill="#fff" d="M32.5 54.5 8.5 84.1 2.2 129.3 24.3 105.8 28.8 100.8 45.4 65.1Z"/><path d="M36.6 57.9 11 86.2 5.5 121.5 7.8 119.3 22.8 100.6 41.6 62.3Z"/></g>
+    <g class="wing wing-r"><path fill="#fff" d="M87.5 54.5 111.5 84.1 117.8 129.3 95.7 105.8 91.2 100.8 74.6 65.1Z"/><path d="M83.4 57.9 109 86.2 114.5 121.5 112.2 119.3 97.2 100.6 78.4 62.3Z"/></g>
+    <path fill="#fff" d="M37.2 134.3 26 141.3 21.6 147 53.4 147 51.8 144 55.6 144ZM82.8 134.3 94 141.3 98.4 147 66.7 147 68.2 144 64.4 144Z"/><path d="M41.2 136.2 27.5 144 54.9 144ZM78.8 136.2 92.5 144 65.1 144Z"/>
+    <path fill="#fff" d="M60 7.2 87.4 24.8 93.2 48.2 87.5 54.5 78.4 62.1 97.2 100.6 95.9 106 87.4 131 82.8 134.3 60.2 147 37.2 134.3 32.8 131.2 24.3 105.8 22.8 100.6 41.6 62.3 32.5 54.5 26.8 48.2 32.6 24.8Z"/><path d="M60 12.1 35.7 27.3 30.6 47.1 58.5 74.6 45.4 65.1 28.8 100.8 36.1 128 60.2 143.4 84.1 128 91.2 100.5 74.6 65.1 61.5 74.6 89.6 47.1 84.3 27.3Z"/>
+    <g class="face" fill="#fff"><path d="M42.3 31.7 53 37.6 53 39.8 42.3 45.7 42.3 42.3 48.6 38.7 42.3 35.1ZM60 45 67.4 48 60 59.4 52.6 48Z"/><path class="cursor" d="M65.9 41.5 78.2 41.5 78.2 44.6 65.9 44.6Z"/></g>
+  </symbol>
+  <symbol id="swim" viewBox="0 0 160 100">
+    <g stroke="#fff" stroke-width="4.5">
+      <path class="fin fin-a" d="M106 33 84 9 50 3 70 32Z"/>
+      <path class="fin fin-b" d="M106 67 84 91 50 97 70 68Z"/>
+      <path d="M26 42 10 33 5 45ZM26 58 10 67 5 55Z"/>
+      <path d="M112 34 64 25 28 36 12 50 28 64 64 75 112 66Z"/>
+      <path d="M149 50 137 32 114 27 93 50 114 73 137 68Z"/>
+    </g>
+    <path fill="#fff" d="m148 41 12 9-12 9 4-9Z"/>
+    <path fill="none" stroke="#fff" stroke-width="3.6" d="m110 43 9 6-9 6"/><path class="cursor" fill="none" stroke="#fff" stroke-width="3.6" d="M123 56h12"/>
+  </symbol>
+  <symbol id="fish" viewBox="0 0 44 24">
+    <path fill="currentColor" d="M44 12C38 3 27 0 19 4c-4 2-6 4-8 6L1 3c2 6 2 12 0 18l10-7c2 2 4 4 8 6 8 4 19 1 25-8Z"/>
+    <circle cx="35" cy="10" r="1.8" fill="var(--canvas)"/>
+  </symbol>
+</svg>
+
+<header class="bar" id="bar" data-scheme="light">
+  <a class="brand" href="#top"><img src="./assets/code-penguin.png" width="32" height="32" alt=""><span>Code Penguin</span></a>
+  <nav class="profile" id="profile" aria-label="Page sections">
+    <svg viewBox="0 0 280 40" aria-hidden="true" focusable="false">
+      <path class="profile-sea" d="M8 8H272"/>
+      <path class="profile-curve" id="profile-curve" d="M8 8C40 8 44 20 69 20S100 30 120 30 144 35 164 35 190 26 208 26 232 14 247 14 260 8 272 8"/>
+      <circle class="profile-dot" id="profile-dot" r="5" cx="8" cy="8"/>
+    </svg>
+    <span class="where" id="where" aria-hidden="true"></span>
+    <ol>
+      <li style="left:24.6%;top:50%"><a href="#runtimes"><span>Runtimes</span></a></li>
+      <li style="left:42.9%;top:75%"><a href="#sandbox"><span>Sandbox</span></a></li>
+      <li style="left:58.6%;top:87.5%"><a href="#limits"><span>Test it</span></a></li>
+      <li style="left:74.3%;top:65%"><a href="#workbench"><span>Workbench</span></a></li>
+      <li style="left:88.2%;top:35%"><a href="#colors"><span>Colors</span></a></li>
+    </ol>
+  </nav>
+  <a class="btn btn-small" href="#install">Install</a>
+</header>
+
+<canvas id="bubbles" aria-hidden="true"></canvas>
+<div class="diver" id="diver" aria-hidden="true" hidden>
+  <svg class="diver-bird" viewBox="0 0 120 150"><use href="#bird"/><use class="mark" href="#i-penguin" x="45" y="89" width="30" height="30"/></svg>
+  <svg class="diver-swim" viewBox="0 0 160 100"><use href="#swim"/><use class="mark" href="#i-penguin" x="61" y="39" width="22" height="22"/></svg>
+</div>
+
+<main id="main">
+
+  <section class="zone hero" id="top" data-depth="light" data-scheme="light" aria-labelledby="hero-title">
+    <div class="wrap hero-copy">
+      <h1 id="hero-title"><span>Five coding agents. </span><span>One Linux desktop.</span></h1>
+      <p class="lede">Code Penguin runs its own agent and the official Claude Code, Codex, OpenCode and Antigravity CLIs in one chat. Unless you choose Full Access, shell commands run in a sandbox that hides the rest of your files.</p>
+      <div class="actions">
+        <a class="btn" href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download for Linux</a>
+        <a class="link" href="https://github.com/kingpinisroot/code-penguin">Read the source</a>
+      </div>
+      <p class="fine">Early access, MIT licensed, for Ubuntu and Debian on amd64. This page describes version 0.6.0.</p>
+    </div>
+
+    <div class="shelf">
+      <svg class="shelf-ice" viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true">
+        <path class="ice-face" d="M42 22 120 6 1000 0v200H0L18 90Z"/>
+        <path class="ice-shade" d="M42 22 18 90 0 200h210L150 96Z"/>
+        <path class="ice-tint" d="m520 200 70-120 150-22 260 34v108Z"/>
+        <path class="ice-top" d="M42 22 120 6 1000 0v14L150 30Z"/>
+      </svg>
+      <fieldset class="birds" id="birds">
+        <legend class="sr">Choose which runtime leads</legend>
+        <label class="bird"><input type="radio" name="lead" value="penguin" checked><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-penguin" x="45" y="89" width="30" height="30"/></svg><span class="sr">Penguin</span></label>
+        <label class="bird"><input type="radio" name="lead" value="claude"><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-claude" x="46" y="90" width="28" height="28"/></svg><span class="sr">Claude Code</span></label>
+        <label class="bird"><input type="radio" name="lead" value="codex"><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-codex" x="46" y="90" width="28" height="28"/></svg><span class="sr">Codex</span></label>
+        <label class="bird"><input type="radio" name="lead" value="opencode"><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-opencode" x="46" y="90" width="28" height="28"/></svg><span class="sr">OpenCode</span></label>
+        <label class="bird"><input type="radio" name="lead" value="antigravity"><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-antigravity" x="46" y="90" width="28" height="28"/></svg><span class="sr">Antigravity</span></label>
+      </fieldset>
+      <p class="carving" id="carving" aria-live="polite"><strong>Penguin goes first.</strong> <span>The built-in agent loop, using the model providers you set up. Pick another bird, then scroll.</span></p>
+    </div>
+  </section>
+
+  <section class="zone plunge" data-depth="dark" data-scheme="dark" aria-label="Under the surface">
+    <svg class="wave" id="wave" viewBox="0 0 1200 60" preserveAspectRatio="none" aria-hidden="true"><path class="wave-fill" d="M0 40H1200V60H0Z"/><path class="wave-line" d="M0 40H1200"/></svg>
+    <svg class="berg" viewBox="0 0 1000 900" preserveAspectRatio="none" aria-hidden="true">
+      <defs><linearGradient id="berg-fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset=".95" stop-color="#fff" stop-opacity="0"/></linearGradient><mask id="berg-mask"><rect width="1000" height="900" fill="url(#berg-fade)"/></mask></defs>
+      <g mask="url(#berg-mask)">
+        <path class="berg-a" d="M0 0h1000v900H640L470 720 380 460 170 250Z"/>
+        <path class="berg-b" d="M210 0 170 250 380 460 560 210Z"/>
+        <path class="berg-c" d="m560 210 440-90v430L720 610 380 460Z"/>
+      </g>
+    </svg>
+    <div class="wrap">
+      <p class="statement">The chat is only the surface. Every command an agent runs passes through layers on its way down, and you can check each one.</p>
+    </div>
+  </section>
+
+  <section class="zone lanes" id="runtimes" data-depth="dark" data-scheme="dark" aria-labelledby="lanes-title">
+    <div class="wrap split">
+      <h2 id="lanes-title" style="--w:560">One leads. The&nbsp;others swim in the background.</h2>
+      <p>Any runtime can hand a task to another. Up to four work at once, and sixteen more can wait in line. A delegate starts fresh, keeps the chat’s permissions and can’t delegate any further.</p>
+    </div>
+
+    <div class="lane-track" id="lane-track">
+      <div class="lane-stage" id="lane-stage">
+        <div class="wrap lane-inner">
+          <div class="lane-head">
+            <div class="tabs" role="group" aria-label="Example task" id="scenarios">
+              <button type="button" data-scenario="refactor" aria-pressed="true">Refactor</button>
+              <button type="button" data-scenario="review" aria-pressed="false">Blind review</button>
+              <button type="button" data-scenario="bugfix" aria-pressed="false">Bugfix</button>
+            </div>
+            <p class="lane-hint">Scroll to run it</p>
+          </div>
+          <div class="pool" id="pool"></div>
+          <ol class="log" id="log"></ol>
+          <p class="fine">A scripted example. The runtimes, tool names and limits are real. The tasks are made up.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="wrap split handoff">
+      <h3>Or give the whole chat to another runtime.</h3>
+      <div>
+        <p>Pick a different one in the composer and the chat carries on, with the same title, draft and transcript. The new runtime gets a summary of up to 12&nbsp;KiB: the goal, decisions, open tasks and recent messages.</p>
+        <p>The summary sits in the transcript, so you can open it and read what was passed on. Private reasoning and attachments are left out.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="zone sandbox" id="sandbox" data-depth="dark" data-scheme="dark" aria-labelledby="sandbox-title">
+    <div class="wrap">
+      <h2 id="sandbox-title" style="--w:640">A bubble closes around your project.</h2>
+      <p class="lede">Under Read Only and Workspace Write, Code Penguin starts shell commands inside Bubblewrap. This is what a command can reach, one layer at a time.</p>
+    </div>
+    <div class="wrap bubble-grid" id="bubble-grid">
+      <div class="bubble-stage" aria-hidden="true">
+        <div class="bubble-box" id="bubble-box">
+          <svg class="reach" id="reach"></svg>
+        </div>
+        <ul class="legend"><li class="l-ok">Read and write</li><li class="l-ro">Read only</li><li class="l-shut">Out of reach</li></ul>
+      </div>
+      <ol class="steps" id="steps">
+        <li><h3>On the host, a shell can reach everything you can.</h3><p>Keys, sign-ins, other projects. A command that runs as you has your account’s permissions.</p></li>
+        <li><h3>The project moves to <code>/workspace</code>.</h3><p>Each command gets its own user, mount, process, IPC, hostname and cgroup namespaces. System tools under <code>/usr</code> come along, read-only.</p></li>
+        <li><h3>Your home folder isn’t there.</h3><p>It isn’t mounted at all. <code>ls ~/.ssh</code> answers “No such file or directory”. The shell gets a fresh home and temp folder of its own.</p></li>
+        <li><h3>Credentials in the project stay shut.</h3><p><code>.env</code>, <code>.npmrc</code>, <code>.netrc</code> and similar files are masked before the shell starts. <code>.env.example</code> stays readable.</p></li>
+        <li><h3>Git works. What Git runs is locked.</h3><p>With Workspace Write, agents commit under your own name and email. Hooks and repository config can’t be changed.</p></li>
+        <li><h3>Some calls never reach the kernel.</h3><p>A seccomp filter refuses keyring calls, <code>ptrace</code>, <code>bpf</code>, <code>perf</code> and <code>io_uring</code>, and any socket that isn’t IP.</p></li>
+      </ol>
+    </div>
+    <div class="wrap split">
+      <h3>If the bubble can’t form, the command doesn’t run.</h3>
+      <div>
+        <p>A missing Bubblewrap, a failed mount or a failed filter blocks the command. The sandbox never quietly falls back to the host.</p>
+        <p>Claude Code, OpenCode and Antigravity use the same shell. Where it isn’t available, they keep their own and you’re asked about every command. Codex has its own sandbox, under permission profiles from Code Penguin that hide the rest of your disk too.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="zone sounding" id="limits" data-depth="dark" data-scheme="dark" aria-labelledby="limits-title">
+    <div class="wrap">
+      <h2 id="limits-title" style="--w:720">Drop a command. See&nbsp;where it stops.</h2>
+      <div class="sound-grid">
+        <div class="sound-controls">
+          <fieldset class="presets" id="presets">
+            <legend>Permission preset</legend>
+            <label><input type="radio" name="preset" value="ro"><span>Read Only</span></label>
+            <label><input type="radio" name="preset" value="ww" checked><span>Workspace Write</span></label>
+            <label><input type="radio" name="preset" value="fa"><span>Full Access</span></label>
+          </fieldset>
+          <p class="preset-note" id="preset-note">Commands can read and change this project.</p>
+          <fieldset class="probes" id="probes"><legend>What the agent tries</legend></fieldset>
+        </div>
+        <div class="strata-col">
+          <div class="strata" id="strata" aria-hidden="true">
+            <div class="stratum"><b>Rules</b><span>Deny rules, tools that always ask, the dangerous-command check</span></div>
+            <div class="stratum"><b>File tools</b><span>Path and symlink checks</span></div>
+            <div class="stratum boxed"><b>Bubblewrap</b><span>What is mounted, and how</span></div>
+            <div class="stratum boxed"><b>seccomp</b><span>Which system calls get through</span></div>
+            <div class="stratum"><b>Your kernel</b><span>The command runs</span></div>
+            <div class="plumb" id="plumb"><i></i></div>
+          </div>
+          <div class="verdict" id="verdict" aria-live="polite"></div>
+        </div>
+      </div>
+      <p class="fine">Results are for Penguin’s own runtime in 0.6.0.</p>
+    </div>
+    <div class="wrap seabed">
+      <h2 style="--w:840">The seabed is your kernel, and it’s shared.</h2>
+      <div class="split">
+        <p class="lede">So here is what the sandbox doesn’t do.</p>
+        <ul class="plain">
+          <li>It doesn’t limit CPU, memory or disk use.</li>
+          <li>In the desktop app, its shells can use the network. The CLI blocks that by default.</li>
+          <li>The dangerous-command check is a heuristic. It can miss things.</li>
+          <li>For code you don’t trust at all, use a VM or a container.</li>
+        </ul>
+      </div>
+      <p><a class="link" href="https://github.com/kingpinisroot/code-penguin/blob/main/docs/SANDBOX.md">Read the full sandbox guide</a></p>
+    </div>
+  </section>
+
+  <section class="zone workbench" id="workbench" data-depth="dark" data-scheme="dark" aria-labelledby="workbench-title">
+    <div class="wrap">
+      <div class="split">
+        <h2 id="workbench-title" style="--w:640">Your hands stay on the keyboard.</h2>
+        <p>The lit keys are Code Penguin’s default shortcuts. Click one, or click the keyboard and press the letter. You can record your own combinations in Settings.</p>
+      </div>
+      <div class="board" id="board" role="group" aria-label="Keyboard shortcuts">
+        <div class="readout" id="readout" aria-live="polite"></div>
+        <div class="keys" id="keys"></div>
+      </div>
+      <dl class="aboard">
+        <div><dt>A worktree for each chat</dt><dd>A new chat can work on its own <code>penguin/&lt;chat&gt;</code> branch, so several chats share a project without touching each other’s files.</dd></div>
+        <div><dt>Git with a preview</dt><dd>Stage files, hunks or single lines. A push or pull request shows what it will send first. The panel never resets or discards your changes.</dd></div>
+        <div><dt>Secrets by name</dt><dd>Agents ask for a key through a private form. They see its name, never its value, and it stays in memory for that chat.</dd></div>
+        <div><dt>Browser, skills, plugins, MCP, hooks</dt><dd>The browser runs in its own isolated session. Hooks and servers from a project stay off until you trust that project.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="zone colors" id="colors" data-depth="dark" data-scheme="dark" aria-labelledby="colors-title">
+    <div class="core-track" id="core-track">
+      <div class="core-stage" id="core-stage">
+        <div class="core-layer" id="core-layer" data-depth="dark" data-scheme="dark">
+          <div class="wrap core-inner">
+            <h2 id="colors-title" style="--w:560">Six kinds of ice, dark below and light above.</h2>
+            <p class="core-lede">These are the app’s own system colors. Pick one and this whole page changes with it.</p>
+            <fieldset class="cores" id="cores"><legend class="sr">System color</legend></fieldset>
+            <div class="core-controls">
+              <fieldset class="accents" id="accents"><legend>Accent</legend></fieldset>
+              <fieldset class="modes" id="modes">
+                <legend>Appearance</legend>
+                <label><input type="radio" name="mode" value="dive" checked><span>Follow the dive</span></label>
+                <label><input type="radio" name="mode" value="light"><span>Light</span></label>
+                <label><input type="radio" name="mode" value="dark"><span>Dark</span></label>
+              </fieldset>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="zone install" id="install" data-depth="light" data-scheme="light" aria-labelledby="install-title">
+    <div class="wrap install-grid">
+      <div class="install-side">
+        <h2 id="install-title" style="--w:500">Back on the ice. Install&nbsp;it.</h2>
+        <p>You need Linux on x86_64. Protected shells need Bubblewrap from your distribution, which the desktop package recommends.</p>
+        <h3>Bring your own CLIs</h3>
+        <p>Penguin works on its own with a model provider. For the other four, install the official CLI and sign in once:</p>
+        <ul class="logins" id="logins">
+          <li><svg aria-hidden="true"><use href="#i-claude"/></svg><span>Claude Code</span><code>claude auth login</code></li>
+          <li><svg aria-hidden="true"><use href="#i-codex"/></svg><span>Codex</span><code>codex login</code></li>
+          <li><svg aria-hidden="true"><use href="#i-opencode"/></svg><span>OpenCode</span><code>opencode auth login</code></li>
+          <li><svg aria-hidden="true"><use href="#i-antigravity"/></svg><span>Antigravity</span><code>agy acp --login</code></li>
+        </ul>
+      </div>
+      <div class="install-main">
+        <div class="tabs" role="tablist" aria-label="Install method" id="install-tabs">
+          <button type="button" role="tab" id="tab-deb" aria-controls="panel-deb" aria-selected="true">Desktop</button>
+          <button type="button" role="tab" id="tab-cli" aria-controls="panel-cli" aria-selected="false" tabindex="-1">CLI</button>
+          <button type="button" role="tab" id="tab-tui" aria-controls="panel-tui" aria-selected="false" tabindex="-1">Terminal UI</button>
+        </div>
+        <div class="panel" role="tabpanel" id="panel-deb" aria-labelledby="tab-deb" tabindex="0">
+          <h3>From a release</h3>
+          <p>Get the <code>.deb</code> and <code>SHA256SUMS</code> from the <a class="link" href="https://github.com/kingpinisroot/code-penguin/releases/latest">latest release</a>, then run this in the same folder with the version you downloaded:</p>
+          <pre class="cmd"><code>sha256sum --check SHA256SUMS
+sudo apt install ./code-penguin-desktop_&lt;version&gt;_amd64.deb</code></pre>
+          <h3>Or build 0.6.0 yourself</h3>
+          <p>Needs Node.js 22.12+, Bun 1.4.5+, <code>python3</code>, <code>make</code> and <code>g++</code>.</p>
+          <pre class="cmd"><code>git clone https://github.com/kingpinisroot/code-penguin.git
+cd code-penguin
+npm ci
+npm run package:deb
+sudo apt install \
+  ./dist/packages/code-penguin-desktop_0.6.0_amd64.deb</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" tabindex="0" hidden>
+          <h3>The <code>penguin</code> command</h3>
+          <p>Needs Node.js 20+. It installs into <code>~/.local</code> and never uses <code>sudo</code>.</p>
+          <pre class="cmd"><code>git clone https://github.com/kingpinisroot/code-penguin.git
+cd code-penguin
+npm ci
+./install.sh</code></pre>
+          <h3>Check the setup, then try it</h3>
+          <p><code>penguin doctor</code> also tests the sandbox with a real probe.</p>
+          <pre class="cmd"><code>penguin doctor
+export DEEPSEEK_API_KEY="your-key"
+penguin run "Explain the failing test and propose a fix"</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="panel-tui" aria-labelledby="tab-tui" tabindex="0" hidden>
+          <h3>In your terminal</h3>
+          <p>The desktop package includes it. It needs Node.js 20+ and Bun 1.4.5+ on your <code>PATH</code>, and it shares sessions and projects with the desktop app.</p>
+          <pre class="cmd"><code>code-penguin-tui</code></pre>
+          <p>Type <code>/</code> to see every command. <kbd>Ctrl</kbd> <kbd>P</kbd> opens the action palette, <kbd>Ctrl</kbd> <kbd>O</kbd> the project switcher.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="zone foot" data-depth="light" data-scheme="light">
+  <div class="huddle" id="huddle" aria-hidden="true"></div>
+  <div class="foot-ice">
+    <div class="wrap foot-grid">
+      <p>Code Penguin is MIT licensed. © 2026 Penguin Team.</p>
+      <nav aria-label="Documentation">
+        <a href="https://github.com/kingpinisroot/code-penguin">GitHub</a>
+        <a href="https://github.com/kingpinisroot/code-penguin/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/kingpinisroot/code-penguin/blob/main/docs/INSTALL.md">Installation</a>
+        <a href="https://github.com/kingpinisroot/code-penguin/blob/main/docs/RUNTIMES.md">Runtimes</a>
+        <a href="https://github.com/kingpinisroot/code-penguin/blob/main/docs/SANDBOX.md">Sandbox</a>
+        <a href="https://github.com/kingpinisroot/code-penguin/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+      </nav>
+      <p>Claude Code, Codex, OpenCode and Antigravity belong to their own makers. Code Penguin starts the copies you installed.</p>
+    </div>
+  </div>
+</footer>
+<noscript><p class="noscript">The interactive parts of this page need JavaScript. Everything they show is also in the project’s documentation on GitHub.</p></noscript>
+</body>
+</html>
