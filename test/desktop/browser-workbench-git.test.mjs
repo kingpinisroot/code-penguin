@@ -150,6 +150,9 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       search.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".session-row .session span")].map((node) => node.textContent)`), ["Workbench fixture"]);
+    // A collapsed sidebar has no visible row, so the pending search refresh would drop the preview.
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
+    await waitFor(() => evaluate(`document.querySelector(".session-row .session")?.getClientRects().length > 0`), "visible chat row");
     await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseenter"))`);
     await waitFor(() => evaluate(`document.querySelector(".session-preview")?.textContent.includes("Original answer.")`), "session hover preview");
     const preview = await evaluate(`(() => {
