@@ -82,14 +82,15 @@ export const PAGE_SCRIPTS = Object.freeze({
     const found = lookup(ref);
     if (found.error) return found;
     const el = found.el;
-    el.scrollIntoView({ block: "center", inline: "center" });
+    const hasViewport = window.innerWidth > 0 && window.innerHeight > 0;
+    if (hasViewport) el.scrollIntoView({ block: "center", inline: "center" });
     const box = el.getBoundingClientRect();
     const x = box.left + box.width / 2;
     const y = box.top + box.height / 2;
-    const hit = document.elementFromPoint(x, y);
-    const covered = !visible(el) || !hit || !(hit === el || el.contains(hit) || hit.closest?.("label")?.control === el);
+    const hit = hasViewport ? document.elementFromPoint(x, y) : null;
+    const covered = !visible(el) || (hasViewport && (!hit || !(hit === el || el.contains(hit) || hit.closest?.("label")?.control === el)));
     const item = describe(el, ref);
-    return { x, y, covered, info: { tag: el.tagName.toLowerCase(), role: item.role, name: item.name, type: item.type,
+    return { x, y, covered, hasViewport, info: { tag: el.tagName.toLowerCase(), role: item.role, name: item.name, type: item.type,
       href: item.href, inForm: Boolean(el.form || el.closest("form")), submits: Boolean(item.submits), fillable: fillable(el),
       autocomplete: el.getAttribute("autocomplete") || undefined, disabled: Boolean(item.disabled) } };
   }`, ref),

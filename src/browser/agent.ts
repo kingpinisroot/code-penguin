@@ -539,7 +539,8 @@ export class BrowserAgent {
     if (typeof raw.error === "string") throw new BrowserActionError((REF_ERRORS[raw.error] ?? REF_ERRORS.unknown)(ref));
     const x = Number(raw.x);
     const y = Number(raw.y);
-    return { x, y, covered: raw.covered === true || !Number.isFinite(x) || !Number.isFinite(y), info: sanitizeInfo(raw.info) };
+    return { x, y, covered: raw.covered === true || !Number.isFinite(x) || !Number.isFinite(y),
+      hasViewport: raw.hasViewport !== false, info: sanitizeInfo(raw.info) };
   }
 
   private async confirmIfNeeded(decision: ActionDecision, args: Record<string, unknown>, context: BrowserExecuteContext, signal?: AbortSignal) {
@@ -646,7 +647,7 @@ export class BrowserAgent {
         }
         if (action.kind === "click") {
           if (target.covered) throw new BrowserActionError(`Element ${action.ref} is covered by another element or not visible.`);
-          if (page.state().visible) await page.click(target.x, target.y);
+          if (page.state().visible && target.hasViewport) await page.click(target.x, target.y);
           else await this.expectOk(await page.evaluate(PAGE_SCRIPTS.click(action.ref)), action.ref);
         } else {
           const filled = await page.evaluate(PAGE_SCRIPTS.fill(action.ref, action.value, action.submit)) as Record<string, unknown>;
