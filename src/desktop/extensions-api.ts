@@ -479,35 +479,47 @@ export async function handlePluginRoute(request: IncomingMessage, response: Serv
       json(response, { plugin: pluginSummary(plugin) });
       return true;
     }
-    operationGuard();
-    if (request.method === "DELETE" && !section && [...runPlugins.values()].some((ids) => ids.has(id))) {
-      throw new RequestError(409, "An active run uses this plugin. Disable it now, or uninstall it after the run ends.", "plugin_in_use",
-        { runs: [...runPlugins].filter(([, ids]) => ids.has(id)).map(([runId]) => runId) });
+    const runExclusive = async (action: () => Promise<void>) => {
+      ctx.deleting = true;
+      try {
+        await action();
+      } catch (error) {
+        if (error instanceof Error && "status" in error && typeof error.status === "number") {
+          throw new RequestError(error.status, error.message);
+        }
+        throw error;
+      } finally { ctx.deleting = false; }
+    };
+    if (request.method === "PATCH" && !section) {
+      const input = await bodyOf(request);
+      const enabled = input.enabled;
+      if (typeof enabled !== "boolean") throw new RequestError(400, "Set enabled to true or false.");
+      operationGuard();
+      await runExclusive(async () => {
+        json(response, { plugin: pluginSummary(await pluginRegistry.setEnabled(id, enabled)), ...nextRun() });
+      });
+      return true;
     }
-    ctx.deleting = true;
-    try {
-      if (request.method === "PATCH" && !section) {
-        const input = await bodyOf(request);
-        if (typeof input.enabled !== "boolean") throw new RequestError(400, "Set enabled to true or false.");
-        json(response, { plugin: pluginSummary(await pluginRegistry.setEnabled(id, input.enabled)), ...nextRun() });
-        return true;
-      }
-      if (request.method === "PUT" && section === "permissions") {
-        const input = await bodyOf(request);
+    if (request.method === "PUT" && section === "permissions") {
+      const input = await bodyOf(request);
+      operationGuard();
+      await runExclusive(async () => {
         json(response, { plugin: pluginSummary(await pluginRegistry.setPermissions(id, input.granted)), ...nextRun() });
-        return true;
+      });
+      return true;
+    }
+    if (request.method === "DELETE" && !section) {
+      operationGuard();
+      if ([...runPlugins.values()].some((ids) => ids.has(id))) {
+        throw new RequestError(409, "An active run uses this plugin. Disable it now, or uninstall it after the run ends.", "plugin_in_use",
+          { runs: [...runPlugins].filter(([, ids]) => ids.has(id)).map(([runId]) => runId) });
       }
-      if (request.method === "DELETE" && !section) {
+      await runExclusive(async () => {
         await pluginRegistry.uninstall(id);
         json(response, { id, uninstalled: true, ...nextRun() });
-        return true;
-      }
-    } catch (error) {
-      if (error instanceof Error && "status" in error && typeof error.status === "number") {
-        throw new RequestError(error.status, error.message);
-      }
-      throw error;
-    } finally { ctx.deleting = false; }
+      });
+      return true;
+    }
   }
   return false;
 }

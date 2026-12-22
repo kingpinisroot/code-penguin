@@ -680,15 +680,13 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
   const active = runs.begin({ id: randomUUID(), kind: isChatRun ? "chat" : "tool", projectId,
     sessionId: requestedSession?.id, clientRequestId: input.clientRequestId });
   const { id, abort } = active;
-  runPlugins.set(id, new Set([...capabilityIds].filter((item) => item.startsWith("plugin:")).map((item) => item.slice(7))));
-  // Only native /api/run turns persist paused progress and poll pauseRequested.
-  active.canPause = Boolean(pathname === "/api/run" && runtime.id === defaultRuntime.id);
-  // Labels come from the chat title or the prompt and are listed and notified: never with a credential.
-  active.info = { runtime: runtime.id, label: redactedLabel(requestedSession?.title || prompt || null, 120) };
   // Every event goes through the run's log: it numbers events (`seq`), keeps
   // a bounded copy for clients that reattach after losing this stream, and
   // writes to each attached stream. See GET /api/runs/:id/events.
   const log = active.events;
+  const runSecrets: string[] = [];
+  const scrubRunError = (text: string) => redactSecretsInString([...runSecrets].filter(Boolean)
+    .sort((a, b) => b.length - a.length).reduce((current, secret) => current.replaceAll(secret, "[redacted]"), text));
   const send = (type: string, data?: unknown, stored?: unknown): number => {
     active.subagents.track(type, data);
     trackPhase(active, type, data);
@@ -702,157 +700,164 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
   };
   let streaming = false;
   let detachTimer: NodeJS.Timeout | undefined;
-  log.onSubscribers = (count) => {
-    if (count > 0) {
-      clearTimeout(detachTimer);
-      detachTimer = undefined;
-      active.detachedAt = undefined;
-      active.abortAt = undefined;
-      return;
-    }
-    if (log.closed || abort.signal.aborted) return;
-    // Before `started` no client knows the run ID, so it cannot reattach.
-    if (!streaming || detachGraceMs === 0) { abort.abort(); return; }
-    active.detachedAt = Date.now();
-    active.abortAt = active.detachedAt + detachGraceMs;
-    clearTimeout(detachTimer);
-    detachTimer = setTimeout(() => { if (!log.subscribers && !log.closed) abort.abort(); }, detachGraceMs);
-    detachTimer.unref?.();
-  };
-  const originSink = responseSink(response);
-  log.attach(originSink, 0, () => []);
-  response.on("close", () => log.detach(originSink));
+  let originSink: ReturnType<typeof responseSink> | undefined;
+  let onResponseClose: (() => void) | undefined;
   let heartbeat: NodeJS.Timeout | undefined;
   let release: (() => Promise<void>) | undefined;
-  let terminal: RuntimeTerminal;
-  // Only native chat runs may drive the workbench browser. A BrowserPool gives
-  // each concurrent run its own slot (BROWSER_BUSY_REASON once every slot
-  // belongs to a running conversation); a single browser serves one run at a
-  // time, and the first run that receives it keeps it until it ends.
-  const browserBinding = isChatRun && runtime.id === defaultRuntime.id ? settings.browser?.() : undefined;
-  let browserReason = !isChatRun ? "Tool requests do not use the workbench browser."
-    : browserUnavailableReason(runtime, Boolean(browserBinding));
-  const browserLabel = requestedSession?.title || prompt;
-  const browserOptions: BrowserBindOptions = {
-    preview: { urlFor: async (file) => {
-      try { return await preview.urlFor(await previewScope(projectId, requestedSession?.id), file); }
-      catch (error) {
-        if (error instanceof RequestError) throw new Error(error.message);
-        throw error;
-      }
-    } },
-    // Screenshots are refused once the window shows another project.
-    isCurrent: () => projectState().selectedProjectId === projectId,
-  };
+  let terminal!: RuntimeTerminal;
   let browser: DesktopBrowserHost | undefined;
-  if (browserBinding && !browserReason) {
-    if (browserBinding.concurrent === true) {
-      browser = browserBinding.bind(id, { ...browserOptions, sessionId: active.sessionId ?? null, label: browserLabel });
-      if (!browser) browserReason = BROWSER_BUSY_REASON;
-    } else if (ctx.browserOwner && runs.get(ctx.browserOwner)) browserReason = BROWSER_BUSY_REASON;
-    else {
-      ctx.browserOwner = id;
-      browser = browserBinding.bind(id, browserOptions);
-    }
-  }
-  // Native chat runs accept queued guidance; regenerated responses do not.
-  const guidance = pathname === "/api/run" && runtime.steeringMode === "queued" ? new GuidanceQueue({
-    onUpdate: (update) => {
-      trackGuidance(active, update);
-      send("guidance", guidanceEvent(update));
-    },
-  }) : undefined;
-  const guidanceEvent = (update: GuidanceUpdate) => {
-    const sessionId = active.sessionId;
-    if (update.status !== "delivered" || update.turn === undefined) return update;
-    return { ...update, responseId: `${id}:${update.turn}`,
-      ...(sessionId && update.eventIndex !== undefined ? { messageId: `${sessionId}:${update.eventIndex}`, turnId: `${sessionId}:${update.eventIndex}` } : {}) };
-  };
-  if (guidance) active.guidance = guidance;
-  let runSession = requestedSession;
+  let guidance: GuidanceQueue | undefined;
   let orchestrator: RunOrchestrator | undefined;
   let revokeOrchestrator: (() => void) | undefined;
-  const runSecrets: string[] = [];
-  const scrubRunError = (text: string) => redactSecretsInString([...runSecrets].filter(Boolean)
-    .sort((a, b) => b.length - a.length).reduce((current, secret) => current.replaceAll(secret, "[redacted]"), text));
-  // Penguin delegates of an external lead use this run's local Penguin MCP
-  // servers. They connect once, on the first delegation, and close with the run.
-  const delegateMcp = delegateMcpLoader<McpManager>(abort.signal);
-  const ensureDelegateMcp = (security: NativeChildSecurity) => delegateMcp.ensure(async () => {
-    const prepared = await runtimeMcp(defaultRuntime, capabilitiesOf(defaultRuntime), runWorkspace, config.mcpServers,
-      (name) => send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`));
-    runSecrets.push(...prepared.secrets);
-    orchestrator?.addSecrets(prepared.secrets);
-    const defs: Record<string, McpServerDef> = Object.fromEntries(Object.entries(prepared.local ?? {})
-      .map(([name, entry]) => [name, { ...entry, name }]));
-    if (!Object.values(defs).some((entry) => !entry.disabled) || abort.signal.aborted) return { secrets: prepared.secrets };
-    const manager = new McpManager();
-    try {
-      const result = await manager.connectAll(defs, { env: security.sandboxManager.sanitizeEnv(process.env),
-        sandbox: security.sandboxManager, signal: abort.signal });
-      if (!abort.signal.aborted) {
-        for (const failure of result.errors) send("log", scrubRunError(`MCP unavailable: ${failure.server}: ${failure.error}`));
-      }
-    } catch (error) {
-      await manager.closeAll().catch(() => undefined);
-      throw error;
-    }
-    return { manager, secrets: prepared.secrets };
-  });
-  const closeDelegateMcp = () => delegateMcp.close();
-  const nativeSecurity = async (): Promise<NativeChildSecurity> => {
-    // Delegates follow the hook switches captured with this run, like a Penguin lead.
-    const switches = capabilitiesOf(defaultRuntime);
-    const security = await policySecurity(policy, { ...config, hooks: config.hooks?.filter((hook) => switches.has(hookId(hook))) }, runWorkspace, penguinHome, process.env, { approval });
-    if (runtime.id === defaultRuntime.id || delegateMcp.closed ||
-        !security.sandboxManager.permitsExternalMcp()) return security;
-    const loaded = await ensureDelegateMcp(security);
-    return { ...security, ...(loaded.manager ? { mcpManager: loaded.manager } : {}), secrets: loaded.secrets };
-  };
-  /**
-   * Shared local (stdio) MCP servers for a shared-https runtime, served
-   * through this run's loopback proxy slots. `proxiedStdio` comes from the
-   * desktop's own servers (runPrefs.mcp), never from repository configuration,
-   * after the capability, opt-in and credential checks of prepareRuntimeMcp.
-   * The servers start inside a sandbox built from this run's policy, and only
-   * when that sandbox allows external MCP. `cleanup` revokes every slot.
-   */
-  const proxyStdioMcp = async (target: AgentRuntime, proxiedStdio: NonNullable<PenguinConfig["mcpServers"]>,
-    secrets: readonly string[], signal: AbortSignal, notice: (text: string) => void) => {
-    const servers: RuntimeMcpHttpServer[] = [];
-    const tokens: string[] = [];
-    const registrations: StdioMcpProxyRegistration[] = [];
-    const cleanup = async () => { await Promise.all(registrations.splice(0).map((item) => item.revoke())); };
-    const entries = Object.entries(proxiedStdio).filter(([name, server]) => target.mcp === "shared-https" &&
-      !isReservedOrchestratorName(name) && !server.disabled && (mcpShareRuntimes(server) as string[]).includes(target.id));
-    if (!entries.length || signal.aborted) return { servers, secrets: tokens, cleanup };
-    const runSandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, policy === "read-only",
-      policy === "full-access" ? "off" : "workspace-write");
-    if (!runSandbox.permitsExternalMcp()) {
-      notice(`Local MCP servers were not shared with ${target.label}: this run's sandbox does not allow external MCP servers.`);
-      return { servers, secrets: tokens, cleanup };
-    }
-    if (entries.length > MAX_PROXIED_STDIO_PER_RUN) {
-      notice(`Only the first ${MAX_PROXIED_STDIO_PER_RUN} shared local MCP servers are available to ${target.label} in this run.`);
-    }
-    try {
-      for (const [name, server] of entries.slice(0, MAX_PROXIED_STDIO_PER_RUN)) {
-        const registration = stdioMcpProxies.register({ name, server: { ...server, name }, sandbox: runSandbox, secrets, signal });
-        registrations.push(registration);
-        tokens.push(registration.token, `Bearer ${registration.token}`);
-        servers.push({ type: "http", name, url: `http://${host}${registration.path}`,
-          headers: [{ name: "Authorization", value: `Bearer ${registration.token}` }] });
-      }
-    } catch (error) {
-      await cleanup();
-      throw error;
-    }
-    return { servers, secrets: tokens, cleanup };
-  };
+  let closeDelegateMcp: (() => Promise<void>) | undefined;
   let cleanupStdioProxies: (() => Promise<void>) | undefined;
-  // "Allow for this run" approvals: in memory, for this run only.
-  const approvalCache = createRunApprovalCache();
   try {
+    runPlugins.set(id, new Set([...capabilityIds].filter((item) => item.startsWith("plugin:")).map((item) => item.slice(7))));
+    // Only native /api/run turns persist paused progress and poll pauseRequested.
+    active.canPause = Boolean(pathname === "/api/run" && runtime.id === defaultRuntime.id);
+    // Labels come from the chat title or the prompt and are listed and notified: never with a credential.
+    active.info = { runtime: runtime.id, label: redactedLabel(requestedSession?.title || prompt || null, 120) };
+    log.onSubscribers = (count) => {
+      if (count > 0) {
+        clearTimeout(detachTimer);
+        detachTimer = undefined;
+        active.detachedAt = undefined;
+        active.abortAt = undefined;
+        return;
+      }
+      if (log.closed || abort.signal.aborted) return;
+      // Before `started` no client knows the run ID, so it cannot reattach.
+      if (!streaming || detachGraceMs === 0) { abort.abort(); return; }
+      active.detachedAt = Date.now();
+      active.abortAt = active.detachedAt + detachGraceMs;
+      clearTimeout(detachTimer);
+      detachTimer = setTimeout(() => { if (!log.subscribers && !log.closed) abort.abort(); }, detachGraceMs);
+      detachTimer.unref?.();
+    };
+    originSink = responseSink(response);
+    log.attach(originSink, 0, () => []);
+    onResponseClose = () => log.detach(originSink!);
+    response.on("close", onResponseClose);
+    // Only native chat runs may drive the workbench browser. A BrowserPool gives
+    // each concurrent run its own slot (BROWSER_BUSY_REASON once every slot
+    // belongs to a running conversation); a single browser serves one run at a
+    // time, and the first run that receives it keeps it until it ends.
+    const browserBinding = isChatRun && runtime.id === defaultRuntime.id ? settings.browser?.() : undefined;
+    let browserReason = !isChatRun ? "Tool requests do not use the workbench browser."
+      : browserUnavailableReason(runtime, Boolean(browserBinding));
+    const browserLabel = requestedSession?.title || prompt;
+    const browserOptions: BrowserBindOptions = {
+      preview: { urlFor: async (file) => {
+        try { return await preview.urlFor(await previewScope(projectId, requestedSession?.id), file); }
+        catch (error) {
+          if (error instanceof RequestError) throw new Error(error.message);
+          throw error;
+        }
+      } },
+      // Screenshots are refused once the window shows another project.
+      isCurrent: () => projectState().selectedProjectId === projectId,
+    };
+    if (browserBinding && !browserReason) {
+      if (browserBinding.concurrent === true) {
+        browser = browserBinding.bind(id, { ...browserOptions, sessionId: active.sessionId ?? null, label: browserLabel });
+        if (!browser) browserReason = BROWSER_BUSY_REASON;
+      } else if (ctx.browserOwner && runs.get(ctx.browserOwner)) browserReason = BROWSER_BUSY_REASON;
+      else {
+        ctx.browserOwner = id;
+        browser = browserBinding.bind(id, browserOptions);
+      }
+    }
+    // Native chat runs accept queued guidance; regenerated responses do not.
+    guidance = pathname === "/api/run" && runtime.steeringMode === "queued" ? new GuidanceQueue({
+      onUpdate: (update) => {
+        trackGuidance(active, update);
+        send("guidance", guidanceEvent(update));
+      },
+    }) : undefined;
+    const guidanceEvent = (update: GuidanceUpdate) => {
+      const sessionId = active.sessionId;
+      if (update.status !== "delivered" || update.turn === undefined) return update;
+      return { ...update, responseId: `${id}:${update.turn}`,
+        ...(sessionId && update.eventIndex !== undefined ? { messageId: `${sessionId}:${update.eventIndex}`, turnId: `${sessionId}:${update.eventIndex}` } : {}) };
+    };
+    if (guidance) active.guidance = guidance;
+    let runSession = requestedSession;
+    // Penguin delegates of an external lead use this run's local Penguin MCP
+    // servers. They connect once, on the first delegation, and close with the run.
+    const delegateMcp = delegateMcpLoader<McpManager>(abort.signal);
+    const ensureDelegateMcp = (security: NativeChildSecurity) => delegateMcp.ensure(async () => {
+      const prepared = await runtimeMcp(defaultRuntime, capabilitiesOf(defaultRuntime), runWorkspace, config.mcpServers,
+        (name) => send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`));
+      runSecrets.push(...prepared.secrets);
+      orchestrator?.addSecrets(prepared.secrets);
+      const defs: Record<string, McpServerDef> = Object.fromEntries(Object.entries(prepared.local ?? {})
+        .map(([name, entry]) => [name, { ...entry, name }]));
+      if (!Object.values(defs).some((entry) => !entry.disabled) || abort.signal.aborted) return { secrets: prepared.secrets };
+      const manager = new McpManager();
+      try {
+        const result = await manager.connectAll(defs, { env: security.sandboxManager.sanitizeEnv(process.env),
+          sandbox: security.sandboxManager, signal: abort.signal });
+        if (!abort.signal.aborted) {
+          for (const failure of result.errors) send("log", scrubRunError(`MCP unavailable: ${failure.server}: ${failure.error}`));
+        }
+      } catch (error) {
+        await manager.closeAll().catch(() => undefined);
+        throw error;
+      }
+      return { manager, secrets: prepared.secrets };
+    });
+    closeDelegateMcp = () => delegateMcp.close();
+    const nativeSecurity = async (): Promise<NativeChildSecurity> => {
+      // Delegates follow the hook switches captured with this run, like a Penguin lead.
+      const switches = capabilitiesOf(defaultRuntime);
+      const security = await policySecurity(policy, { ...config, hooks: config.hooks?.filter((hook) => switches.has(hookId(hook))) }, runWorkspace, penguinHome, process.env, { approval });
+      if (runtime.id === defaultRuntime.id || delegateMcp.closed ||
+          !security.sandboxManager.permitsExternalMcp()) return security;
+      const loaded = await ensureDelegateMcp(security);
+      return { ...security, ...(loaded.manager ? { mcpManager: loaded.manager } : {}), secrets: loaded.secrets };
+    };
+    /**
+     * Shared local (stdio) MCP servers for a shared-https runtime, served
+     * through this run's loopback proxy slots. `proxiedStdio` comes from the
+     * desktop's own servers (runPrefs.mcp), never from repository configuration,
+     * after the capability, opt-in and credential checks of prepareRuntimeMcp.
+     * The servers start inside a sandbox built from this run's policy, and only
+     * when that sandbox allows external MCP. `cleanup` revokes every slot.
+     */
+    const proxyStdioMcp = async (target: AgentRuntime, proxiedStdio: NonNullable<PenguinConfig["mcpServers"]>,
+      secrets: readonly string[], signal: AbortSignal, notice: (text: string) => void) => {
+      const servers: RuntimeMcpHttpServer[] = [];
+      const tokens: string[] = [];
+      const registrations: StdioMcpProxyRegistration[] = [];
+      const cleanup = async () => { await Promise.all(registrations.splice(0).map((item) => item.revoke())); };
+      const entries = Object.entries(proxiedStdio).filter(([name, server]) => target.mcp === "shared-https" &&
+        !isReservedOrchestratorName(name) && !server.disabled && (mcpShareRuntimes(server) as string[]).includes(target.id));
+      if (!entries.length || signal.aborted) return { servers, secrets: tokens, cleanup };
+      const runSandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, policy === "read-only",
+        policy === "full-access" ? "off" : "workspace-write");
+      if (!runSandbox.permitsExternalMcp()) {
+        notice(`Local MCP servers were not shared with ${target.label}: this run's sandbox does not allow external MCP servers.`);
+        return { servers, secrets: tokens, cleanup };
+      }
+      if (entries.length > MAX_PROXIED_STDIO_PER_RUN) {
+        notice(`Only the first ${MAX_PROXIED_STDIO_PER_RUN} shared local MCP servers are available to ${target.label} in this run.`);
+      }
+      try {
+        for (const [name, server] of entries.slice(0, MAX_PROXIED_STDIO_PER_RUN)) {
+          const registration = stdioMcpProxies.register({ name, server: { ...server, name }, sandbox: runSandbox, secrets, signal });
+          registrations.push(registration);
+          tokens.push(registration.token, `Bearer ${registration.token}`);
+          servers.push({ type: "http", name, url: `http://${host}${registration.path}`,
+            headers: [{ name: "Authorization", value: `Bearer ${registration.token}` }] });
+        }
+      } catch (error) {
+        await cleanup();
+        throw error;
+      }
+      return { servers, secrets: tokens, cleanup };
+    };
+    // "Allow for this run" approvals: in memory, for this run only.
+    const approvalCache = createRunApprovalCache();
     if (requestedSession) {
       release = await claimSession(requestedSession.id, id);
       const current = await sessionById(requestedSession.id);
@@ -1334,12 +1339,16 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
       if (secretChat() === secretRunKey) secretVault.clear(secretRunKey);
     });
   } catch (error) {
-    if (!response.headersSent) throw error;
+    if (!response.headersSent) {
+      if (originSink) log.detach(originSink);
+      if (onResponseClose) response.off("close", onResponseClose);
+      throw error;
+    }
     terminal = { state: "failed", code: 1, error: scrubRunError(error instanceof Error ? error.message : String(error)) };
   } finally {
     revokeOrchestrator?.();
     orchestrator?.close();
-    await closeDelegateMcp().catch(() => undefined);
+    await closeDelegateMcp?.().catch(() => undefined);
     await cleanupStdioProxies?.().catch(() => undefined);
     for (const decide of [...active.approvals.values()]) decide({ allow: false });
     browser?.end();

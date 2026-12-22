@@ -131,7 +131,7 @@ export async function handleProviderRoute(request: IncomingMessage, response: Se
     const profile = prefs.providers?.find(({ id }) => id === refreshModelsRoute[1]);
     if (!profile) throw new RequestError(404, "Saved provider not found.");
     // Safe during a run: the active run already resolved its provider.
-    if (ctx.deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+    operationGuard();
     ctx.deleting = true;
     try {
       const discovered = await refreshProviderModelList(profile, settings.preferences.key).catch((error: Error) => {

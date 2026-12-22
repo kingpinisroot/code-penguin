@@ -887,7 +887,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     };
     if (WORKBENCH_ROUTES.test(pathname) &&
         await handleWorkbenchRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
-          penguinHome, terminals, gitWrites, sessionById, chatContext, chatConfig, workbenchContext, trustFor, projectFilePaths,
+          penguinHome, terminals, serialGitWrite, sessionById, chatContext, chatConfig, workbenchContext, trustFor, projectFilePaths,
           normalizeSources, openEventStream,
         })) {
       return;

@@ -427,9 +427,9 @@ export async function handleProjectRoute(request: IncomingMessage, response: Ser
     if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to save project sources.");
     const update = await bodyOf(request);
     const sources = await normalizeSources(update.sources);
+    const currentProject = projects.find((item) => item.workspace === workspace) ?? requireProject(selectedProjectId ?? "");
     operationGuard();
     ctx.deleting = true;
-    const currentProject = projects.find((item) => item.workspace === workspace) ?? requireProject(selectedProjectId ?? "");
     try { await settings.preferences.save({ kind: "projectSources", id: currentProject.id, sources }, workspace); }
     finally { ctx.deleting = false; }
     json(response, { sources, ...nextRun() });
@@ -449,7 +449,7 @@ export async function handleProjectRoute(request: IncomingMessage, response: Ser
     if (update.kind === "providerModelList") throw new RequestError(400, "Use the model list refresh endpoint.");
     // Configuration changes apply to the next run; the active run captured
     // its configuration when it started.
-    if (ctx.deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+    operationGuard();
     ctx.deleting = true;
     let changedSelections: ReturnType<typeof selectionChanges>;
     try {

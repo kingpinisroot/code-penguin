@@ -23,7 +23,7 @@ import { readAttachedImage } from "../llm/images.js";
 import { createRuntimeSandbox } from "../sandbox/manager.js";
 import { messagesFromEvents, redactStreamingReasoning, type Session, type SessionMessage } from "../sessions/index.js";
 import type { SourceReference } from "../sources.js";
-import { resolveAllowedToolPath } from "../tools/fsutil.js";
+import { PathSafetyError, resolveAllowedToolPath } from "../tools/fsutil.js";
 import { gitCommit, gitPullRequest, gitPush, gitStage, gitStageHunks, gitUnstage, type GitWriteScope } from "./git-write.js";
 import { bodyOf, json, STREAM_BUFFER_LIMIT } from "./http-core.js";
 import { decodeImageDataUrl, discardPastedImage, PASTED_IMAGE_LIMITS, PastedImageError, savePastedImage, takePastedImageRequest } from "./pasted-images.js";
@@ -38,8 +38,8 @@ import { gitBlame, gitChangeset, gitDiff, gitLog, gitStatus, parseStagedFlag, pa
 export interface WorkbenchRouteContext {
   penguinHome: string;
   terminals: TerminalManager;
-  /** The latest Git write per workspace: writes to one repository run one after another. */
-  gitWrites: Map<string, Promise<void>>;
+  /** Run one Git write after the previous one of the same repository folder. */
+  serialGitWrite<T>(folder: string, write: () => Promise<T>): Promise<T>;
   sessionById(id: string): Promise<Session>;
   /** Project, run folder and offered preferences of a request, checked against the session's project. */
   chatContext(requestedProject: unknown, session?: Session): {
@@ -62,7 +62,7 @@ export const WORKBENCH_ROUTES = /^\/api\/(?:terminals|workbench|workspace|git|me
 
 export async function handleWorkbenchRoute(request: IncomingMessage, response: ServerResponse, url: URL,
   ctx: WorkbenchRouteContext): Promise<boolean> {
-  const { penguinHome, terminals, gitWrites, sessionById, chatContext, chatConfig, workbenchContext, trustFor, projectFilePaths,
+  const { penguinHome, terminals, serialGitWrite, sessionById, chatContext, chatConfig, workbenchContext, trustFor, projectFilePaths,
     normalizeSources, openEventStream } = ctx;
   const { pathname, searchParams } = url;
   if (pathname === "/api/terminals" && request.method === "GET") {
@@ -187,14 +187,8 @@ export async function handleWorkbenchRoute(request: IncomingMessage, response: S
     const onClose = () => { if (!response.writableEnded) closed.abort(); };
     response.once("close", onClose);
     try {
-      // One queue per real folder, so two spellings of one workspace still take turns.
-      const key = await realpath(scope.workspace).catch(() => scope.workspace);
-      const previous = gitWrites.get(key) ?? Promise.resolve();
-      const work = previous.catch(() => undefined).then(() => gitWriteRoutes[pathname]({ ...scope, trusted }, input, closed.signal));
-      const settled = work.then(() => undefined, () => undefined);
-      gitWrites.set(key, settled);
-      void settled.then(() => { if (gitWrites.get(key) === settled) gitWrites.delete(key); });
-      json(response, { projectId, ...await work });
+      json(response, { projectId, ...await serialGitWrite(scope.workspace,
+        () => gitWriteRoutes[pathname]({ ...scope, trusted }, input, closed.signal)) });
     } finally {
       response.off("close", onClose);
     }
@@ -218,7 +212,19 @@ export async function handleWorkbenchRoute(request: IncomingMessage, response: S
     if (input.kind === "file" && typeof input.path === "string" && project.workspace) {
       const config = await chatConfig(runWorkspace, runPrefs);
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
-      const selected = await resolveAllowedToolPath(runWorkspace, input.path, (file) => sandbox.isToolPathDenied(file));
+      let selected: string;
+      try {
+        selected = await resolveAllowedToolPath(runWorkspace, input.path, (file) => sandbox.isToolPathDenied(file));
+      } catch (error) {
+        if (error instanceof PathSafetyError) {
+          if (error.message.startsWith("Sandbox:")) throw new RequestError(403, "This path is protected.", "denied");
+          if (error.message.startsWith("Path outside workspace:") || error.message.startsWith("Symlink component rejected:")) {
+            throw new RequestError(403, "The path leaves the workspace.", "outside_workspace");
+          }
+          throw new RequestError(400, "Choose a workspace file.", "invalid_path");
+        }
+        throw error;
+      }
       const [file] = await normalizeSources([{ path: selected, kind: "file" }], 1, 1024);
       json(response, { file });
       return true;

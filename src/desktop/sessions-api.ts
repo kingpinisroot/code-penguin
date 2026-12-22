@@ -593,10 +593,14 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       try {
         await sessionById(id);
         const release = await claimSession(id, randomUUID());
-        // Sidechat responses stop and their record is removed with the transcript.
-        const reopen = await sidechats.closeSessions([id]);
-        try { await deleteSession({ id, penguinHome }); }
-        finally { reopen(); await release(); }
+        try {
+          // Sidechat responses stop and their record is removed with the transcript.
+          const reopen = await sidechats.closeSessions([id]);
+          try { await deleteSession({ id, penguinHome }); }
+          finally { reopen(); }
+        } finally {
+          await release();
+        }
         secretVault.clear(id);
       } finally {
         ctx.deleting = false;
