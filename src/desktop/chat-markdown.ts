@@ -1,34 +1,70 @@
 import { marked } from "marked";
+import type { HLJSApi } from "highlight.js";
+import type { Token, Tokens } from "marked";
 import { linkify } from "./chat-links.js";
+import type { ButtonFn, DesktopState, DomQuery, ElFn, IconFn, ModalFn, Notice, PermissionPreset, ProjectRecord } from "./renderer-types.js";
 
-export function codeOnly(tokens) {
+/** Numbers the fences of one message, so that each keeps its own view settings. */
+interface FenceScope { messageKey: string; index: number }
+
+/** What the reader changed on a code block. */
+interface CodeViewSettings { wrap?: boolean; split?: boolean; collapsed?: boolean; height?: number }
+interface CodeView extends CodeViewSettings { save(change: CodeViewSettings): void }
+
+type CodeAction = "wrap" | "diff" | "open" | "insert" | "run" | "collapse";
+type ChatSegment = { prose: Token[]; fence?: undefined } | { fence: Tokens.Code; prose?: undefined };
+
+export interface ChatMarkdownDeps {
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
+  copyIcon(source: () => string, label: string): HTMLButtonElement;
+  state: DesktopState;
+  hljs: HLJSApi;
+  notice: Notice;
+  modal: ModalFn;
+  activeProject(): ProjectRecord | undefined;
+  activePermissionPreset(): PermissionPreset;
+  composerKey(): string;
+  safeFenceFor(code: string): string;
+  syncDraft(): void;
+  focusComposer(): void;
+  openCodeComposer(options: { initialCode: string; lang: string }): void;
+  insertCodeBlock(): void;
+  // Mounted later, so these are read when they are needed.
+  readonly workbench: { openFile(path: string): unknown };
+  readonly codeComposer: { open: boolean };
+}
+
+export function codeOnly(tokens: Token[]) {
   return tokens.some(token => token.type === "code") &&
     tokens.every(token => token.type === "code" || token.type === "space");
 }
 
-export function createChatMarkdown(deps) {
+export function createChatMarkdown(deps: ChatMarkdownDeps) {
   const {
     $, el, button, icon, copyIcon, state, hljs, notice, modal, activeProject, activePermissionPreset,
     composerKey, safeFenceFor, syncDraft, focusComposer, openCodeComposer, insertCodeBlock,
   } = deps;
 
   const renderer = new marked.Renderer();
-  const escapeText = (text) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const escapeText = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   renderer.html = ({ text }) => escapeText(text);
   renderer.image = ({ text }) => escapeText(text);
 
   const allowedTags = new Set("P BR H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE HR PRE CODE EM STRONG DEL TABLE THEAD TBODY TR TH TD A".split(" "));
-  const languageMarks = new Map([
+  const languageMarks = new Map<string | undefined, [mark: string, title: string, symbol?: string]>([
     ["javascript", ["JS", "JavaScript", "javascript"]], ["typescript", ["TS", "TypeScript", "typescript"]],
     ["python", ["Py", "Python", "python"]], ["bash", [">_", "Bash", "terminal"]], ["shell", [">_", "Shell", "terminal"]],
     ["json", ["{}", "JSON", "json"]], ["markdown", ["M↓", "Markdown", "markdown"]],
     ["css", ["#", "CSS"]], ["xml", ["<>", "XML"]], ["html", ["<>", "HTML"]],
     ["rust", ["Rs", "Rust", "rust"]], ["go", ["Go", "Go"]], ["sql", ["DB", "SQL"]],
   ]);
-  function codeLabel(language) {
+  function codeLabel(language?: string) {
     const name = language?.toLowerCase();
-    const canonical = { __proto__: null, js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
-      py: "python", sh: "bash", md: "markdown" }[name] ?? name;
+    const canonical = ({ __proto__: null, js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
+      py: "python", sh: "bash", md: "markdown" } as Record<string, string | null | undefined>)[name!] ?? name;
     const [mark, title, symbol] = languageMarks.get(canonical) ?? ["</>", hljs.getLanguage(name || "")?.name || language || "Code"];
     const label = el("span", title, "code-language");
     if (symbol) label.prepend(icon(symbol));
@@ -37,22 +73,22 @@ export function createChatMarkdown(deps) {
     return label;
   }
 
-  function setDocumentMode(card, showRaw) {
+  function setDocumentMode(card: Element | undefined, showRaw: boolean) {
     if (!card) return;
-    card.querySelector(":scope > .markdown").hidden = showRaw;
-    card.querySelector(":scope > .markdown-source").hidden = !showRaw;
+    card.querySelector<HTMLElement>(":scope > .markdown")!.hidden = showRaw;
+    card.querySelector<HTMLElement>(":scope > .markdown-source")!.hidden = !showRaw;
     const [formatted, raw] = card.querySelectorAll(":scope > .markdown-header .markdown-modes button");
     formatted.setAttribute("aria-pressed", String(!showRaw));
     raw.setAttribute("aria-pressed", String(showRaw));
   }
 
   /** Positions of the Markdown surfaces in `root` that currently show their source. */
-  function rawCardIndexes(root) {
+  function rawCardIndexes(root: ParentNode) {
     return [...root.querySelectorAll(".markdown-card")]
-      .flatMap((card, index) => card.querySelector(":scope > .markdown").hidden ? [index] : []);
+      .flatMap((card, index) => card.querySelector<HTMLElement>(":scope > .markdown")!.hidden ? [index] : []);
   }
 
-  function restoreRawCards(root, indexes) {
+  function restoreRawCards(root: ParentNode, indexes?: Iterable<number>) {
     const cards = root.querySelectorAll(".markdown-card");
     for (const index of indexes ?? []) setDocumentMode(cards[index], true);
   }
@@ -68,7 +104,7 @@ export function createChatMarkdown(deps) {
     const group = el("div", undefined, "markdown-modes");
     group.setAttribute("role", "group");
     group.setAttribute("aria-label", "Document view");
-    for (const [label, symbol, showRaw] of [["Formatted", "file", false], ["Raw", "raw", true]]) {
+    for (const [label, symbol, showRaw] of [["Formatted", "file", false], ["Raw", "raw", true]] as const) {
       const control = button(undefined, () => setDocumentMode(card, showRaw), "msg-action");
       control.title = label;
       control.setAttribute("aria-label", label);
@@ -84,7 +120,7 @@ export function createChatMarkdown(deps) {
 
   // Show leading YAML front matter (as in SKILL.md) as a YAML panel instead of
   // letting its closing `---` turn the last field into a setext heading.
-  function frontMatterAsCode(source) {
+  function frontMatterAsCode(source: string) {
     const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
     if (!match) return source;
     const longest = Math.max(0, ...Array.from(match[1].matchAll(/`+/g), run => run[0].length));
@@ -93,14 +129,14 @@ export function createChatMarkdown(deps) {
   }
 
   /** Fill a Markdown surface with one fenced document; unchanged sources keep their DOM. */
-  function fillMarkdownCard(card, source, streaming = false, scope) {
-    const raw = card.querySelector(":scope > .markdown-source");
-    if (raw.textContent === source && card.querySelector(":scope > .markdown").hasChildNodes()) return;
-    card.querySelector(":scope > .markdown").replaceChildren(...renderMarkdown(marked.lexer(frontMatterAsCode(source)), streaming, scope).childNodes);
+  function fillMarkdownCard(card: Element, source: string, streaming = false, scope?: FenceScope) {
+    const raw = card.querySelector(":scope > .markdown-source")!;
+    if (raw.textContent === source && card.querySelector(":scope > .markdown")!.hasChildNodes()) return;
+    card.querySelector(":scope > .markdown")!.replaceChildren(...renderMarkdown(marked.lexer(frontMatterAsCode(source)), streaming, scope).childNodes);
     raw.textContent = source;
   }
 
-  function standaloneCode(tokens, streaming = false, scope) {
+  function standaloneCode(tokens: Token[], streaming = false, scope?: FenceScope) {
     const blocks = renderMarkdown(tokens, streaming, scope);
     blocks.className = "standalone-code";
     return blocks;
@@ -109,33 +145,33 @@ export function createChatMarkdown(deps) {
   // Plain prose stays literal text. Any block structure, inline formatting or
   // explicit link renders as Markdown in the ordinary chat layout. GFM's
   // implicit URL links do not count.
-  function markdownKind(tokens) {
+  function markdownKind(tokens: Token[]) {
     if (codeOnly(tokens)) return "code";
     const formatted = tokens.some(token => {
       if (token.type === "space") return false;
       if (token.type !== "paragraph") return true;
-      return token.tokens.some(part => part.type === "link"
+      return token.tokens!.some(part => part.type === "link"
         ? part.raw.startsWith("[") || part.raw.startsWith("<")
         : ["strong", "em", "del", "codespan", "br", "image"].includes(part.type));
     });
     return formatted ? "markdown" : "plain";
   }
 
-  function proseBody(tokens, text, streaming, scope) {
+  function proseBody(tokens: Token[], text: string, streaming: boolean, scope?: FenceScope) {
     const kind = markdownKind(tokens);
     if (kind === "code") return standaloneCode(tokens, streaming, scope);
     return linkify(kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens, streaming, scope), icon);
   }
 
   /** Only an explicit ```markdown or ```md fence is a document; nothing else is. */
-  function isMarkdownFence(token) {
+  function isMarkdownFence(token: Token): token is Tokens.Code {
     return token.type === "code" && /^(md|markdown)$/i.test(token.lang?.trim().split(/\s+/)[0] ?? "");
   }
 
   /** Split assistant tokens into prose runs and Markdown fences, in order. */
-  function chatSegments(tokens) {
-    const segments = [];
-    let prose = [];
+  function chatSegments(tokens: Token[]) {
+    const segments: ChatSegment[] = [];
+    let prose: Token[] = [];
     const flush = () => {
       if (prose.some(token => token.type !== "space")) segments.push({ prose });
       prose = [];
@@ -150,9 +186,9 @@ export function createChatMarkdown(deps) {
     return segments;
   }
 
-  function renderChatContent(container, text, assistant, streaming = false, messageKey) {
+  function renderChatContent(container: Element, text: string, assistant: boolean, streaming = false, messageKey?: string) {
     // All segments of one message share a fence counter, including embedded documents.
-    const scope = messageKey && { messageKey, index: 0 };
+    const scope = (messageKey && { messageKey, index: 0 }) as FenceScope | undefined;
     const tokens = marked.lexer(text);
     const segments = assistant ? chatSegments(tokens) : [];
     if (!segments.some(segment => segment.fence)) {
@@ -181,7 +217,7 @@ export function createChatMarkdown(deps) {
     }
     // Keep existing surfaces in place so their mode, focus and selection
     // survive streaming updates; replace only the prose around them.
-    const keep = new Set(nodes);
+    const keep = new Set<Node>(nodes);
     for (const child of [...container.childNodes]) if (!keep.has(child)) child.remove();
     let cursor = container.firstChild;
     for (const node of nodes) {
@@ -190,7 +226,7 @@ export function createChatMarkdown(deps) {
     }
   }
 
-  function markdown(text) {
+  function markdown(text: string) {
     return renderMarkdown(marked.lexer(text));
   }
 
@@ -201,7 +237,7 @@ export function createChatMarkdown(deps) {
   const AUTO_LANGUAGES = ["bash", "javascript", "typescript", "python", "json", "yaml", "css", "xml", "sql", "rust", "go",
     "java", "c", "cpp", "csharp", "php", "ruby", "diff", "ini"];
   const AUTO_MIN_RELEVANCE = 4;
-  function codeLines(text, language, kind) {
+  function codeLines(text: string, language: string, kind: string) {
     const code = el("code");
     const source = el("code", text);
     if (kind === "code" && language && text.length < 100000 && hljs.getLanguage(language))
@@ -212,12 +248,12 @@ export function createChatMarkdown(deps) {
     }
     let line = el("span", undefined, "code-line");
     code.append(line);
-    function visit(node, classes) {
+    function visit(node: Node, classes: string) {
       if (node.nodeType !== Node.TEXT_NODE) {
-        for (const child of node.childNodes) visit(child, [classes, node.className].filter(Boolean).join(" "));
+        for (const child of node.childNodes) visit(child, [classes, (node as Element).className].filter(Boolean).join(" "));
         return;
       }
-      node.data.split("\n").forEach((value, index) => {
+      (node as Text).data.split("\n").forEach((value, index) => {
         if (index) {
           line = el("span", undefined, "code-line");
           code.append("\n", line);
@@ -228,7 +264,7 @@ export function createChatMarkdown(deps) {
     visit(source, "");
     if (kind === "diff") {
       let row = 1, removed = 0, headers = 0;
-      for (const item of code.children) {
+      for (const item of code.children as HTMLCollectionOf<HTMLElement>) {
         const value = item.textContent;
         const prefix = value[0];
         // "--- a/file" and "+++ b/file" name the files. Alone, either is a change.
@@ -238,7 +274,7 @@ export function createChatMarkdown(deps) {
         if (side === "remove") removed++;
         else if (side !== "add") removed = 0;
         const paired = side === "add" && removed;
-        item.style.setProperty("--diff-row", paired ? row - removed : row);
+        item.style.setProperty("--diff-row", (paired ? row - removed : row) as unknown as string);
         if (paired) removed--;
         else row++;
       }
@@ -247,9 +283,9 @@ export function createChatMarkdown(deps) {
   }
 
   // The transcript is rebuilt when a run ends. Keep what the reader changed.
-  const codeViews = new Map();
-  try { for (const entry of JSON.parse(sessionStorage.getItem("penguin.codeViews") || "[]")) codeViews.set(...entry); } catch { /* Private window. */ }
-  function codeView(text, info, occurrence) {
+  const codeViews = new Map<string, CodeViewSettings>();
+  try { for (const entry of JSON.parse(sessionStorage.getItem("penguin.codeViews") || "[]") as Array<[string, CodeViewSettings]>) codeViews.set(...entry); } catch { /* Private window. */ }
+  function codeView(text: string, info: string, occurrence?: string): CodeView {
     let hash = 0;
     for (let i = 0; i < text.length; i++) hash = Math.imul(hash, 31) + text.charCodeAt(i) | 0;
     const legacy = [state.session?.id, info, text.length, hash].join(":");
@@ -258,17 +294,17 @@ export function createChatMarkdown(deps) {
       Object.assign(this, change);
       codeViews.delete(key);
       codeViews.set(key, { wrap: this.wrap, split: this.split, collapsed: this.collapsed, height: this.height });
-      if (codeViews.size > 200) codeViews.delete(codeViews.keys().next().value);
+      if (codeViews.size > 200) codeViews.delete(codeViews.keys().next().value!);
       try { sessionStorage.setItem("penguin.codeViews", JSON.stringify([...codeViews])); } catch { /* This window only. */ }
     } };
   }
 
   // Keep terminal colors while showing only the first lines of an output.
-  function firstLines(nodes, count) {
-    const lines = [];
+  function firstLines(nodes: Node[], count: number) {
+    const lines: Node[] = [];
     for (const node of nodes) {
       const copy = node.cloneNode(true);
-      const parts = copy.textContent.split("\n");
+      const parts = copy.textContent!.split("\n");
       lines.push(copy);
       if (parts.length > count) {
         copy.textContent = parts.slice(0, count).join("\n");
@@ -279,14 +315,14 @@ export function createChatMarkdown(deps) {
     return lines;
   }
 
-  function codeWindow(raw, info = "", streaming = false, output, occurrence) {
+  function codeWindow(raw: string, info = "", streaming = false, output?: HTMLElement, occurrence?: string) {
     const text = output ? raw.replace(/\n$/, "") : raw;
     const [first, second] = info.trim().split(/\s+/);
     const title = /^(?:file|path)=/.test(first) || first.includes(".") ? first : second;
     const target = title ?? (/^(diff|patch)$/i.test(first) && /^\+\+\+ (?:b\/)?([^\s]+)/m.exec(text)?.[1]);
     const path = target && target.replace(/^(?:file|path)=/, "").replace(/^["']|["']$/g, "");
     const filename = path && /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[\w./-]+\.[\w-]+$/.test(path) ? path : "";
-    const language = (title === first ? filename.split(".").pop() : first).toLowerCase();
+    const language = (title === first ? filename.split(".").pop()! : first).toLowerCase();
     const lines = text.split("\n");
     const diff = ["diff", "patch"].includes(language) || (!language && lines.some(line => /^[+-]/.test(line)) &&
       lines.every(line => !line || /^(?:[+ -]|@@)/.test(line)));
@@ -321,20 +357,20 @@ export function createChatMarkdown(deps) {
     const copy = copyIcon(() => raw, "Copy code");
     copy.dataset.codeAction = "copy";
     actions.append(copy);
-    function setActionIcon(control, glyph, label) {
+    function setActionIcon(control: HTMLElement, glyph: string, label: string) {
       control.replaceChildren(icon(glyph));
       control.title = label;
       control.setAttribute("aria-label", label);
     }
-    function action(name, label, handler) {
+    function action(name: CodeAction, label: string, handler: () => void) {
       const control = button(undefined, handler, "quiet-button");
-      setActionIcon(control, ({ open: "workbench", run: "terminal", collapse: "up" })[name] ?? name, label);
+      setActionIcon(control, ({ open: "workbench", run: "terminal", collapse: "up" } as Partial<Record<CodeAction, string>>)[name] ?? name, label);
       control.dataset.codeAction = name;
       actions.append(control);
       return control;
     }
     const view = codeView(streaming ? "" : text, info, occurrence);
-    function toggle(name, label, yes, no, key, initial = false) {
+    function toggle(name: CodeAction, label: string, yes: string, no: string, key: "wrap" | "split", initial = false) {
       const control = action(name, label, () => {
         view.save({ [key]: !view[key] });
         set();
@@ -355,13 +391,13 @@ export function createChatMarkdown(deps) {
     if (kind === "diff") toggle("diff", "Show diff side by side", "split", "unified", "split");
     if (filename) action("open", "Open in Files", () => deps.workbench.openFile(filename));
     if (!output && !["log", "output"].includes(kind)) {
-      const insert = run => {
-        if (deps.codeComposer.open || state.picking || $("dialog").open) return notice("Finish the current edit first.", "warning");
+      const insert = (run: boolean) => {
+        if (deps.codeComposer.open || state.picking || $<HTMLDialogElement>("dialog").open) return notice("Finish the current edit first.", "warning");
         if (run) {
           const owner = composerKey();
           modal("Review shell command", "Insert run request", () => {
             if (owner !== composerKey()) throw new Error("Chat changed. Review the command again.");
-            const input = $("prompt");
+            const input = $<HTMLTextAreaElement>("prompt");
             const fence = safeFenceFor(text);
             const request = "\nRun this command in the project workspace:\n" + fence + language + "\n" + text + "\n" + fence + "\n";
             if (input.value.length + request.length > input.maxLength) throw new Error("Shorten the message first.");
@@ -383,12 +419,12 @@ export function createChatMarkdown(deps) {
     grip.setAttribute("aria-orientation", "horizontal");
     grip.ariaLabel = "Resize code block";
     block.append(grip);
-    const describeGrip = height => {
-      grip.setAttribute("aria-valuenow", Math.round(height));
+    const describeGrip = (height: number) => {
+      grip.setAttribute("aria-valuenow", Math.round(height) as unknown as string);
       grip.setAttribute("aria-valuemin", "64");
-      grip.setAttribute("aria-valuemax", Math.round(innerHeight * 0.7));
+      grip.setAttribute("aria-valuemax", Math.round(innerHeight * 0.7) as unknown as string);
     };
-    const resize = height => {
+    const resize = (height: number) => {
       const value = Math.max(64, Math.min(innerHeight * 0.7, height));
       pre.style.height = value + "px";
       describeGrip(value);
@@ -416,8 +452,8 @@ export function createChatMarkdown(deps) {
       saveHeight();
     };
     const outputNodes = output ? [...pre.childNodes] : [];
-    let collapse;
-    function setCollapsed(collapsed) {
+    let collapse: HTMLButtonElement | undefined;
+    function setCollapsed(collapsed: boolean) {
       view.save({ collapsed });
       display(collapsed);
     }
@@ -431,7 +467,7 @@ export function createChatMarkdown(deps) {
       collapse = action("collapse", "Collapse", () => setCollapsed(block.dataset.collapsed !== "true"));
       block.append(more);
     }
-    function display(collapsed) {
+    function display(collapsed: boolean) {
       block.dataset.collapsed = String(collapsed);
       const visible = collapsed ? (lines.length > 24 ? 24 : 1) : lines.length;
       grip.hidden = collapsed;
@@ -450,17 +486,18 @@ export function createChatMarkdown(deps) {
     return block;
   }
 
-  function renderMarkdown(tokens, streaming = false, scope) {
+  function renderMarkdown(tokens: Token[], streaming = false, scope?: FenceScope) {
     const body = el("div", undefined, "markdown");
-    const fences = [];
+    const fences: Tokens.Code[] = [];
     let codeIndex = 0;
-    const local = Object.create(renderer);
+    const local: typeof renderer = Object.create(renderer);
     local.code = token => {
       fences.push(token);
       return "<pre><code></code></pre>";
     };
     const documentFragment = new DOMParser().parseFromString(marked.parser(tokens, { renderer: local }), "text/html").body;
-    function clean(source) {
+    // Text nodes are done after the first check. Everything below it reads elements.
+    function clean(source: Element): Node {
       if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.textContent);
       if (!allowedTags.has(source.tagName)) return document.createTextNode(source.getAttribute?.("alt") ?? source.textContent);
       if (source.tagName === "PRE" && source.firstElementChild?.tagName === "CODE") {
@@ -471,16 +508,16 @@ export function createChatMarkdown(deps) {
       if (source.tagName === "A") {
         const link = source.getAttribute("href") ?? "";
         if (/^https?:\/\//i.test(link)) {
-          node.href = link;
-          node.target = "_blank";
-          node.rel = "noopener noreferrer";
+          (node as HTMLAnchorElement).href = link;
+          (node as HTMLAnchorElement).target = "_blank";
+          (node as HTMLAnchorElement).rel = "noopener noreferrer";
         }
       }
-      if (source.tagName === "OL" && /^\d+$/.test(source.getAttribute("start") ?? "")) node.start = +source.getAttribute("start");
-      node.append(...Array.from(source.childNodes, clean));
+      if (source.tagName === "OL" && /^\d+$/.test(source.getAttribute("start") ?? "")) (node as HTMLOListElement).start = +source.getAttribute("start")!;
+      node.append(...Array.from(source.childNodes as NodeListOf<Element>, clean));
       return node;
     }
-    body.append(...Array.from(documentFragment.childNodes, clean));
+    body.append(...Array.from(documentFragment.childNodes as NodeListOf<Element>, clean));
     return body;
   }
 
