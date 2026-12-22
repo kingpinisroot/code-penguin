@@ -76,7 +76,7 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
     // default viewport so their pages still lay out for the agent.
     const layout = () => {
       if (!view || window.isDestroyed()) return;
-      if (!requested || !isActive()) { view.setBounds(AGENT_DEFAULT_BOUNDS); return; }
+      if (!requested || !isActive() || !isVisible()) { view.setBounds(AGENT_DEFAULT_BOUNDS); return; }
       const [width, height] = window.getContentSize();
       view.setBounds(normalizeBrowserBounds(requested, window.webContents.getZoomFactor(), { width, height }));
     };

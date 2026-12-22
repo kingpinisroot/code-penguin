@@ -27,7 +27,7 @@ export const ORCHESTRATOR_LIMITS = Object.freeze({
   /** Characters of a delegate's answer returned to the lead model. */
   output: 50_000,
   /** Per-runtime model catalog wait in orchestrator_capabilities. */
-  catalogTimeoutMs: 7000,
+  catalogTimeoutMs: 22_000,
   /** Characters kept per transcript text entry while a delegate runs. */
   entryText: 16_384,
   entries: 100,

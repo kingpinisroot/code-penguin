@@ -312,3 +312,79 @@ test("runtimes without the desktop browser get a clear reason", () => {
   assert.match(browserUnavailableReason({ id: "penguin", label: "Penguin" }, false), /only available in the Code Penguin desktop app/);
   assert.equal(browserUnavailableReason({ id: "codex", label: "Codex" }, true), "Codex uses its own tools and cannot control the workbench browser.");
 });
+
+test("PAGE_SCRIPTS.locate allows visible elements in a 0x0 hidden viewport while keeping CSS and overlay checks", async () => {
+  function runWithDom({ innerWidth, innerHeight, style = {}, elementFromPoint = () => null }) {
+    let clicked = 0;
+    let focused = 0;
+    const button = {
+      tagName: "BUTTON",
+      type: "button",
+      innerText: "Start",
+      isConnected: true,
+      disabled: false,
+      form: null,
+      labels: [],
+      getAttribute: () => null,
+      querySelector: () => null,
+      closest: () => null,
+      contains: (other) => other === button,
+      scrollIntoView: () => {},
+      getBoundingClientRect: () => ({ left: 10, top: 10, width: 80, height: 32 }),
+      focus: () => { focused++; },
+      click: () => { clicked++; },
+    };
+    const document = {
+      body: { innerText: "Start" },
+      querySelectorAll: () => [button],
+      getElementById: () => null,
+      elementFromPoint,
+    };
+    const sandbox = {
+      window: { innerWidth, innerHeight },
+      document,
+      globalThis: {},
+      getComputedStyle: () => ({ visibility: "visible", display: "inline-block", opacity: "1", ...style }),
+    };
+    const context = vm.createContext(sandbox);
+    const snap = vm.runInContext(PAGE_SCRIPTS.snapshot(), context);
+    assert.equal(snap.elements.length, style.display === "none" ? 0 : 1);
+    if (style.display === "none") {
+      // Seed ref map directly so locate tests the CSS-visibility check too.
+      sandbox.globalThis.__penguinBrowserRefs = { doc: document, refs: new Map([["e1", button]]) };
+    }
+    const located = vm.runInContext(PAGE_SCRIPTS.locate("e1"), context);
+    const clickResult = located.covered ? null : vm.runInContext(PAGE_SCRIPTS.click("e1"), context);
+    return { located, clickResult, clicked, focused };
+  }
+
+  // 1. Hidden 0x0 viewport with a visible button: allowed, DOM click fires.
+  const hidden = runWithDom({ innerWidth: 0, innerHeight: 0, elementFromPoint: () => null });
+  assert.equal(hidden.located.hasViewport, false);
+  assert.equal(hidden.located.covered, false);
+  assert.equal(hidden.clickResult?.ok, true);
+  assert.equal(hidden.clicked, 1);
+  assert.equal(hidden.focused, 1);
+
+  // 2. Hidden 0x0 viewport with a CSS-hidden button: still refused.
+  const cssHidden = runWithDom({ innerWidth: 0, innerHeight: 0, style: { display: "none" } });
+  assert.equal(cssHidden.located.hasViewport, false);
+  assert.equal(cssHidden.located.covered, true);
+  assert.equal(cssHidden.clicked, 0);
+
+  // 3. Visible viewport with a covering overlay: still refused.
+  const overlay = { closest: () => null };
+  const covered = runWithDom({ innerWidth: 1280, innerHeight: 800, elementFromPoint: () => overlay });
+  assert.equal(covered.located.hasViewport, true);
+  assert.equal(covered.located.covered, true);
+  assert.equal(covered.clicked, 0);
+
+  // BrowserAgent routes hasViewport: false to PAGE_SCRIPTS.click even when page.state().visible is true.
+  const page = fakePage();
+  page.answers.locate = locate({}, { hasViewport: false });
+  page.answers.click = { ok: true };
+  const agent = new BrowserAgent({ page, pollMs: 5 }).bind("run-hidden-vp");
+  await agent.execute("browserClick", { ref: "e1" }, { confirm: async () => true });
+  assert.equal(page.calls.some(([name]) => name === "click"), false);
+  assert.ok(page.calls.some(([name, kind]) => name === "evaluate" && kind === "click"));
+});
