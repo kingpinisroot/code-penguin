@@ -1,9 +1,17 @@
 // The bridge that src/electron/preload.ts (built to dist/electron/preload.cjs)
-// exposes to the renderer. Every Electron IPC contract the renderer uses is
-// typed here. Browser method semantics are in WORKBENCH_CONTRACT.md.
+// exposes to the renderer, and the main process (src/electron/main.ts) answers.
+// Every Electron IPC contract the renderer uses is typed here. Browser method
+// semantics are in WORKBENCH_CONTRACT.md.
 import type { BrowserPoolState } from "../browser/pool.js";
 import type { BrowserBounds } from "./browser-policy.js";
 import type { FileActionResult } from "./file-actions.js";
+import type { PastedImageError } from "./pasted-images.js";
+
+/**
+ * A value that claims to be a `T` but crossed a trust boundary: page scripts can
+ * pass anything. Its fields stay unknown until a check narrows them.
+ */
+export type Untrusted<T> = { readonly [Key in keyof T]?: unknown } | null | undefined;
 
 /** Native edit commands. The menu applies them to the focused element. */
 export type ContextMenuEditRole = "cut" | "copy" | "paste" | "selectAll";
@@ -13,6 +21,9 @@ export type ContextMenuAction =
   | { role: ContextMenuEditRole }
   | { type: "separator" }
   | { id: string; label: string; disabled?: boolean };
+
+/** A menu row before validation, with the fields of every kind of ContextMenuAction. */
+export type UntrustedMenuAction = Untrusted<{ type: unknown; role: unknown; id: unknown; label: unknown; disabled: unknown }>;
 
 /** `x` and `y` are CSS pixels in the renderer viewport. At most 20 actions, separators included. */
 export interface ContextMenuOptions {
@@ -73,12 +84,13 @@ export type ClipboardImageResult =
     attachment: { name: string; path: string; kind: "file" };
     mimeType: string;
     size: number;
-    width: number;
-    height: number;
+    /** From the PNG header; absent when the bytes are another image type. */
+    width?: number;
+    height?: number;
   }
   | {
     ok: false;
-    code: "empty" | "too_large" | "unsupported_type" | "storage" | "busy" | "untrusted_sender";
+    code: PastedImageError["code"] | "busy" | "untrusted_sender";
     error: string;
   };
 
