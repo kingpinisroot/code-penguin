@@ -1,14 +1,8 @@
 import type { PluginCatalogEntry, PluginInstallationStatus } from "../plugins/catalog.js";
 import type { InstalledPlugin, PluginInstallOrigin } from "../plugins/index.js";
 import type { ClaudeInstalledPlugin, InspectedPlugin, PluginSourceInspection } from "../plugins/installer.js";
-
-type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
-type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal) => Promise<T>;
-type Notify = (message: string, severity?: "error" | "warning" | "info" | "success") => void;
-type OpenModal = (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[],
-  description?: string, closedBy?: "any" | "closerequest" | "none") => void;
+import type { ApiRequest } from "./api-client.js";
+import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, StatePanelFn } from "./renderer-types.js";
 
 type PluginTab = "installed" | "catalog" | "claude";
 /** An inventory entry. Plugins of vendor runtimes have another `kind` and are not listed here. */
@@ -49,23 +43,21 @@ interface PluginBoot {
   skills?: unknown;
   capabilities?: unknown;
 }
-interface FieldOptions { type?: string; required?: boolean; placeholder?: string; choices?: [value: string, label: string][] }
 
 interface PluginsSettingsDeps {
-  $: ById;
-  el: CreateElement;
-  button: CreateButton;
-  icon: (name: string) => SVGSVGElement;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: { boot?: PluginBoot | null; operation: boolean; view: string };
-  request: SendRequest;
-  notice: Notify;
+  request: ApiRequest;
+  notice: NoticeFn;
   savedNotice: (message: string, result: unknown) => void;
-  statePanel: (state: "loading" | "empty" | "error", title: string, text: string, actionLabel?: string,
-    onAction?: () => unknown, options?: { id?: string }) => HTMLElement;
+  statePanel: StatePanelFn;
   prependPluginIcon: (parent: HTMLElement, url: string | undefined, className: string) => void;
-  modal: OpenModal;
+  modal: ModalFn;
   /** The control is the label's last element. */
-  field: (label: string, name: string, value?: string | boolean, options?: FieldOptions) => HTMLLabelElement;
+  field: FieldFn;
   browsePath: (input: HTMLInputElement, choices: [kind: "file" | "folder", label: string][]) => HTMLElement[];
   record: (title: string, description?: string, actions?: Node[], status?: string) => HTMLElement;
   choices: (select: HTMLSelectElement, values: [value: string, label: string][], preferred?: string) => void;
@@ -160,7 +152,7 @@ export function mountPluginsSettings(deps: PluginsSettingsDeps) {
         if (state.view !== "plugins" || $<HTMLDialogElement>("dialog").open) return;
         if (!$("plugins-installed").hidden) {
           const row = plugin && installedRow(plugin.id);
-          (row ?? $("install-plugin")).focus();
+          (row ?? $<HTMLElement>("install-plugin")).focus();
         } else {
           const card = [...$("plugins").querySelectorAll<HTMLElement>(".plugin-card")].find(item =>
             item.dataset.pluginId === plugin?.id && !item.closest("[hidden]"));

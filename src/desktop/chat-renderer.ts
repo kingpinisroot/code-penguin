@@ -6,15 +6,10 @@ import type { SubagentDisplay, ToolDisplay, ToolDisplayOutput, ToolDisplayStatus
 import type { CheckpointRestoreRecord, SessionEvent } from "../sessions/index.js";
 import type { responseVariants as ResponseVariants } from "../sessions/variants.js";
 import type { SourceReference } from "../sources.js";
+import type { ApiRequest } from "./api-client.js";
 import type { ChatCommand } from "./chat.js";
+import type { ButtonFn, ChoiceOption, ElFn, FieldFn, IconFn, ModalFn, NoticeFn } from "./renderer-types.js";
 import type { SubagentState } from "./run-subagents.js";
-
-type Severity = "error" | "success" | "info" | "warning";
-type Notice = (message: string, severity?: Severity) => void;
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, cls?: string) => HTMLElementTagNameMap[K];
-type CreateButton = (label: string | undefined, action: (event: MouseEvent) => unknown, cls?: string) => HTMLButtonElement;
-type CreateIcon = (name: string) => SVGSVGElement;
-type Request = <T>(path: string, method?: string, data?: unknown) => Promise<T>;
 
 /** Controls whose element type matters here. Any other ID yields a plain element. */
 interface ControlIds {
@@ -295,7 +290,7 @@ interface GuidanceQueue {
 type GuidanceDeps = Pick<ChatRendererDeps, "$" | "el" | "button" | "state" | "request" | "syncDraft" | "snapshotPrompt" |
   "restorePrompt" | "contextFiles" | "discardUnusedPastes"> & {
     cards: GuidanceCards;
-    notice: Notice;
+    notice: NoticeFn;
     announce(text: string): void;
   };
 
@@ -354,19 +349,18 @@ type ChatMarkdownDeps = Pick<ChatRendererDeps, "$" | "el" | "button" | "icon" | 
 type Keyed<T> = [key: string | undefined, value: T];
 type WorkerState = [label: string, icon: string];
 type DiffLine = [sign: " " | "+" | "-", text: string];
-type Choice = [value: string, label: string];
 
 export interface ChatRendererDeps {
   $: ElementLookup;
-  el: CreateElement;
-  button: CreateButton;
-  icon: CreateIcon;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: RendererState;
-  request: Request;
-  notice: Notice;
-  modal(title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[], description?: string): void;
-  field(label: string, name: string, value?: string, options?: { choices?: Choice[] }): HTMLElement;
-  choices(select: HTMLSelectElement, values: Choice[], preferred?: string): void;
+  request: ApiRequest;
+  notice: NoticeFn;
+  modal: ModalFn;
+  field: FieldFn;
+  choices(select: HTMLSelectElement, values: ChoiceOption[], preferred?: string): void;
   show(view: string): void;
   pretty(value: unknown): string | undefined;
   describeDisabled(control: HTMLElement, reason: string): void;
@@ -381,9 +375,9 @@ export interface ChatRendererDeps {
   codeOnly(tokens: ReturnType<typeof Marked.lexer>): boolean;
   displayText(value: unknown): string;
 
-  mountTurnRail(options: { el: CreateElement; chat: HTMLElement; scroll: HTMLElement; inner: HTMLElement }):
+  mountTurnRail(options: { el: ElFn; chat: HTMLElement; scroll: HTMLElement; inner: HTMLElement }):
     { sync(): void; layout(): void };
-  conversationTurns(root: HTMLElement, el: CreateElement, heading: (model?: string, runtime?: string) => HTMLElement): ConversationTurns;
+  conversationTurns(root: HTMLElement, el: ElFn, heading: (model?: string, runtime?: string) => HTMLElement): ConversationTurns;
   retainedTurns(saved: readonly SealedTurn[] | undefined, root: HTMLElement, timeline: readonly TimelineItem[],
     models: ReadonlyMap<number, string>, runtime: string): SealedTurn[];
   toolOutcome(value: unknown, bash: boolean): { label: string; detail?: string; output?: string };
@@ -392,21 +386,21 @@ export interface ChatRendererDeps {
   activityIcons: Record<string, string>;
   activityDisclosures(root: HTMLElement): () => void;
   addActivityTime(group: HTMLElement, ms: number): void;
-  ansiOutput(source: string, el: CreateElement): HTMLPreElement;
-  appendActivity(block: HTMLElement, row: HTMLDetailsElement, el: CreateElement, icon: CreateIcon): HTMLDetailsElement;
+  ansiOutput(source: string, el: ElFn): HTMLPreElement;
+  appendActivity(block: HTMLElement, row: HTMLDetailsElement, el: ElFn, icon: IconFn): HTMLDetailsElement;
   appendReasoning(group: HTMLDetailsElement, details: HTMLDetailsElement): void;
   backgroundDelivery(marker: BackgroundMarker, agents: ReadonlyMap<string, HelperAgent>):
     { label: string; results: Array<{ name: string; status: string; text: string }> };
   conversationActivity(saved?: SavedConversationActivity): ConversationActivity;
   elapsedTime(timer: HTMLElement): number | undefined;
   formatDuration(ms?: number): string;
-  helperDetail(el: CreateElement, agent: HelperAgent, formatDuration: (ms?: number) => string): HTMLElement;
-  openActivity(block: HTMLElement, el: CreateElement, icon: CreateIcon, before?: Element): HTMLDetailsElement;
+  helperDetail(el: ElFn, agent: HelperAgent, formatDuration: (ms?: number) => string): HTMLElement;
+  openActivity(block: HTMLElement, el: ElFn, icon: IconFn, before?: Element): HTMLDetailsElement;
   placeDocument(row: HTMLElement, id: string, card: HTMLElement): void;
   presentTense(label: string): string;
-  refreshActivity(row: HTMLElement, el: CreateElement, icon: CreateIcon): void;
+  refreshActivity(row: HTMLElement, el: ElFn, icon: IconFn): void;
   responseDiff(before: string, after: string): DiffLine[];
-  sourceLink(el: CreateElement, source: ActivityLink): HTMLAnchorElement;
+  sourceLink(el: ElFn, source: ActivityLink): HTMLAnchorElement;
   startActivity(group: HTMLElement, action: string, startedAt?: number): void;
   testSummary(output: string): { passed: number; failed: number; skipped?: number; durationMs?: number } | undefined;
   toolLifecycle(state: string): string;
@@ -416,7 +410,7 @@ export interface ChatRendererDeps {
   formatModelName(name: string): string;
   latestModel(events: readonly ChatEvent[]): ResponseModel | null;
   displayResponseIdentity(model: ResponseModel): string;
-  modelOptions(provider: string): Choice[];
+  modelOptions(provider: string): ChoiceOption[];
   renderModel(): void;
   chatFind: { close(): void };
   activeProject(): { id: string } | undefined;
@@ -1094,7 +1088,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
     const alternatives = responseVariants(events).get(eventIndex)?.alternatives;
     if (!alternatives || alternatives.size + 1 !== count) return notice("Reopen the chat to refresh the response list.", "warning");
     const texts = [events[eventIndex].content ?? "", ...[...alternatives.values()].map(group => group.at(-1)!.event.content ?? "")];
-    const choices = texts.map((_, i): Choice => [String(i + 1), "A" + (i + 1) + (i + 1 === selected ? " · current" : "")]);
+    const choices = texts.map((_, i): ChoiceOption => [String(i + 1), "A" + (i + 1) + (i + 1 === selected ? " · current" : "")]);
     const from = field("Compare from", "from", String(selected), { choices });
     const to = field("Compare to", "to", String(selected === 1 ? 2 : selected - 1), { choices });
     const controls = el("div", undefined, "fields");

@@ -70,7 +70,7 @@ Interface autosaves appearance through the existing preferences API. The rendere
 
 ## Existing desktop patterns
 
-Keep the current vanilla JavaScript helpers and authenticated `request()`/`stream()` transport in `src/desktop/api-client.ts` (mounted from `src/desktop/app.ts`). Source picker APIs are in `preload.cjs`; encrypted credential storage stays in `electron/keyring.mjs`. The backend still uses existing permission, approval and sandbox flows for tools.
+Keep the current TypeScript DOM helpers and authenticated `request()`/`stream()` transport in `src/desktop/api-client.ts` (mounted from `src/desktop/app.ts`). Source picker APIs are in `preload.cjs`; encrypted credential storage stays in `electron/keyring.mjs`. The backend still uses existing permission, approval and sandbox flows for tools.
 
 ## Conversation forks and branches
 

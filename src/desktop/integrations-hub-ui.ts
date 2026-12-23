@@ -1,18 +1,11 @@
 import type { PluginManifest } from "../plugins/index.js";
+import type { ApiRequest } from "./api-client.js";
 import type { CatalogKind } from "./catalog.js";
 import type { ChatCommand } from "./chat.js";
 import type { IntegrationItem, IntegrationKind, IntegrationsModel, IntegrationStatusResult } from "./integrations.js";
+import type { ButtonFn, DomQuery, ElFn, IconFn, ProviderProfile, StatePanelFn } from "./renderer-types.js";
 import type { SearchItem, SearchKind } from "./search.js";
 import type { Notice } from "./workbench-file-actions.js";
-
-/** IDs of index.html always exist. Name the element type for anything beyond `HTMLElement`. */
-type DomQuery = <T extends HTMLElement = HTMLElement>(id: string) => T;
-type ElementFactory = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, cls?: string) => HTMLElementTagNameMap[K];
-type ButtonFactory = (label: string, action: (event: PointerEvent) => unknown, cls?: string) => HTMLButtonElement;
-type IconFactory = (name: string) => SVGSVGElement;
-type RequestFn = <T>(path: string, method?: string, data?: object) => Promise<T>;
-type StatePanelFactory = (state: string, title: string, text?: string, actionLabel?: string,
-  onAction?: (event: PointerEvent) => void) => HTMLElement;
 
 type Counts = Record<string, number>;
 
@@ -75,11 +68,11 @@ interface ModelEntry extends CatalogEntry { configuration: { providerName: strin
 interface CatalogOptions {
   modelFamilyLogo: ModelFamilyLogo;
   hosts: NodeListOf<HTMLElement>;
-  el: ElementFactory;
-  button: ButtonFactory;
-  icon: IconFactory;
-  statePanel: StatePanelFactory;
-  request: RequestFn;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
+  statePanel: StatePanelFn;
+  request: ApiRequest;
   native: () => boolean;
   sources: () => HTMLElement[];
   /** Runs after the server installed an entry and returns the message to show. */
@@ -147,18 +140,17 @@ interface HitPayload {
   reason?: unknown;
 }
 
-interface ProviderProfile { id: string; label: string; baseUrl: string }
 interface ProviderDialogOptions { suggestion: { label: string; baseUrl: string; model: string }; onSaved: () => void }
 
 export interface IntegrationsHubDeps {
   $: DomQuery;
-  el: ElementFactory;
-  button: ButtonFactory;
-  icon: IconFactory;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: HubState;
-  request: RequestFn;
+  request: ApiRequest;
   notice: Notice;
-  statePanel: StatePanelFactory;
+  statePanel: StatePanelFn;
   activeProject: () => { id: string } | undefined;
   reasonLabels: Record<string, string | undefined>;
   /** Remembers the focused row and returns a function that focuses it again. */
@@ -196,7 +188,7 @@ export interface IntegrationsHubDeps {
   showPluginView: (view: string) => void;
   showMcpCatalog: (open: boolean) => void;
   importSkill: () => void;
-  editorButton: ButtonFactory;
+  editorButton: ButtonFn;
   renderServers: () => void;
   threads: { picker: () => void };
   workbench: { reveal: (name: string) => void };

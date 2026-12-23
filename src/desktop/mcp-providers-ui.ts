@@ -6,52 +6,12 @@ import type { HookItem } from "./hooks-api.js";
 import type { IntegrationItem, IntegrationKind, IntegrationReason, IntegrationStatus } from "./integrations.js";
 import type { SourceKind } from "./ipc-types.js";
 import type { DesktopModelPreference } from "./providers.js";
+import type {
+  ButtonFn, ChoiceOption, DomQuery, ElFn, FieldControl, FieldFn, FieldLabel, IconFn, ModalFn, NextRunResult, NoticeFn,
+  NoticeSeverity, ProviderProfile, RequestFailure, RequestFn, StatePanelFn,
+} from "./renderer-types.js";
 
 // ---- DOM helpers ----------------------------------------------------------
-
-/** The IDs of index.html always exist, so the result is not nullable. */
-type DomQuery = <T extends HTMLElement = HTMLElement>(id: string) => T;
-/** Assigned to `textContent`. */
-type ElementText = string | number | null;
-
-interface ElFn {
-  <K extends keyof HTMLElementTagNameMap>(tag: K, text?: ElementText, cls?: string): HTMLElementTagNameMap[K];
-}
-
-type ButtonFn = (label: ElementText | undefined, action?: ((event: MouseEvent) => void) | null, cls?: string) => HTMLButtonElement;
-type ChoiceOption = readonly [value: string, label: string];
-type FieldValue = string | number | boolean | undefined;
-type FieldControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
-
-/** A label from `field()`. Its control is the last element until a caller adds or moves nodes. */
-interface FieldLabel<C extends FieldControl = HTMLInputElement> extends HTMLLabelElement {
-  readonly lastElementChild: C;
-}
-
-interface FieldOptions {
-  rows?: number;
-  type?: string;
-  required?: boolean;
-  placeholder?: string;
-  min?: number;
-  max?: number;
-  pattern?: string;
-  title?: string;
-}
-
-/** `choices` renders a select, `multiline` a textarea, anything else an input. */
-interface FieldFn {
-  (label: string, name: string, value: FieldValue, options: FieldOptions & { choices: readonly ChoiceOption[] }): FieldLabel<HTMLSelectElement>;
-  (label: string, name: string, value: FieldValue, options: FieldOptions & { multiline: true }): FieldLabel<HTMLTextAreaElement>;
-  (label: string, name: string, value?: FieldValue, options?: FieldOptions & { choices?: undefined; multiline?: undefined }): FieldLabel;
-}
-
-/** The dialog stays open when `submit` yields `false` or rejects. */
-type ModalFn = (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[], description?: string) => void;
-type StatePanelFn = (state: "loading" | "empty" | "error", title: string, text?: string, actionLabel?: string,
-  onAction?: () => void, options?: { id?: string; disabled?: boolean; disabledTitle?: string }) => HTMLDivElement;
-type NoticeSeverity = "error" | "warning" | "info" | "success";
-type NoticeFn = (message: string, severity?: NoticeSeverity) => void;
 
 /** A list row. Its first element holds the heading and the description. */
 interface RecordRow extends HTMLDivElement {
@@ -59,21 +19,6 @@ interface RecordRow extends HTMLDivElement {
 }
 
 // ---- API payloads ---------------------------------------------------------
-
-type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-/** The caller names the payload it expects. Nothing checks it at runtime. */
-type RequestFn = <T = unknown>(path: string, method?: HttpMethod, data?: object, raw?: false, signal?: AbortSignal) => Promise<T>;
-
-/** What `request` throws. Network failures have neither a code nor a status. */
-interface RequestFailure extends Error {
-  code?: string;
-  status?: number;
-}
-
-interface NextRunResult {
-  appliesFrom?: "next_run";
-  activeRuns?: number;
-}
 
 interface ProviderTestResult {
   ok?: boolean;
@@ -148,17 +93,6 @@ interface McpServer extends Pick<McpServerConfig, "transport" | "catalogId" | "u
   oauthScopes?: string[];
   credentialSource: CredentialSource;
   hasAuth?: boolean;
-}
-
-interface ProviderProfile {
-  id: string;
-  label: string;
-  baseUrl: string;
-  hasKey?: boolean;
-  protocol?: string;
-  models: string[];
-  disabledModels?: string[];
-  modelPreferences?: Record<string, DesktopModelPreference>;
 }
 
 /** What the provider reports about reasoning. The detected context window is one level up, on `discovered`. */
@@ -276,7 +210,7 @@ interface McpProvidersDeps {
   el: ElFn;
   button: ButtonFn;
   editorButton: ButtonFn;
-  icon(name: string): SVGSVGElement;
+  icon: IconFn;
   state: McpProvidersState;
   request: RequestFn;
   notice: NoticeFn;
@@ -300,7 +234,7 @@ interface McpProvidersDeps {
   modelPreference(profile: ProviderProfile | undefined, model: string): DesktopModelPreference | undefined;
   desktopModelName(profile: ProviderProfile | undefined, model: string): string;
   formatModelName(id: string): string;
-  modelFamilyLogo(modelId: string, modelName?: string, fallback?: string): Element;
+  modelFamilyLogo(modelId: string, modelName?: string, fallback?: string): string;
   formatTokens: Intl.NumberFormat;
   effortLabel(mode: string): string;
   reasoningLevels(control: ReasoningControl): ReasoningLevel[];

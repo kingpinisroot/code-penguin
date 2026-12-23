@@ -1,8 +1,8 @@
 import type { RateLimitSnapshot } from "../llm/usage.js";
 import type { RunUsageRecord, ThreadUsageBreakdown } from "../sessions/threads-query.js";
 import type { RateLimitRecord } from "../usage/rateLimits.js";
+import type { ElFn } from "./renderer-types.js";
 
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, cls?: string) => HTMLElementTagNameMap[K];
 type UsageRow = [label: string, value: string];
 type TokenRecord = Pick<RunUsageRecord, "reported" | "estimated" | "legacy" | "cache">;
 
@@ -13,7 +13,7 @@ interface UsageExtras {
 }
 
 interface UsageUi {
-  el: CreateElement;
+  el: ElFn;
   usageTable(rows: UsageRow[]): HTMLElement;
   tokenUsageTable(totals: ThreadUsageBreakdown["totals"]): HTMLElement;
   formatDuration(ms: number): string;

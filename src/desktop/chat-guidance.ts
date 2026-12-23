@@ -1,3 +1,6 @@
+import type { ApiRequest } from "./api-client.js";
+import type { ButtonFn, DomQuery, ElFn, NoticeFn, RequestFailure } from "./renderer-types.js";
+
 const reasons: Record<string, string> = {
   run_stopped: "Run stopped", max_turns: "Turn limit reached", truncated: "Response truncated",
   run_completed: "Run ended before delivery", run_failed: "Run failed",
@@ -5,7 +8,6 @@ const reasons: Record<string, string> = {
 
 type GuidancePriority = "steer" | "queue";
 type GuidanceStatus = "queued" | "delivered" | "cancelled" | "not_delivered";
-type RequestFailure = Error & { code?: string };
 
 /** A context token of the composer. Only the composer reads its contents. */
 type ContextToken = object;
@@ -47,9 +49,9 @@ interface GuidanceCard {
 }
 
 interface GuidanceDeps {
-  $: (id: string) => HTMLElement;
-  el: <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-  button: (label: string, action: () => void, className?: string) => HTMLButtonElement;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
   state: {
     session?: { id: string } | null;
     busy: boolean;
@@ -57,8 +59,8 @@ interface GuidanceDeps {
     drafts: Map<string | undefined, string>;
     contextDrafts: Map<string | undefined, ContextToken[]>;
   };
-  request: <T = unknown>(url: string, method?: string, data?: unknown) => Promise<T>;
-  notice: (message: string, kind?: string) => void;
+  request: ApiRequest;
+  notice: NoticeFn;
   announce: (message: string) => void;
   syncDraft: () => void;
   cards: Map<string | undefined, GuidanceCard>;

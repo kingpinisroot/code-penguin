@@ -1,12 +1,12 @@
 // A minimap of the chat: one dash per question at the left edge, brighter for
 // the ones on screen. Pointing at a dash previews the turn, a click jumps there.
 // Very long chats show their latest questions, so a dash stays wide enough to hit.
+import type { ElFn } from "./renderer-types.js";
+
 const MAX_DASHES = 120;
 
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, cls?: string) => HTMLElementTagNameMap[K];
-
 interface TurnRailOptions {
-  el: CreateElement;
+  el: ElFn;
   /** The chat pane that hosts the rail and its preview. */
   chat: HTMLElement;
   /** The scroll container of the messages. */

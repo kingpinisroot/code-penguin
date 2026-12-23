@@ -237,7 +237,7 @@ export function mountComposer(deps: ComposerDeps) {
     return chip;
   }
 
-  // `mode` says where a change came from. See render() in composer-markdown.js.
+  // `mode` says where a change came from. See render() in composer-markdown.ts.
   function renderAttachmentDraft(refresh = true, mode: RenderMode = "keep") {
     const input = $<HTMLTextAreaElement>("prompt");
     const focused = document.activeElement === promptEditor();

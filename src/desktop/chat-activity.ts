@@ -1,8 +1,7 @@
 import type { SubagentDisplay, ToolDisplay } from "../core/tool-display.js";
 import type { ToolSource } from "../core/tool-sources.js";
+import type { ElFn, IconFn } from "./renderer-types.js";
 
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-type CreateIcon = (name: string) => SVGElement;
 type FormatDuration = (ms: number | undefined) => string;
 
 type TranscriptEntry =
@@ -88,7 +87,7 @@ export function repainted(text: string) {
     return line.slice(end ? line.lastIndexOf("\r", end - 1) + 1 : 0, end);
   }).join("\n");
 }
-export function ansiOutput(source: string, el: CreateElement) {
+export function ansiOutput(source: string, el: ElFn) {
   const text = repainted(source);
   const pre = el("pre", undefined, "tool-result");
   let bold = false, color = "", start = 0, count = 0;
@@ -196,7 +195,7 @@ function currentAction(row: HTMLElement) {
 
 // One disclosure holds the reasoning and tool calls between two visible
 // responses. Plugin markers, approvals and a response without text do not end it.
-export function openActivity(block: Element, el: CreateElement, icon: CreateIcon, before?: Element | null) {
+export function openActivity(block: Element, el: ElFn, icon: IconFn, before?: Element | null) {
   let last = before ? before.previousElementSibling : block.lastElementChild;
   while (last?.matches(".plugin-inclusions, .document-cards, #approval, .assistant-response.pending:not(.answering)")) last = last.previousElementSibling;
   if (last?.classList.contains("tool-group")) return last as HTMLDetailsElement;
@@ -213,7 +212,7 @@ export function openActivity(block: Element, el: CreateElement, icon: CreateIcon
 }
 
 // Keep each row and its listeners intact as queued calls acquire their display and finish.
-export function appendActivity(block: Element, row: HTMLElement & { open?: boolean }, el: CreateElement, icon: CreateIcon, open = false) {
+export function appendActivity(block: Element, row: HTMLElement & { open?: boolean }, el: ElFn, icon: IconFn, open = false) {
   const group = openActivity(block, el, icon);
   // Verbose rows arrive open. Later rows never reopen a group the reader closed.
   if (!group.querySelector(".tool-status")) group.open ||= (open || row.open) as boolean;
@@ -342,7 +341,7 @@ export function updateActivityTimers(root: ParentNode) {
 
 const repeats: Record<string, string> = { command: "commands", mcp: "MCP calls", read: "file reads", search: "file searches", web: "web searches" };
 
-export function refreshActivity(row: HTMLElement, el: CreateElement, icon: CreateIcon) {
+export function refreshActivity(row: HTMLElement, el: ElFn, icon: IconFn) {
   const group = row.closest<HTMLElement>(".tool-group");
   if (!group) return;
   // Helpers stay visible when the surrounding tool history is collapsed.
@@ -445,7 +444,7 @@ export function activityDisclosures(root: ParentNode) {
   };
 }
 
-export function sourceLink(el: CreateElement, source: { url: string; title?: string; host?: string }) {
+export function sourceLink(el: ElFn, source: { url: string; title?: string; host?: string }) {
   const link = el("a", undefined, "activity-source");
   link.append(el("strong", source.title || source.host), el("span", source.url));
   if (/^https?:\/\//i.test(source.url)) {
@@ -486,7 +485,7 @@ export function helperStatus(agents: HelperAgent[], now: number) {
   return [(same > 1 ? same + " subagents " : "Subagent ") + helperState(lead), helperActivity(lead, now)].filter(Boolean).join(" · ");
 }
 
-export function helperTarget(el: CreateElement, agent: HelperAgent) {
+export function helperTarget(el: ElFn, agent: HelperAgent) {
   const host = agent.providerLabel || (agent.runtime === "penguin" && agent.provider) ||
     agent.runtimeLabel || agent.provider || agent.runtime;
   // Keep the model ID intact, including any provider namespace used for routing.
@@ -497,7 +496,7 @@ export function helperTarget(el: CreateElement, agent: HelperAgent) {
   return badge;
 }
 
-export function helperMetadata(el: CreateElement, agent: HelperAgent, formatDuration: FormatDuration, status?: string) {
+export function helperMetadata(el: ElFn, agent: HelperAgent, formatDuration: FormatDuration, status?: string) {
   const metadata = [status, Number.isInteger(agent.turns) && agent.turns! + (agent.turns === 1 ? " turn" : " turns"),
     formatDuration(agent.durationMs), agent.toolsUsed?.join(", ")].filter(Boolean).join(" · ");
   return [helperTarget(el, agent), metadata].filter(Boolean) as Array<HTMLElement | string>;
@@ -520,7 +519,7 @@ function collapsiblePreview(text: string) {
   return text.replace(/\s+/g, " ").trim().slice(0, 100);
 }
 
-export function helperDetail(el: CreateElement, agent: HelperAgent, formatDuration: FormatDuration) {
+export function helperDetail(el: ElFn, agent: HelperAgent, formatDuration: FormatDuration) {
   const body = el("div", undefined, "helper-detail");
   const meta = el("small", undefined, "helper-meta");
   meta.append(...helperMetadata(el, agent, formatDuration, agent.status));

@@ -1,5 +1,7 @@
+import type { ApiRequest } from "./api-client.js";
 import { convertThemeInput, THEME_INPUT_BYTES } from "./theme-convert.js";
 import type { ThemeSummary } from "./catalog.js";
+import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, RequestFailure, StatePanelFn } from "./renderer-types.js";
 import { auditTheme, contrastRatio, hexToHsb, hsbToHex, normalizePalette, parseTheme, themeColors, type ThemeDefinition, type ThemePalette } from "./theme.js";
 
 type ThemeColors = ReturnType<typeof themeColors>;
@@ -25,36 +27,27 @@ type StoredLook = Omit<Look, "density" | "palette"> & Partial<Pick<Look, "densit
   activeTheme?: ThemeDefinition;
 };
 
-interface RequestFailure extends Error { status?: number }
-type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
-type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown) => Promise<T>;
-/** A label that wraps one control. The caller names the control its options produce. */
-type CreateField = <T extends HTMLElement = HTMLInputElement>(label: string, name: string, value?: string,
-  options?: { multiline?: boolean; rows?: number; required?: boolean; placeholder?: string }) => HTMLLabelElement & { readonly lastElementChild: T };
 type SaveState = "dirty" | "pending" | "saving" | "saved";
 type Retry = () => unknown;
 
 interface AppearanceState { boot?: { native: boolean; appearance: StoredLook } | null }
 interface AppearanceUi {
-  el: CreateElement;
-  button: CreateButton;
-  icon: (name: string) => SVGSVGElement;
-  statePanel: (state: "loading" | "empty" | "error", title: string, text: string, actionLabel?: string, onAction?: () => void) => HTMLElement;
-  modal: (title: string, action: string, submit: (form: FormData, submitter: HTMLElement | null) => unknown, fields?: Node[],
-    description?: string) => void;
-  field: CreateField;
-  notice: (message: string, severity?: "error" | "warning" | "info" | "success") => void;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
+  statePanel: StatePanelFn;
+  modal: ModalFn;
+  field: FieldFn;
+  notice: NoticeFn;
   copy: (text: string) => Promise<unknown>;
   menu: (owner: HTMLElement, title: string, children: Node[]) => void;
   action: (text: string, symbol: string, run: () => unknown) => HTMLButtonElement;
   linkActions: (settingId: string) => HTMLElement[];
 }
 interface AppearanceDeps {
-  $: ById;
+  $: DomQuery;
   state: AppearanceState;
-  request: SendRequest;
+  request: ApiRequest;
   ui: AppearanceUi;
   /** `id` names the form that changed, "appearance" when it is left out. */
   onState?: (value: SaveState, id?: string, retry?: Retry) => void;
@@ -140,7 +133,7 @@ const reportRoles: [group: string, label: string, color: ColorRole, against: Col
 ];
 const roleNames: Partial<Record<ColorRole, string>> = { canvas: "background", surface: "surface", text: "text", accent: "accent" };
 
-function meter(el: CreateElement, caption: string): Meter {
+function meter(el: ElFn, caption: string): Meter {
   const node = el("span", undefined, "contrast-meter");
   const bar = el("i");
   bar.ariaHidden = "true";
@@ -402,7 +395,7 @@ const asTheme = (input: ThemeDefinition) => parseTheme(Object.fromEntries((["id"
 const themeJson = (theme: ThemeDefinition) => JSON.stringify(theme, null, 2) + "\n";
 
 /** A small app drawn with a theme's own colors: sidebar, message, code, diff, status and composer. */
-function themeScene(el: CreateElement, colors: ThemeColors, large = false) {
+function themeScene(el: ElFn, colors: ThemeColors, large = false) {
   const scene = el("div", undefined, "theme-scene");
   scene.ariaHidden = "true";
   if (large) scene.dataset.size = "large";
@@ -598,7 +591,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
 
   // ---- Import, export and removal ------------------------------------------------
   function importTheme() {
-    const source = field<HTMLTextAreaElement>("Theme JSON", "theme", "", { multiline: true, rows: 5, required: true, placeholder: "Paste a theme here" });
+    const source = field("Theme JSON", "theme", "", { multiline: true, rows: 5, required: true, placeholder: "Paste a theme here" });
     const input = source.lastElementChild;
     input.spellcheck = false;
     const picker = el("div");

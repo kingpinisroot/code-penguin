@@ -1,13 +1,7 @@
+import type { ApiRequest } from "./api-client.js";
 import type { ApprovalRisk } from "./approval-cache.js";
+import type { ButtonFn, DomQuery, ElFn, IconFn, NoticeFn, RequestFailure } from "./renderer-types.js";
 import type { PendingApproval, RunSummary } from "./run-registry.js";
-
-type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
-type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal) => Promise<T>;
-type Notify = (message: string, severity?: "error" | "warning" | "info" | "success") => void;
-/** What `request` throws when the server refuses. */
-interface RequestError extends Error { code?: string; details?: Record<string, unknown> }
 
 interface Question {
   id: string;
@@ -97,13 +91,13 @@ interface RunView extends ApprovalOwner {
 interface ApprovalTarget extends Omit<ApprovalOwner, "id"> { runId: string; approvalId: string }
 
 interface ApprovalsDeps {
-  $: ById;
-  el: CreateElement;
-  button: CreateButton;
-  icon: (name: string) => SVGSVGElement;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: { view: string };
-  request: SendRequest;
-  notice: Notify;
+  request: ApiRequest;
+  notice: NoticeFn;
   pretty: (value: unknown) => string;
   codeLines: (text: string, language: string, kind: string) => HTMLElement;
   formatModelName: (name: string) => string;
@@ -574,7 +568,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
         }
         void refreshInbox();
       } catch (error) {
-        if ((error as RequestError).code === "approval_expired") {
+        if ((error as RequestFailure).code === "approval_expired") {
           expired(data.id);
           if (inbox.open) $("approval-feedback").textContent = (error as Error).message;
           else notice((error as Error).message, "warning");

@@ -1,4 +1,6 @@
+import type { ApiRequest } from "./api-client.js";
 import type { CatalogKind } from "./catalog.js";
+import type { ButtonFn, ElFn, IconFn, RequestFailure, StatePanelFn } from "./renderer-types.js";
 import type { ThemeDefinition } from "./theme.js";
 
 // ---- Catalog -------------------------------------------------------------------
@@ -50,16 +52,15 @@ interface FullCatalogView {
 }
 
 type CatalogView = FixedCatalogView | FullCatalogView;
-type RequestFailure = Error & { status?: number };
 
 interface CatalogDeps {
   modelFamilyLogo: (model: string, name: string) => string;
   hosts: Iterable<HTMLElement>;
-  el: <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-  button: (label: string | undefined, action: () => void, className?: string) => HTMLButtonElement;
-  icon: (name: string) => SVGElement;
-  statePanel: (state: string, title: string, text: string, actionLabel?: string, onAction?: () => void) => HTMLElement;
-  request: <T = unknown>(url: string, method?: string, data?: unknown) => Promise<T>;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
+  statePanel: StatePanelFn;
+  request: ApiRequest;
   native: () => boolean;
   install: Partial<Record<CatalogKind, (entry: CatalogEntry, response: unknown) => Promise<string> | string>>;
   manage: (entry: CatalogEntry) => string | void;

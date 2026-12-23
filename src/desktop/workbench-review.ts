@@ -1,8 +1,8 @@
 import type { ChangeArtifact } from "../core/changes.js";
 import type { ChangesetResponse, FileDiff, GitBlameResponse, GitLogResponse } from "./git-read.js";
+import type { ButtonFn, ElFn } from "./renderer-types.js";
 
 type PageKind = "changes" | "log" | "blame";
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | number, cls?: string) => HTMLElementTagNameMap[K];
 
 /** What the Git viewer shows. The workbench adds `expanded` before it opens a changeset. */
 interface ReviewView {
@@ -32,8 +32,8 @@ type PatchInput = Pick<FileDiff, "binary" | "truncated"> & {
 };
 
 interface ReviewViewsOptions {
-  el: CreateElement;
-  button(label: string, action: () => void, cls?: string): HTMLButtonElement;
+  el: ElFn;
+  button: ButtonFn;
   patch(input: PatchInput): Node;
   /** Fetch an endpoint and show what `render` returns. `recover` returns true for errors it handled. */
   loadInto(target: HTMLElement, endpoint: `git/${PageKind}`, query: Record<string, string | number>,
