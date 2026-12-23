@@ -1,0 +1,3 @@
+# Exclude the JavaScript test suite from GitHub's repository language bar so
+# language stats reflect the TypeScript application codebase.
+test/** linguist-vendored
