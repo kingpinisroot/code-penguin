@@ -1,4 +1,4 @@
-type RequestFailure = Error & { code?: string };
+import type { DomQuery, ElFn, RequestFailure } from "./renderer-types.js";
 
 /** One line of the event stream. `closed` ends it. */
 type WorkspaceEvent = { projectId: string } & (
@@ -138,8 +138,8 @@ interface TreeEntry { path: string; type: string; symlink?: boolean; children?: 
 interface WorkspaceTree { projectId: string; truncated?: boolean; entries: TreeEntry[] }
 
 interface QuickOpenDeps {
-  $: <T extends HTMLElement = HTMLElement>(id: string) => T;
-  el: <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
+  $: DomQuery;
+  el: ElFn;
   request: (path: string, method: string, data: undefined, raw: false, signal: AbortSignal) => Promise<WorkspaceTree>;
   choose: (path: string) => void;
   currentProject: () => { id: string } | undefined;

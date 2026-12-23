@@ -1,56 +1,11 @@
 import type { ThreadSummary } from "../sessions/threads-query.js";
 import type { GitStatusResponse } from "./git-read.js";
 import type { SourceKind } from "./ipc-types.js";
-
-// ---- DOM helpers ----------------------------------------------------------
-
-/** The IDs of index.html always exist, so the result is not nullable. Name `null` for a node that may be missing. */
-type DomQuery = <T extends HTMLElement | null = HTMLElement>(id: string) => T;
-/** Assigned to `textContent`. */
-type ElementText = string | number | null;
-
-interface ElFn {
-  <K extends keyof HTMLElementTagNameMap>(tag: K, text?: ElementText, cls?: string): HTMLElementTagNameMap[K];
-}
-
-type ButtonFn = (label: ElementText | undefined, action?: ((event: MouseEvent) => void) | null, cls?: string) => HTMLButtonElement;
-type ChoiceOption = readonly [value: string, label: string];
-type FieldValue = string | number | boolean | undefined;
-type FieldControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
-
-/** A label from `field()`. Its control is the last element. */
-interface FieldLabel<C extends FieldControl = HTMLInputElement> extends HTMLLabelElement {
-  readonly lastElementChild: C;
-}
-
-interface FieldOptions {
-  rows?: number;
-  type?: string;
-  required?: boolean;
-  placeholder?: string;
-}
-
-/** `choices` renders a select, `multiline` a textarea, anything else an input. */
-interface FieldFn {
-  (label: string, name: string, value: FieldValue, options: FieldOptions & { choices: readonly ChoiceOption[] }): FieldLabel<HTMLSelectElement>;
-  (label: string, name: string, value: FieldValue, options: FieldOptions & { multiline: true }): FieldLabel<HTMLTextAreaElement>;
-  (label: string, name: string, value?: FieldValue, options?: FieldOptions & { choices?: undefined; multiline?: undefined }): FieldLabel;
-}
-
-/** The dialog stays open when `submit` yields `false` or rejects. */
-type ModalFn = (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[], description?: string) => void;
+import type {
+  ButtonFn, ChoiceOption, DomQuery, ElFn, FieldFn, HttpMethod, IconFn, ModalFn, NoticeFn, RequestFailure, RequestFn,
+} from "./renderer-types.js";
 
 // ---- API payloads ---------------------------------------------------------
-
-type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-/** The caller names the payload it expects. Nothing checks it at runtime. */
-type RequestFn = <T = unknown>(path: string, method?: HttpMethod, data?: object) => Promise<T>;
-
-/** What `request` throws. Network failures have neither a code nor a status. */
-interface RequestFailure extends Error {
-  code?: string;
-  status?: number;
-}
 
 interface Worktree {
   path: string;
@@ -205,14 +160,14 @@ interface SidebarDeps {
   $: DomQuery;
   el: ElFn;
   button: ButtonFn;
-  icon(name: string): SVGSVGElement;
+  icon: IconFn;
   /** Redacts anything that looks like a credential. */
   displayText(value: unknown): string;
   state: SidebarState;
   /** `sendRequest`, with the open chat added to workspace and Git calls. */
   request: RequestFn;
   sendRequest: RequestFn;
-  notice(message: string, severity?: "error" | "warning" | "info" | "success"): void;
+  notice: NoticeFn;
   modal: ModalFn;
   field: FieldFn;
   /** Browse buttons for a path input, or nothing outside the desktop app. */

@@ -1,3 +1,5 @@
+import type { IconFn } from "./renderer-types.js";
+
 export interface ChatLink {
   /** The address as typed. */
   raw: string;
@@ -9,7 +11,6 @@ export interface ChatLink {
   index: number;
 }
 
-type IconFactory = (name: string) => Node;
 type Site = [label: string, logo?: string];
 
 const sites = new Map<string, Site>([
@@ -51,7 +52,7 @@ export function* chatLinks(text: string): Generator<ChatLink, void, undefined> {
   }
 }
 
-function chip(link: ChatLink, icon: IconFactory): HTMLAnchorElement {
+function chip(link: ChatLink, icon: IconFn): HTMLAnchorElement {
   const node = document.createElement("a");
   node.className = "chat-link";
   node.href = node.title = link.href;
@@ -64,7 +65,7 @@ function chip(link: ChatLink, icon: IconFactory): HTMLAnchorElement {
   return node;
 }
 
-export function linkify<T extends Node>(body: T, icon: IconFactory): T {
+export function linkify<T extends Node>(body: T, icon: IconFn): T {
   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   const changes: [target: ChildNode, parts: (Node | string)[], tail: string][] = [];
   while (walker.nextNode()) {
@@ -85,7 +86,7 @@ export function linkify<T extends Node>(body: T, icon: IconFactory): T {
   return body;
 }
 
-export function draftPreview(row: Element, icon: IconFactory): (text: string) => void {
+export function draftPreview(row: Element, icon: IconFn): (text: string) => void {
   let previous: string | undefined, timer: ReturnType<typeof setTimeout> | undefined;
   return text => {
     if (previous === text) return;

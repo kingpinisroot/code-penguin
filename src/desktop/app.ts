@@ -45,9 +45,9 @@ import type { CommandKey, KeyBinding } from "./commands.js";
 import type { IntegrationStatus } from "./integrations.js";
 import type { ChatTokenUsage, ContextUsage, ResponseModel, TokenCounts } from "./model-usage.js";
 import type {
-  BootPayload, CommandItem, DesktopState, ElementText, FieldOptions, FocusRunTarget, HttpMethod, ModelSelection, NextRunResult,
-  PendingHandoff, PermissionPreset, ProjectRecord, ReasoningMode, RunSummary, RuntimeDescriptor, RuntimeId,
-  SessionDetail, ShellMode, ShortcutBindings, SourceKind, StatePanelOptions, ViewName,
+  BootPayload, ChoiceOption, CommandItem, DesktopState, ElementText, FieldLabel, FieldOptions, FieldValue, FocusRunTarget,
+  HttpMethod, ModelSelection, NextRunResult, PendingHandoff, PermissionPreset, ProjectRecord, ReasoningMode, RunSummary,
+  RuntimeDescriptor, RuntimeId, SessionDetail, ShellMode, ShortcutBindings, SourceKind, StatePanelOptions, ViewName,
 } from "./renderer-types.js";
 import type { SettingsEntity, SettingsSummaryCard, SettingsAttentionItem } from "./settings-ui.js";
 import type { ViewState } from "./ui-state.js";
@@ -120,10 +120,6 @@ interface AppQuery {
 }
 
 type KeymapEntries = Array<[key: CommandKey, spec: KeyBinding]>;
-type FieldValue = string | number | boolean | undefined;
-/** A label from `field()`. Its control is the last element. */
-interface FieldLabel<Control extends HTMLElement> extends HTMLLabelElement { readonly lastElementChild: Control }
-type Choice = readonly [value: string, label: string];
 type ClosedBy = "any" | "closerequest" | "none";
 /** A list row from `record()`. Its first element holds the heading and the description. */
 interface RecordRow extends HTMLDivElement { readonly firstElementChild: HTMLDivElement }
@@ -1589,7 +1585,7 @@ function modal(title: string, action: string, submit: (form: FormData, submitter
   else $("dialog").showModal();
 }
 
-function field(label: string, name: string, value: FieldValue, opts: FieldOptions & { choices: readonly Choice[] }): FieldLabel<HTMLSelectElement>;
+function field(label: string, name: string, value: FieldValue, opts: FieldOptions & { choices: readonly ChoiceOption[] }): FieldLabel<HTMLSelectElement>;
 function field(label: string, name: string, value: FieldValue, opts: FieldOptions & { multiline: true }): FieldLabel<HTMLTextAreaElement>;
 function field(label: string, name: string, value?: FieldValue, opts?: FieldOptions): FieldLabel<HTMLInputElement>;
 function field(label: string, name: string, value: FieldValue = "", opts: FieldOptions = {}) {
@@ -1941,7 +1937,7 @@ function defaultModelChoices(preferred?: string) {
   $("default-model").disabled = !provider;
   choices($("default-model"), provider ? modelOptions(provider) : [["", "Choose a provider first"]], preferred);
 }
-function choices(select: HTMLSelectElement, values: readonly Choice[], preferred?: string | null) {
+function choices(select: HTMLSelectElement, values: readonly ChoiceOption[], preferred?: string | null) {
   select.replaceChildren(...values.map(([id, label]) => new Option(label, id)));
   if (values.some(([id]) => id === preferred)) select.value = preferred!;
 }
@@ -1967,7 +1963,7 @@ function syncReasoningControls(refreshModes = false) {
   if (quick) {
     quick.disabled = picker.disabled;
     quick.hidden = !(providerRuntime() && effort.data?.modes.length! > 1);
-    if (refreshModes && !quick.hidden) choices(quick, effort.data!.modes.map((mode): Choice => [mode, effortLabel(mode)]), picker.value);
+    if (refreshModes && !quick.hidden) choices(quick, effort.data!.modes.map((mode): ChoiceOption => [mode, effortLabel(mode)]), picker.value);
   }
   $("effort-choices")?.setAttribute("aria-busy", String(effort.saving || (!effort.data && !effort.error)));
 }
@@ -1975,7 +1971,7 @@ function syncReasoningControls(refreshModes = false) {
 function renderReasoning() {
   const data = effort.data;
   const draft = effort.drafts.get(composerKey());
-  choices($("reasoning-mode"), (data?.modes ?? ["default"]).map((mode): Choice => [mode, effortLabel(mode)]),
+  choices($("reasoning-mode"), (data?.modes ?? ["default"]).map((mode): ChoiceOption => [mode, effortLabel(mode)]),
     data?.modes.includes(draft!) ? draft : data?.effective);
   const status = $("reasoning-status");
   const thinking = data?.control === "thinking.type" && data.modes.length > 1;
@@ -2329,7 +2325,7 @@ const {
   mountModelAtelier: mountModelAtelier as unknown as McpDeps["mountModelAtelier"], settingsUi, selectSettings, selectedSection,
   settingsBusy, describeDisabled, catalogUi,
   save, saveRunDefaults, reloadBoot, syncControls, profiles, modelPreference, desktopModelName, formatModelName,
-  modelFamilyLogo: modelFamilyLogo as unknown as McpDeps["modelFamilyLogo"], formatTokens, effortLabel, reasoningLevels,
+  modelFamilyLogo, formatTokens, effortLabel, reasoningLevels,
   providerRuntime, displayText, effort, choices,
   modelOptions, show, activeProject, usageTable, isReservedOrchestratorName, rowFocus, discover, record,
   statusChip, integrationItemFor, mcpStepper, runtimeMatrix, applyHubFilter, copyButton, markdown,

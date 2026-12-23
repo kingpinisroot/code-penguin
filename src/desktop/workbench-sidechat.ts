@@ -1,3 +1,4 @@
+import type { ButtonFn, DomQuery, ElFn, RequestFailure } from "./renderer-types.js";
 import type { SidechatMessage, SidechatModel, SidechatRecord, SidechatSnapshotInfo } from "./sidechat.js";
 
 const errors: Record<string, string> = {
@@ -23,8 +24,6 @@ function snapshotLabel(info: SidechatSnapshotInfo) {
   if (info.truncated) parts.push("shortened");
   return parts.join(" · ");
 }
-
-type RequestFailure = Error & { code?: string };
 
 /** A saved message, or the answer that is still arriving. */
 type PanelMessage = Partial<SidechatMessage> & Pick<SidechatMessage, "role" | "content"> & { streaming?: boolean };
@@ -76,9 +75,9 @@ interface SidechatSession {
 }
 
 interface SidechatDeps {
-  $: <T extends HTMLElement = HTMLElement>(id: string) => T;
-  el: <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-  button: (label: string, action: () => void, className?: string) => HTMLButtonElement;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
   request: (path: string, method?: string, data?: unknown) => Promise<SidechatResponse>;
   markdown: (source: string) => Node;
   chat: {

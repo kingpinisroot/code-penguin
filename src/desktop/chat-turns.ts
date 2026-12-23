@@ -1,3 +1,5 @@
+import type { ElFn } from "./renderer-types.js";
+
 /** One visual turn: a user message and the assistant block that answers it. */
 export interface ChatTurn {
   section: HTMLElement;
@@ -35,8 +37,6 @@ export interface ConversationTurns {
   divider(node: Node): void;
 }
 
-type CreateElement = (tag: "section" | "div" | "small", text?: string, cls?: string) => HTMLElement;
-
 /** The parts of a tool result that its row shows. Each is optional: tools and older timelines differ. */
 interface ToolResult {
   exitCode?: number;
@@ -49,7 +49,7 @@ interface ToolResult {
 
 // The same turn index serves timeline replay and the stream that extends it.
 // A user-only turn (e.g. the first of two queued messages) has no assistant yet.
-export function conversationTurns(root: HTMLElement, el: CreateElement,
+export function conversationTurns(root: HTMLElement, el: ElFn,
   heading: (model?: string, runtime?: string) => HTMLElement): ConversationTurns {
   const turns = new Map<string, ChatTurn>();
   let current: ChatTurn | undefined;

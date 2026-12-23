@@ -425,7 +425,7 @@ export function mountThreads(ui: ThreadsDeps) {
     const id = data.summary.id;
     const from = field("Hide starting at", "eventIndex", String(data.revertPoints.at(-1)), { choices: points(data, data.revertPoints) });
     const draft = id === state.session?.id ? $<HTMLTextAreaElement>("prompt").value : state.drafts.get(id);
-    const fields = [from];
+    const fields: HTMLElement[] = [from];
     if (draft) fields.push(field("Replace my existing draft with the reverted prompt", "replace", false, { type: "checkbox" }));
     modal("Revert conversation?", "Revert messages", async form => {
       const { prompt } = await write<{ prompt: string }>(id, "/revert", "POST", { eventIndex: Number(form.get("eventIndex")) });

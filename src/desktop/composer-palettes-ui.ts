@@ -1,13 +1,11 @@
 import type { PluginManifest } from "../plugins/index.js";
+import type { ApiRequest } from "./api-client.js";
 import type { ChatCommand } from "./chat.js";
 import type { IntegrationItem, IntegrationKind } from "./integrations.js";
+import type { ButtonFn, DomQuery, ElFn, IconFn, ModalFn, StatePanelFn } from "./renderer-types.js";
 import type { CatalogSkill } from "./skill-catalog.js";
 import type { Notice } from "./workbench-file-actions.js";
 
-/** IDs of index.html always exist. Name the element type for anything beyond `HTMLElement`. */
-type DomQuery = <T extends HTMLElement = HTMLElement>(id: string) => T;
-type ElementFactory = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, cls?: string) => HTMLElementTagNameMap[K];
-type ClickHandler = (event: PointerEvent) => void;
 type PickerTab = "skills" | "plugins";
 
 /** An installed plugin (`kind: "penguin"`) or an inventory entry, which lacks the optional fields. */
@@ -92,18 +90,18 @@ interface ComposerPalettesState {
 
 export interface ComposerPalettesDeps {
   $: DomQuery;
-  el: ElementFactory;
-  button: (label: string, action: ClickHandler, cls?: string) => HTMLButtonElement;
-  icon: (name: string) => SVGSVGElement;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: ComposerPalettesState;
-  request: <T>(path: string, method?: string, data?: object) => Promise<T>;
+  request: ApiRequest;
   notice: Notice;
   displayText: (value: unknown) => string;
   prependPluginIcon: (parent: Element, url: string | undefined, cls: string, fallback?: string) => void;
   rankedMatches: <T>(items: T[], query: string, labels: (item: T) => Array<string | undefined>) => T[];
-  statePanel: (state: string, title: string, text?: string, actionLabel?: string | null, onAction?: ClickHandler | null) => HTMLElement;
+  statePanel: StatePanelFn;
   statusChip: (status: string, reason?: string) => HTMLElement;
-  modal: (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[], description?: string) => void;
+  modal: ModalFn;
   activeProject: () => { id: string } | undefined;
   runtimeInfo: () => { features: { localTools: boolean; commands: boolean } } | undefined;
   integrationItemFor: (kind: IntegrationKind, id: string) => Pick<IntegrationItem, "status" | "reason"> | undefined;

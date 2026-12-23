@@ -1,11 +1,9 @@
 import type { desktopModelName, ModelCatalog } from "../llm/model-names.js";
 import type { RuntimeConfiguration, RuntimeDescriptor, RuntimeModel, RuntimeSelection } from "../runtime/agent.js";
+import type { ApiRequest } from "./api-client.js";
+import type { ButtonFn, ChoiceOption, DomQuery, ElFn, IconFn } from "./renderer-types.js";
 import type { Notice } from "./workbench-file-actions.js";
 
-/** IDs of index.html always exist. Name `null` for a node that is created on demand. */
-type DomQuery = <T extends HTMLElement | null = HTMLElement>(id: string) => T;
-type ElementFactory = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, cls?: string) => HTMLElementTagNameMap[K];
-type ChoiceOption = [value: string, label: string];
 type Disableable = HTMLElement & { disabled: boolean };
 type VendorMode = "fast" | "ultracode";
 /** The key that sends in another way than the main button. */
@@ -85,11 +83,11 @@ interface ModelRow {
 
 export interface RuntimePickerDeps {
   $: DomQuery;
-  el: ElementFactory;
-  button: (label: string, action: () => void, cls?: string) => HTMLButtonElement;
-  icon: (name: string) => SVGSVGElement;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: PickerState;
-  request: <T>(path: string, method?: string, data?: object) => Promise<T>;
+  request: ApiRequest;
   notice: Notice;
   shortcut: (key: string) => string;
   ariaShortcut: (key: string) => string;

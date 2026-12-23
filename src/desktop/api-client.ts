@@ -35,7 +35,7 @@ export interface ApiRequest {
   <T = unknown>(path: string, method?: string, data?: unknown, raw?: false, signal?: AbortSignal): Promise<T>;
   (path: string, method: string | undefined, data: unknown, raw: true, signal?: AbortSignal): Promise<Response>;
   /** Modules that pass `raw` as a plain boolean. */
-  (path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal): Promise<unknown>;
+  <T = unknown>(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal): Promise<T>;
 }
 
 export interface ApiClient<View extends StreamView> {
@@ -47,7 +47,7 @@ export interface ApiClient<View extends StreamView> {
 }
 
 /** Error body of the desktop server. */
-interface RequestFailure {
+interface ErrorBody {
   error?: string;
   code?: string;
   details?: unknown;
@@ -91,7 +91,7 @@ export function mountApiClient<Project, View extends StreamView>(deps: ApiClient
       method !== "GET" && /^\/api\/(preferences|runtime\/settings)\b/.test(path) && (body?.length ?? 0) < 16_000;
     const response = await fetch(path, { method, headers, signal, keepalive, body });
     if (!response.ok) {
-      const failure: RequestFailure = await response.json().catch(() => ({}));
+      const failure: ErrorBody = await response.json().catch(() => ({}));
       const error = new Error(failure.error ?? deps.reasonLabels[failure.entry?.reason as string] ?? `Request failed (${response.status})`);
       throw Object.assign(error, { code: failure.code, details: failure.details, status: response.status });
     }

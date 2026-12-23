@@ -1,11 +1,7 @@
+import type { ApiRequest } from "./api-client.js";
+import type { ButtonFn, DomQuery, ElFn, IconFn, NoticeFn } from "./renderer-types.js";
 import type { PendingApproval, RunSummary } from "./run-registry.js";
 import type { SearchGroup, SearchItem, SearchKind } from "./search.js";
-
-type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
-type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal) => Promise<T>;
-type Notify = (message: string, severity?: "error" | "warning" | "info" | "success") => void;
 
 interface PaletteProject { id: string; name: string; workspace?: string; active?: boolean }
 interface PaletteSession { id: string; title?: string; archived?: boolean; tags?: string[] }
@@ -49,17 +45,17 @@ interface SearchResponse { groups: SearchGroup[]; truncated?: boolean }
 type RunTarget = Partial<Pick<PendingApproval, "id" | "runId" | "sessionId" | "projectId">> & { approvalId?: string };
 
 interface CommandPaletteDeps {
-  $: ById;
-  el: CreateElement;
-  button: CreateButton;
-  icon: (name: string) => SVGSVGElement;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: {
     boot?: { projects: PaletteProject[]; native?: boolean } | null;
     sessions: PaletteSession[];
     view: string;
   };
-  request: SendRequest;
-  notice: Notify;
+  request: ApiRequest;
+  notice: NoticeFn;
   displayText: (value: unknown) => string;
   matchesKey: (event: KeyboardEvent, key: string) => boolean;
   ariaShortcut: (key: string) => string;

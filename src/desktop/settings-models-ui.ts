@@ -1,31 +1,9 @@
 import type { ModelCapabilities } from "../llm/models.js";
 import type { ReasoningControl, ReasoningLevel, ReasoningMode } from "../llm/reasoning.js";
+import type { ApiRequest } from "./api-client.js";
 import type { DesktopModelPreference, desktopModelDetails, ModelPricing, ModelReasoningMetadata } from "./providers.js";
+import type { ButtonFn, ChoiceOption, DomQuery, ElFn, FieldFn, IconFn, ModalFn, StatePanelFn } from "./renderer-types.js";
 import type { Notice } from "./workbench-file-actions.js";
-
-/** IDs of index.html always exist. Name `null` for a node that is created on demand. */
-type DomQuery = <T extends HTMLElement | null = HTMLElement>(id: string) => T;
-type ElementFactory = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, cls?: string) => HTMLElementTagNameMap[K];
-type ButtonFactory = (label: string, action: () => void, cls?: string) => HTMLButtonElement;
-type ChoiceOption = [value: string, label: string];
-
-/**
- * A label around one control. The control is the last child only until a note is
- * appended; from then on `lastElementChild` is that note.
- */
-type Field<C extends HTMLInputElement | HTMLSelectElement> = HTMLLabelElement & { readonly lastElementChild: C };
-interface FieldOptions {
-  type?: string;
-  min?: number;
-  max?: number;
-  placeholder?: string;
-  pattern?: string;
-  title?: string;
-}
-interface FieldFactory {
-  (label: string, name: string, value: string, options: { choices: ChoiceOption[] }): Field<HTMLSelectElement>;
-  (label: string, name: string, value: string | number | boolean, options: FieldOptions): Field<HTMLInputElement>;
-}
 
 type ModelDetails = ReturnType<typeof desktopModelDetails>;
 type ValueSource = ModelReasoningMetadata["source"];
@@ -104,19 +82,19 @@ interface SettingsUi {
 
 export interface ModelAtelierDeps {
   $: DomQuery;
-  el: ElementFactory;
-  button: ButtonFactory;
-  icon: (name: string) => SVGSVGElement;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: { boot: BootPayload | null; operation: boolean };
   ui: SettingsUi;
-  request: <T>(path: string, method?: string, data?: object) => Promise<T>;
+  request: ApiRequest;
   save: (update: { kind: string } & Record<string, unknown>) => Promise<SaveResult | undefined>;
   saveDefaults: (values: ModelTarget & { maxTurns: string | number; autoContinue: string }) => Promise<void>;
   notice: Notice;
   savedNotice: (message: string, result: SaveResult | undefined) => void;
-  modal: (title: string, action: string, submit: () => unknown, fields?: Node[], description?: string) => void;
-  field: FieldFactory;
-  editorButton: ButtonFactory;
+  modal: ModalFn;
+  field: FieldFn;
+  editorButton: ButtonFn;
   profiles: () => ProviderProfile[];
   modelPreference: (profile: ProviderProfile, model: string) => DesktopModelPreference | undefined;
   desktopModelName: (profile: ProviderProfile, model: string) => string;
@@ -128,8 +106,7 @@ export interface ModelAtelierDeps {
   modelSettingsDialog: (profile: ProviderProfile) => void;
   testProviderConnection: (profile: ProviderProfile) => Promise<ConnectionTest>;
   statusChip: (status: string, reason?: string, label?: string) => HTMLElement;
-  statePanel: (state: string, title: string, text: string, actionLabel: string, onAction: () => void,
-    options?: { disabled?: boolean; disabledTitle?: string }) => HTMLElement;
+  statePanel: StatePanelFn;
   reloadBoot: () => Promise<void>;
   syncControls: () => void;
   settingsBusy: () => boolean;

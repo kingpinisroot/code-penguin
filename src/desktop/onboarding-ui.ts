@@ -1,15 +1,10 @@
 import type { ProjectTrustState } from "../config/trust.js";
+import type { ApiRequest } from "./api-client.js";
 import type { PermissionPreset, ShellMode } from "./permissions.js";
+import type {
+  ButtonFn, ChoiceOption, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, ProviderProfile, StatePanelFn,
+} from "./renderer-types.js";
 import type { OnboardingProgress, OnboardingState } from "./ui-state.js";
-
-type ById = <T extends HTMLElement | null = HTMLElement>(id: string) => T;
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
-type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown) => Promise<T>;
-type Choice = readonly [value: string, label: string];
-/** A label that wraps one control. The caller names the control its options produce. */
-type CreateField = <T extends HTMLElement = HTMLInputElement>(label: string, name: string, value?: string,
-  options?: { choices?: readonly Choice[]; placeholder?: string }) => HTMLLabelElement & { readonly lastElementChild: T };
 
 interface Project {
   id: string;
@@ -20,7 +15,6 @@ interface Project {
   /** The launcher's temporary workspace. */
   scratch?: boolean;
 }
-interface ProviderProfile { id: string; label: string; baseUrl?: string; models?: string[] }
 interface ModelDefaults { provider?: string; model?: string; maxTurns?: string; permissionPreset?: PermissionPreset }
 
 /** The stored checklist and the steps it suggests. */
@@ -59,17 +53,16 @@ interface OnboardingUi {
 }
 
 interface OnboardingDeps {
-  $: ById;
-  el: CreateElement;
-  button: CreateButton;
-  icon: (name: string) => SVGSVGElement;
-  field: CreateField;
-  modal: (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[], description?: string) => void;
-  statePanel: (state: "loading" | "empty" | "error", title: string, text: string, actionLabel?: string, onAction?: () => void,
-    options?: { id?: string; disabled?: boolean; disabledTitle?: string }) => HTMLElement;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
+  field: FieldFn;
+  modal: ModalFn;
+  statePanel: StatePanelFn;
   statusChip: (status: string, reason?: string, label?: string) => HTMLElement;
-  request: SendRequest;
-  notice: (message: string, severity?: "error" | "warning" | "info" | "success") => void;
+  request: ApiRequest;
+  notice: NoticeFn;
   state: { boot?: OnboardingBoot | null };
   activeProject: () => Project | undefined;
   /** Yields nothing when the change is refused, for example while a run holds the project. */
@@ -84,8 +77,8 @@ interface OnboardingDeps {
   providerDialog: (profile: ProviderProfile | undefined,
     options: { testOnSave?: boolean; onSaved?: (profile: ProviderProfile) => void }) => void;
   testProviderConnection: (profile: ProviderProfile, signal: AbortSignal) => Promise<ConnectionTest>;
-  modelOptions: (provider: string) => readonly Choice[];
-  choices: (select: HTMLSelectElement, values: readonly Choice[], preferred?: string) => void;
+  modelOptions: (provider: string) => readonly ChoiceOption[];
+  choices: (select: HTMLSelectElement, values: readonly ChoiceOption[], preferred?: string) => void;
   save: (update: ModelDefaults & { kind: "defaults" }) => Promise<unknown>;
   permissionPresets: readonly (readonly [id: PermissionPreset, label: string, symbol: string, description: string])[];
   defaultPermissionPreset: () => PermissionPreset;
@@ -577,13 +570,13 @@ export function mountOnboarding(deps: OnboardingDeps) {
     } else {
       const defaults = onboardingUi.modelDraft ?? state.boot!.preferences.defaults ?? {};
       const providerValue = defaults.provider && list.some((item) => item.id === defaults.provider) ? defaults.provider : list[0].id;
-      const providerField = field<HTMLSelectElement>("Default provider", "onboardingProvider", providerValue, {
+      const providerField = field("Default provider", "onboardingProvider", providerValue, {
         choices: list.map((profile) => [profile.id, profile.label]),
       });
       const providerSelect = providerField.lastElementChild;
       providerSelect.id = "onboarding-default-provider";
       providerSelect.disabled = onboardingUi.pending;
-      const modelField = field<HTMLSelectElement>("Default model", "onboardingModel", defaults.model ?? "", {
+      const modelField = field("Default model", "onboardingModel", defaults.model ?? "", {
         choices: modelOptions(providerValue),
       });
       const modelSelect = modelField.lastElementChild;

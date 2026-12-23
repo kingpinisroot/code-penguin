@@ -1,3 +1,5 @@
+import type { ApiRequest } from "./api-client.js";
+import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, RequestFailure, StatePanelFn } from "./renderer-types.js";
 import type { CatalogSkill, SkillSourceKind } from "./skill-catalog.js";
 
 const sources: Record<string, string> = {
@@ -24,10 +26,6 @@ interface SkillFormData {
   revision?: string;
 }
 
-type RequestFailure = Error & { code?: string };
-
-interface FieldOptions { required?: boolean; multiline?: boolean; rows?: number }
-
 interface SkillsBoot {
   native?: boolean;
   plugins: Array<{ id: string; name: string }>;
@@ -35,16 +33,15 @@ interface SkillsBoot {
 }
 
 interface SkillsDeps {
-  $: <T extends HTMLElement = HTMLElement>(id: string) => T;
-  el: <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-  button: (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
-  icon: (name: string) => SVGElement;
-  statePanel: (state: string, title: string, text: string, actionLabel?: string, onAction?: () => void,
-    options?: { disabled?: boolean; disabledTitle?: string }) => HTMLElement;
-  field: (label: string, name: string, value?: string, options?: FieldOptions) => HTMLLabelElement;
-  modal: (title: string, action: string, submit: (form: FormData) => unknown, fields?: HTMLElement[], description?: string) => void;
-  request: <T = unknown>(url: string, method?: string, data?: unknown) => Promise<T>;
-  notice: (message: string) => void;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
+  statePanel: StatePanelFn;
+  field: FieldFn;
+  modal: ModalFn;
+  request: ApiRequest;
+  notice: NoticeFn;
   show: (view: string) => void;
   manageTrust: () => unknown;
   activeProject: () => { id: string } | undefined;

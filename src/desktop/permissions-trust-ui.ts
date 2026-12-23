@@ -1,13 +1,8 @@
 import type { ProjectTrustState } from "../config/trust.js";
+import type { ApiRequest } from "./api-client.js";
 import type { ApprovalMode, PermissionPreset, ShellMode } from "./permissions.js";
+import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn } from "./renderer-types.js";
 
-type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
-type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal) => Promise<T>;
-type Notify = (message: string, severity?: "error" | "warning" | "info" | "success") => void;
-type OpenModal = (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[],
-  description?: string, closedBy?: "any" | "closerequest" | "none") => void;
 type PresetRow = [id: PermissionPreset, label: string, symbol: string, description: string];
 
 interface TrustDetails extends ProjectTrustState {
@@ -50,13 +45,13 @@ interface PermissionsState {
 interface AutosaveForm { cancel: () => unknown }
 
 interface PermissionsTrustDeps {
-  $: ById;
-  el: CreateElement;
-  button: CreateButton;
-  icon: (name: string) => SVGSVGElement;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
   state: PermissionsState;
-  request: SendRequest;
-  notice: Notify;
+  request: ApiRequest;
+  notice: NoticeFn;
   ariaShortcut: (key: string) => string;
   formatModelName: (name: string) => string;
   modeOptions: string[][];
@@ -79,8 +74,8 @@ interface PermissionsTrustDeps {
   describeDisabled: (control: HTMLButtonElement, reason?: string) => void;
   syncControls: () => void;
   closeMentions: () => void;
-  modal: OpenModal;
-  field: (label: string, name: string, value?: unknown, options?: { type?: string; required?: boolean }) => HTMLLabelElement;
+  modal: ModalFn;
+  field: FieldFn;
   selectSettings: (section: string) => void;
   copyText: (value: string) => Promise<void>;
   renderModel: () => void;

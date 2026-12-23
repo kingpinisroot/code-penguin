@@ -1,23 +1,7 @@
+import type { ApiRequest } from "./api-client.js";
 import type { Artifact, ArtifactMeta } from "./artifacts.js";
 import type { MemoryDraft, MemoryDraftStatus } from "./memory-drafts.js";
-
-type ById = <T extends HTMLElement = HTMLElement>(id: string) => T;
-type CreateElement = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
-type CreateButton = (label: string, action: (event: MouseEvent) => unknown, className?: string) => HTMLButtonElement;
-type SendRequest = <T = unknown>(path: string, method?: string, data?: unknown, raw?: boolean, signal?: AbortSignal) => Promise<T>;
-type Notify = (message: string, severity?: "error" | "warning" | "info" | "success") => void;
-type OpenModal = (title: string, action: string, submit: (form: FormData) => unknown, fields?: Node[],
-  description?: string, closedBy?: "any" | "closerequest" | "none") => void;
-/** What `request` throws when the server refuses. */
-interface RequestError extends Error { code?: string; details?: Record<string, unknown> }
-
-interface FieldOptions {
-  required?: boolean;
-  multiline?: boolean;
-  rows?: number;
-  placeholder?: string;
-  choices?: [value: string, label: string][];
-}
+import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, RequestFailure } from "./renderer-types.js";
 
 interface DocumentProject { id: string }
 interface ArtifactReply { artifact: Artifact }
@@ -45,17 +29,17 @@ interface DocumentEvent {
 }
 
 interface DocumentsDeps {
-  $: ById;
-  el: CreateElement;
-  button: CreateButton;
-  icon: (name: string) => SVGSVGElement;
-  request: SendRequest;
+  $: DomQuery;
+  el: ElFn;
+  button: ButtonFn;
+  icon: IconFn;
+  request: ApiRequest;
   markdown: (text: string) => Node;
-  notice: Notify;
+  notice: NoticeFn;
   reveal: (name: string) => void;
   /** The control is the label's last child. */
-  field: (label: string, name: string, value?: string, options?: FieldOptions) => HTMLLabelElement;
-  modal: OpenModal;
+  field: FieldFn;
+  modal: ModalFn;
   native: () => boolean;
   openSession: (id: string) => Promise<unknown>;
   openNote: (projectId: string, name: string) => unknown;
@@ -116,7 +100,7 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
       if (key === generation) preview(artifact);
     } catch (error) {
       if (key !== generation) return;
-      if ((error as RequestError).code === "artifact_not_found") return list(true, "This artifact is no longer available.");
+      if ((error as RequestFailure).code === "artifact_not_found") return list(true, "This artifact is no longer available.");
       status.textContent = current ? "Preview may be outdated. " + (error as Error).message : (error as Error).message;
       if (!current) body.replaceChildren(button("All artifacts", () => list(true)));
     }
@@ -163,7 +147,7 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
     const owner = sessionId;
     const title = field("Title", "title", item?.title, { required: true });
     const text = field("Content", "content", item?.content, { multiline: true, rows: 12, required: true });
-    const fields = [title];
+    const fields: HTMLElement[] = [title];
     if (!item) {
       const format = field("Format", "format", "markdown", { choices: [["markdown", "Markdown"], ["code", "Code"]] });
       const language = field("Language (optional)", "language", "", { placeholder: "typescript" });
@@ -190,15 +174,15 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
           preview(artifact);
         }
       } catch (error) {
-        if ((error as RequestError).code === "revision_conflict") {
+        if ((error as RequestFailure).code === "revision_conflict") {
           const copy = copyButton(() => (text.lastChild as HTMLTextAreaElement).value, "Copy my edits");
           recovery.replaceChildren(copy, button("Reload latest", () => {
             $<HTMLDialogElement>("dialog").close();
             if (owner === sessionId) void open(item!.id);
           }));
-          throw new Error(`Revision ${(error as RequestError).details?.revision ?? "changed"} is available. Reloading discards your edits.`);
+          throw new Error(`Revision ${(error as RequestFailure).details?.revision ?? "changed"} is available. Reloading discards your edits.`);
         }
-        throw new Error(artifactErrors[(error as RequestError).code!] ?? (error as Error).message);
+        throw new Error(artifactErrors[(error as RequestFailure).code!] ?? (error as Error).message);
       }
     }, [...fields, text, recovery], "Saved in this conversation. Maximum 256 KiB.");
   }
@@ -287,7 +271,7 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
           raw = false;
           preview(artifact);
         } catch (error) {
-          if (sessionId === owner) notice(artifactErrors[(error as RequestError).code!] ?? (error as Error).message);
+          if (sessionId === owner) notice(artifactErrors[(error as RequestFailure).code!] ?? (error as Error).message);
         } finally { saving.delete(source); }
       }, "quiet-button save-artifact");
       choices.push(save);
@@ -336,14 +320,14 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
         void loadDrafts();
       } catch (error) {
         if (owner !== project) return;
-        if ((error as RequestError).code === "memory_conflict") {
-          if ((error as RequestError).details?.suggestion) (name.lastChild as HTMLInputElement).value = (error as RequestError).details!.suggestion as string;
+        if ((error as RequestFailure).code === "memory_conflict") {
+          if ((error as RequestFailure).details?.suggestion) (name.lastChild as HTMLInputElement).value = (error as RequestFailure).details!.suggestion as string;
           (name.lastChild as HTMLInputElement).focus();
-          throw new Error(`A note named ${(error as RequestError).details?.name ?? form.get("name")} already exists. Choose a different filename.`);
+          throw new Error(`A note named ${(error as RequestFailure).details?.name ?? form.get("name")} already exists. Choose a different filename.`);
         }
-        if (["workspace_changed", "workspace_missing"].includes((error as RequestError).code!)) stale.add(draft.id);
-        else if ((error as RequestError).code === "desktop_required") installed = false;
-        else if (!["already_accepted", "draft_dismissed", "draft_not_found"].includes((error as RequestError).code!)) throw error;
+        if (["workspace_changed", "workspace_missing"].includes((error as RequestFailure).code!)) stale.add(draft.id);
+        else if ((error as RequestFailure).code === "desktop_required") installed = false;
+        else if (!["already_accepted", "draft_dismissed", "draft_not_found"].includes((error as RequestFailure).code!)) throw error;
         feedback.textContent = stale.has(draft.id) ? staleFolder : (error as Error).message;
         void loadDrafts();
       }

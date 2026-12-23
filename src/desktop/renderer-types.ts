@@ -1,4 +1,4 @@
-// Contracts shared by the renderer modules that app.js mounts. Types only: this
+// Contracts shared by the renderer modules that app.ts mounts. Types only: this
 // module emits no code, and every import is erased. Domain types stay with the
 // backend module that owns them. A type is declared here only when the wire
 // payload or the renderer's copy differs from the backend's own type.
@@ -24,6 +24,7 @@ import type { GitStatusEntry } from "./git-read.js";
 import type { HookItem, hookSummary } from "./hooks-api.js";
 import type { IntegrationsModel } from "./integrations.js";
 import type { MemoryDraft } from "./memory-drafts.js";
+import type { NoticeSeverity } from "./notices-ui.js";
 import type { ApprovalMode, PermissionPreset, ShellMode } from "./permissions.js";
 import type { ProviderProfile as StoredProviderProfile, desktopModelDetails, desktopReasoningSource, disabledModelState } from "./providers.js";
 import type { ApprovalKind, PendingApproval, RunKind, RunSummary } from "./run-registry.js";
@@ -43,12 +44,12 @@ export type {
   FocusRunTarget, PenguinDesktopBridge, SourceKind, Unsubscribe, WorkbenchBridge, WorkspaceFileRequest,
 } from "./ipc-types.js";
 export type {
-  ApprovalMode, ChatSettings, GitStatusEntry, HookItem, IntegrationsModel, PendingApproval, PermissionPreset, ReasoningMode, RunSummary,
-  RuntimeId, SessionEvent, ShellMode, ShortcutBindings, TerminalInfo, ThreadSummary,
+  ApprovalMode, ChatSettings, GitStatusEntry, HookItem, IntegrationsModel, NoticeSeverity, PendingApproval, PermissionPreset, ReasoningMode,
+  RunSummary, RuntimeId, SessionEvent, ShellMode, ShortcutBindings, TerminalInfo, ThreadSummary,
 };
 
 // ---------------------------------------------------------------------------
-// DOM and UI helpers (app.js)
+// DOM and UI helpers (app.ts)
 
 /**
  * Looks an element up by ID. The IDs of index.html always exist, so the result
@@ -67,7 +68,7 @@ export interface ElFn {
 }
 
 /** Creates a `type="button"` control. The action may be async; its result is ignored. */
-export type ButtonFn = (label: ElementText | undefined, action?: (event: MouseEvent) => void, cls?: string) => HTMLButtonElement;
+export type ButtonFn = (label: ElementText | undefined, action?: ((event: PointerEvent) => void) | null, cls?: string) => HTMLButtonElement;
 
 /** References the sprite symbol `#i-<name>`. */
 export type IconFn = (name: string) => SVGSVGElement;
@@ -84,8 +85,8 @@ export interface StatePanelOptions {
 
 /** The loading, empty or error state of a view. The button needs both a label and a handler. */
 export type StatePanelFn = (
-  state: StatePanelKind, title: string, text?: string, actionLabel?: string, onAction?: (event: MouseEvent) => void,
-  options?: StatePanelOptions,
+  state: StatePanelKind, title: string, text?: string, actionLabel?: string | null,
+  onAction?: ((event: PointerEvent) => void) | null, options?: StatePanelOptions,
 ) => HTMLDivElement;
 
 /**
@@ -119,8 +120,23 @@ export interface FieldOptions {
   title?: string;
 }
 
-/** A label wrapping one control, which is its `lastElementChild`. */
-export type FieldFn = (label: string, name: string, value?: string | number | boolean, options?: FieldOptions) => HTMLLabelElement;
+export type FieldValue = string | number | boolean | undefined;
+export type FieldControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+
+/** A label from `field()`. Its control is the last element until a caller adds or moves nodes. */
+export interface FieldLabel<C extends FieldControl = HTMLInputElement> extends HTMLLabelElement {
+  readonly lastElementChild: C;
+}
+
+/** `choices` renders a select, `multiline` a textarea, anything else an input. */
+export interface FieldFn {
+  (label: string, name: string, value: FieldValue, options: FieldOptions & { choices: readonly ChoiceOption[] }): FieldLabel<HTMLSelectElement>;
+  (label: string, name: string, value: FieldValue, options: FieldOptions & { multiline: true }): FieldLabel<HTMLTextAreaElement>;
+  (label: string, name: string, value?: FieldValue, options?: FieldOptions & { choices?: undefined; multiline?: false }): FieldLabel;
+}
+
+/** Shows a toast, or an alert for an error. */
+export type NoticeFn = (message: string, severity?: NoticeSeverity) => void;
 
 export type DisableableControl =
   HTMLButtonElement | HTMLFieldSetElement | HTMLInputElement | HTMLOptionElement | HTMLSelectElement | HTMLTextAreaElement;
@@ -132,7 +148,7 @@ export type DescribeDisabledFn = (control: DisableableControl, reason?: string) 
 export type PrependPluginIconFn = (parent: Element, url: string | undefined, cls: string, fallback?: "plugin" | "skills") => void;
 
 // ---------------------------------------------------------------------------
-// API client (api-client.js)
+// API client (api-client.ts)
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -145,6 +161,9 @@ export interface ApiError extends Error {
   details?: Record<string, unknown>;
   status?: number;
 }
+
+/** What a `catch` around a request holds. A network failure has neither `code` nor `status`. */
+export type RequestFailure = ApiError;
 
 /**
  * Sends an authenticated request. Name the expected payload: `request<BootPayload>(…)`.
@@ -637,7 +656,7 @@ export type ShortcutKey =
 /** Current combination such as "Mod+Shift+l", description, and the ID of the control it presses. */
 export type ShortcutSpec = [binding: string, label: string, controlId?: string];
 
-/** The keymap of commands.js. Saved overrides (ShortcutBindings) replace the combinations in place. */
+/** The keymap of commands.ts. Saved overrides (ShortcutBindings) replace the combinations in place. */
 export type ShortcutMap = Record<ShortcutKey, ShortcutSpec>;
 
 // ---------------------------------------------------------------------------
