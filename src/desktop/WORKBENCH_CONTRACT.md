@@ -543,7 +543,7 @@ Same body as the read routes. `details.output` is a redacted tail of Git's or `g
 
 ### Agent Git tools
 
-Penguin's own agent gets `git_commit { message, paths? }`, `git_push {}` and `git_pull_request { title?, body?, base? }` in chat runs. Code: `GIT_*_TOOL_SPEC` in `agent-tools.ts`, `agentGit` in `runs-api.ts`, `confirmHostStep` in `core/tool-runner.ts`. External runtimes, delegates and helpers do not get them in 0.6.0.
+Penguin's own agent gets `git_commit { message, paths? }`, `git_push {}` and `git_pull_request { title?, body?, base? }` in chat runs. Code: `GIT_*_TOOL_SPEC` in `agent-tools.ts`, `createAgentGit` in `runs-api-tools.ts`, `confirmHostStep` in `core/tool-runner.ts`. External runtimes, delegates and helpers do not get them in 0.6.0.
 
 - The tools use the same functions as the routes above, in the chat's run folder (its worktree or the project folder). They require a trusted project, and their writes queue with the user's.
 - Each tool computes what it will do, then asks through the approval card:
