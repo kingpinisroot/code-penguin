@@ -106,6 +106,15 @@ test("a blank reply is reported instead of ending the run silently", async (t) =
   assert.equal(await logs("done"), 0);
 });
 
+/** Wait for a condition instead of a fixed time, so a busy machine cannot fail the test. */
+async function until(check, message) {
+  const end = Date.now() + 10_000;
+  while (!check()) {
+    assert.ok(Date.now() < end, message);
+    await delay(5);
+  }
+}
+
 /** A fake run's background tasks: `finish` makes one result ready. */
 function backgroundTasks(running) {
   const watchers = new Set();
@@ -138,15 +147,19 @@ test("the run waits for background tasks and gives their results their own model
   const saved = [];
   const events = [];
   const tasks = backgroundTasks(1);
+  // A failed assertion must not leave the run waiting: that would keep the test process alive.
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const waiting = () => events.filter(({ type }) => type === "background").map(({ data }) => data);
   const run = runAgentLoop({
-    prompt: "audit in the background", workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
+    prompt: "audit in the background", signal: controller.signal, workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
     provider: providerFrom([final("Started the audit."), final("The audit found nothing.")], requests),
     background: tasks, ui: { onEvent: (event) => events.push(event) },
     onMessage: (message, response) => { saved.push({ role: message.role, content: message.content, background: response?.background }); },
   });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await until(() => waiting().length, "the run waits for its background task");
   assert.equal(requests.length, 1, "the run waits instead of ending");
-  assert.deepEqual(events.filter(({ type }) => type === "background").map(({ data }) => data), [{ action: "waiting", running: 1 }]);
+  assert.deepEqual(waiting(), [{ action: "waiting", running: 1 }]);
   tasks.finish("task-1");
   const result = await run;
   assert.equal(result.stopReason, "complete");
@@ -161,19 +174,21 @@ test("a result that is ready mid-run arrives at the next boundary, and Stop ends
   const ws = await workspace();
   t.after(ws.cleanup);
   const requests = [];
+  const events = [];
   const tasks = backgroundTasks(2);
   const controller = new AbortController();
+  t.after(() => controller.abort());
   const run = runAgentLoop({
     prompt: "work", workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
     provider: providerFrom([
       () => { tasks.finish("early"); return { content: "", finishReason: "tool_calls", toolCalls: [{ id: "c1", name: "listFiles", args: {} }] }; },
       final("Waiting for the other one."),
     ], requests),
-    background: tasks, signal: controller.signal,
+    background: tasks, signal: controller.signal, ui: { onEvent: (event) => events.push(event) },
   });
-  while (requests.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+  await until(() => requests.length === 2, "the early result starts a second model turn");
   assert.ok(requests[1].messages.some(({ content }) => content === "[Code Penguin] results early"));
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await until(() => events.some(({ type, data }) => type === "background" && data.action === "waiting"), "the run waits for the other task");
   controller.abort();
   const result = await run;
   assert.equal(result.stopReason, "aborted");

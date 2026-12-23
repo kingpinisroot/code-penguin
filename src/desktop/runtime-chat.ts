@@ -134,11 +134,12 @@ export async function runRuntimeChat(options: {
     return redacted.slice(0, redacted.length - withheld);
   }
   function scrubValue(value: unknown, streaming = false, patterns = false): unknown {
-    const clean = (text: string) => patterns ? redactSecretsInString(scrub(text, streaming)) : scrub(text, streaming);
+    const clean = (text: string, partial = streaming) => patterns ? redactSecretsInString(scrub(text, partial)) : scrub(text, partial);
     if (typeof value === "string") return clean(value);
     if (Array.isArray(value)) return value.map((item) => scrubValue(item, streaming, patterns));
     if (value && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [clean(key), scrubValue(item, streaming, patterns)]));
+      // Field names are always complete, so nothing at their end is held back.
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [clean(key, false), scrubValue(item, streaming, patterns)]));
     }
     return value;
   }
@@ -475,7 +476,12 @@ export async function runRuntimeChat(options: {
             send(event.name, { ...data, turnId });
           } else send(event.name, data);
         }
-      } else if (event.type === "status") send("run_status", scrubValue(event.status, true));
+      } else if (event.type === "status") {
+        // `target` and `message` can be cut off inside a secret. `phase` is one of Penguin's own words and always complete.
+        const status = scrubValue(event.status, true);
+        send("run_status", plain(status) && plain(event.status) && "phase" in event.status
+          ? { ...status, phase: scrubValue(event.status.phase) } : status);
+      }
       else if (event.type === "start") {
         textStream.reset();
         reasoningStream.reset();

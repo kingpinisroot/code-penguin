@@ -234,3 +234,20 @@ test("run_status withholds dynamic secret prefixes truncated at target length", 
   assert.equal(status.target, "d/".repeat(55));
   assert.doesNotMatch(JSON.stringify(status), /SECRET-DYN/);
 });
+
+test("run_status keeps its field names and phase when a secret starts with their last letter", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-status-fields-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const events = [];
+  const status = { phase: "retry", attempt: 1, maxAttempts: 3, delayMs: 500, message: "Provider returned HTTP 503" };
+  const runtime = { ...runtimes.codex, async run(turn) {
+    await turn.onThread("fixture");
+    turn.onEvent({ type: "status", status });
+    return { state: "completed", code: 0 };
+  } };
+  // "retry" ends like the first secret starts, "phase" and "message" like the second.
+  await runRuntimeChat({ runtime, prompt: "status", workspace: root, penguinHome: root, projectId: "project",
+    secrets: ["y-secret-token-1234", "e-secret-token-5678"], attachments: [], messageAttachments: [], signal: new AbortController().signal,
+    claimSession: async () => {}, responseId: () => "id", send: (type, data) => events.push({ type, data }) });
+  assert.deepEqual(events.find(({ type }) => type === "run_status").data, status);
+});
