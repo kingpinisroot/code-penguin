@@ -7,7 +7,7 @@ const JPEG = (size) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.al
 
 /**
  * Fake slot adapters: each records view calls and keeps its own page state.
- * `visible` follows the pool's isVisible() exactly like electron.mjs does.
+ * `visible` follows the pool's isVisible() exactly like src/electron/browser-view.ts does.
  */
 function harness(options = {}) {
   const adapters = new Map();

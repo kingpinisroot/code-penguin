@@ -1,4 +1,4 @@
-// Desktop preferences for the Electron main process (see electron.mjs): the
+// Desktop preferences for the Electron main process (see main.ts): the
 // profile file with its migrations, the shared project list, and the settings
 // API given to the desktop server. API keys, MCP auth tokens and OAuth tokens
 // are encrypted with the system keyring (safeStorage).
@@ -7,28 +7,60 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { Untrusted } from "../desktop/ipc-types.js";
+import type { McpPreferenceStore, StoredMcpServer } from "../desktop/mcp-preferences.js";
 import {
   cleanProviderSelections, desktopMcpServers, grantMcpServers, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
   migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, normalizePalette, RequestError, storedMcpOAuth, updateGlobalHooks,
-  updateModelPreferences, updateProviderProfile,
-} from "../dist/desktop/server.mjs";
-import { importDesktopProjects, projectNameForWorkspace, updateProjectRegistry } from "../dist/penguin.mjs";
+  updateModelPreferences, updateProviderProfile, type DesktopOptions, type DesktopPreferences,
+} from "../desktop/server.js";
+import { importDesktopProjects, projectNameForWorkspace, updateProjectRegistry } from "../cli.js";
+import type { OAuthTokens } from "../mcp/oauth.js";
+import type { Project, ProjectRegistry } from "../projects/index.js";
+
+/** The profile file. The secrets in it are encrypted with the system keyring. */
+export interface StoredPreferences extends McpPreferenceStore,
+  Pick<DesktopPreferences, "defaults" | "appearance" | "skills" | "hooks" | "activeProjectId"> {
+  workspace?: string;
+  projects: Project[];
+  providers?: Array<ReturnType<typeof updateProviderProfile>>;
+  background?: { keepRunning: boolean; startAtLogin: boolean };
+  skillsMigration?: { version: number };
+}
+
+/** The file as read, before its projects are brought to their current shape. */
+type SavedPreferences = Omit<StoredPreferences, "projects"> & { projects?: Array<Partial<Project> & { path?: string }> };
+
+export interface PreferencesStoreOptions {
+  penguinHome: string;
+  /** Start at login (see createAutostartController in background.ts). */
+  autostartFile: string;
+  startAtLoginAvailable(): boolean;
+  setStartAtLogin(enabled: boolean): Promise<void>;
+  isTrayVisible(): boolean;
+}
+
+const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code;
+const PROJECT_CHANGES = ["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"] as const;
+const isOneOf = <T extends string | boolean>(values: readonly T[], value: unknown): value is T => values.some((item) => item === value);
 
 /**
  * Load and migrate the saved preferences. `getPrefs` always returns the current
  * object: every save replaces it, so callers must not keep a reference.
  */
-export async function createPreferencesStore({ penguinHome, autostartFile, startAtLoginAvailable, setStartAtLogin, isTrayVisible }) {
+export async function createPreferencesStore({
+  penguinHome, autostartFile, startAtLoginAvailable, setStartAtLogin, isTrayVisible,
+}: PreferencesStoreOptions) {
   const store = join(app.getPath("userData"), "preferences.json");
-  let prefs;
-  try { prefs = JSON.parse(await readFile(store, "utf8")); }
+  let loaded: SavedPreferences;
+  try { loaded = JSON.parse(await readFile(store, "utf8")) as SavedPreferences; }
   catch (error) {
-    if (error.code !== "ENOENT") throw error;
-    prefs = {};
+    if (errorCode(error) !== "ENOENT") throw error;
+    loaded = {};
   }
-  let projectsConfigured = Array.isArray(prefs.projects);
-  const projectIdForWorkspace = (workspace) => `workspace-${createHash("sha256").update(workspace).digest("hex").slice(0, 20)}`;
-  prefs.projects = (prefs.projects ?? []).map((project) => {
+  let projectsConfigured = Array.isArray(loaded.projects);
+  const projectIdForWorkspace = (workspace: string) => `workspace-${createHash("sha256").update(workspace).digest("hex").slice(0, 20)}`;
+  loaded.projects = (loaded.projects ?? []).map((project): Project => {
     const workspace = project.workspace ?? project.path ?? null;
     return {
       id: project.id ?? (workspace ? projectIdForWorkspace(workspace) : randomUUID()),
@@ -37,17 +69,18 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
       sources: project.sources ?? [],
     };
   });
+  let prefs = loaded as StoredPreferences;
   const sharedProjects = await importDesktopProjects(penguinHome, prefs.projects, prefs.activeProjectId);
   prefs.projects = sharedProjects.projects;
   prefs.activeProjectId = sharedProjects.activeProjectId;
   projectsConfigured ||= sharedProjects.projects.length > 0;
 
   function refreshProjectPrefs() {
-    let shared;
+    let shared: Partial<ProjectRegistry> | undefined;
     try {
-      shared = JSON.parse(readFileSync(join(penguinHome, "projects.json"), "utf8"));
+      shared = JSON.parse(readFileSync(join(penguinHome, "projects.json"), "utf8")) as Partial<ProjectRegistry>;
     } catch (error) {
-      if (error?.code === "ENOENT") return;
+      if (errorCode(error) === "ENOENT") return;
       if (!(error instanceof SyntaxError)) throw error;
     }
     // Every request reads this file, so a damaged one keeps the last valid list.
@@ -60,7 +93,7 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
     prefs.activeProjectId = shared.activeProjectId;
   }
 
-  async function persist(value) {
+  async function persist(value: StoredPreferences) {
     await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
     const temp = store + ".tmp";
     await writeFile(temp, JSON.stringify(value, null, 2), { mode: 0o600 });
@@ -91,16 +124,16 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
   }
   const keyStorage = () => safeStorage.isEncryptionAvailable() &&
     !["basic_text", "unknown"].includes(safeStorage.getSelectedStorageBackend());
-  const bad = (message, status = 400) => new RequestError(status, message);
+  const bad = (message: string, status = 400) => new RequestError(status, message);
   const identifier = /^[a-z0-9][a-z0-9_-]{0,62}$/i;
-  const field = (value, limit = 1000) => {
+  const field = (value: unknown, limit = 1000) => {
     if (typeof value !== "string" || value.length > limit) throw bad("A setting is missing or too long.");
     return value.trim();
   };
-  function endpoint(value, required = false) {
+  function endpoint(value: unknown, required = false) {
     const text = field(value);
     if (!text && !required) return "";
-    let parsed;
+    let parsed: URL;
     try { parsed = new URL(text); }
     catch { throw bad("Enter an HTTP or HTTPS address without credentials, a query or a fragment."); }
     if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
@@ -108,11 +141,11 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
     }
     return text;
   }
-  async function normalizeSources(value) {
+  async function normalizeSources(value: unknown): Promise<Project["sources"]> {
     if (!Array.isArray(value) || value.length > 64) throw bad("Choose up to 64 sources.");
-    const sources = [];
-    const paths = new Set();
-    for (const raw of value) {
+    const sources: Project["sources"] = [];
+    const paths = new Set<string>();
+    for (const raw of value as Array<Untrusted<Project["sources"][number]>>) {
       if (!raw || typeof raw !== "object" || typeof raw.path !== "string" || !raw.path.startsWith("/")) {
         throw bad("Each source needs an absolute file or folder path.");
       }
@@ -122,7 +155,7 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
         sourcePath = await realpath(raw.path);
         info = await stat(sourcePath);
       } catch (error) {
-        if (error?.code === "ENOENT" || error?.code === "ENOTDIR") throw bad("Source path does not exist.");
+        if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") throw bad("Source path does not exist.");
         throw error;
       }
       const kind = info.isDirectory() ? "folder" : info.isFile() ? "file" : undefined;
@@ -136,7 +169,7 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
     return sources;
   }
 
-  const preferences = {
+  const preferences: NonNullable<DesktopOptions["preferences"]> = {
     get(workspace = prefs.workspace) {
       refreshProjectPrefs();
       return {
@@ -153,7 +186,7 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
           startAtLoginAvailable: startAtLoginAvailable(), trayAvailable: isTrayVisible() },
         ...(() => {
           const { servers, scopes } = desktopMcpServers(prefs, workspace);
-          return Object.keys(servers).length ? { mcp: servers, mcpScopes: scopes } : {};
+          return Object.keys(servers).length ? { mcp: servers as DesktopPreferences["mcp"], mcpScopes: scopes } : {};
         })(),
         skills: prefs.skills,
         hooks: prefs.hooks,
@@ -170,18 +203,19 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
     },
     async mcpAuthToken(serverName, workspace = prefs.workspace) {
       const scope = mcpServerScope(prefs, serverName, workspace);
-      const server = scope === "project" ? prefs.mcp[workspace][serverName] : scope ? prefs.mcpServers[serverName] : undefined;
+      const server = scope === "project" && workspace ? prefs.mcp?.[workspace]?.[serverName]
+        : scope ? prefs.mcpServers?.[serverName] : undefined;
       if (!server?.authToken) return undefined;
       if (!keyStorage()) throw bad("Unlock the desktop keyring to use the saved MCP auth token.", 409);
-      return safeStorage.decryptString(Buffer.from(server.authToken, "base64"));
+      return safeStorage.decryptString(Buffer.from(String(server.authToken), "base64"));
     },
     async mcpOAuth(serverName, workspace = prefs.workspace) {
       // Credentials follow the server's definition: the user profile for global servers.
       const saved = storedMcpOAuth(prefs, serverName, workspace);
       if (!saved?.encrypted) return undefined;
       if (!keyStorage()) throw bad("Unlock the desktop keyring to use the saved OAuth token.", 409);
-      let secrets;
-      try { secrets = JSON.parse(safeStorage.decryptString(Buffer.from(saved.encrypted, "base64"))); }
+      let secrets: OAuthTokens;
+      try { secrets = JSON.parse(safeStorage.decryptString(Buffer.from(String(saved.encrypted), "base64"))) as OAuthTokens; }
       catch { throw new Error("Could not read the saved OAuth token."); }
       return { ...saved, ...secrets };
     },
@@ -189,13 +223,13 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
       const name = field(serverName, 63);
       const next = structuredClone(prefs);
       // Legacy workspace-bound servers keep their credential there; all others are user-level.
-      const projectScoped = mcpServerScope(next, name, workspace) === "project";
-      const servers = projectScoped ? next.mcpOAuth?.[workspace] ?? {} : next.mcpServerOAuth ?? {};
+      const boundTo = mcpServerScope(next, name, workspace) === "project" ? workspace : undefined;
+      const servers = boundTo ? next.mcpOAuth?.[boundTo] ?? {} : next.mcpServerOAuth ?? {};
       const store = () => {
-        if (projectScoped) {
+        if (boundTo) {
           next.mcpOAuth ??= {};
-          if (Object.keys(servers).length) next.mcpOAuth[workspace] = servers;
-          else delete next.mcpOAuth[workspace];
+          if (Object.keys(servers).length) next.mcpOAuth[boundTo] = servers;
+          else delete next.mcpOAuth[boundTo];
           if (!Object.keys(next.mcpOAuth).length) delete next.mcpOAuth;
         } else if (Object.keys(servers).length) next.mcpServerOAuth = servers;
         else delete next.mcpServerOAuth;
@@ -230,15 +264,16 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
       refreshProjectPrefs();
       const next = structuredClone(prefs);
       if (update.kind === "background") {
-        for (const key of ["keepRunning", "startAtLogin"]) {
-          if (update[key] !== undefined && typeof update[key] !== "boolean") throw bad("Background settings must be on or off.");
+        const { keepRunning: keep, startAtLogin: start } = update;
+        if ((keep !== undefined && typeof keep !== "boolean") || (start !== undefined && typeof start !== "boolean")) {
+          throw bad("Background settings must be on or off.");
         }
-        const keepRunning = update.keepRunning ?? next.background?.keepRunning ?? false;
+        const keepRunning = keep ?? next.background?.keepRunning ?? false;
         // An entry deleted elsewhere counts as switched off.
-        const startAtLogin = update.startAtLogin ?? (next.background?.startAtLogin === true && existsSync(autostartFile));
-        if (update.startAtLogin && !startAtLoginAvailable()) throw bad("Start at login needs the installed Code Penguin package.", 409);
+        const startAtLogin = start ?? (next.background?.startAtLogin === true && existsSync(autostartFile));
+        if (start && !startAtLoginAvailable()) throw bad("Start at login needs the installed Code Penguin package.", 409);
         next.background = { keepRunning, startAtLogin };
-        if (update.startAtLogin !== undefined) {
+        if (start !== undefined) {
           const before = existsSync(autostartFile);
           await setStartAtLogin(startAtLogin);
           try { await persist(next); }
@@ -250,20 +285,20 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
         const theme = update.theme === undefined ? previous.theme : field(update.theme);
         const accent = update.accent === undefined ? previous.accent : field(update.accent);
         const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);
-        if (!["system", "light", "dark"].includes(theme) || !["green", "blue", "purple", "orange", "rose", "lime", "coral"].includes(accent) ||
-            !["penguin", "slate", "ocean", "sand", "grove", "clay"].includes(systemColor)) throw bad("Choose supported appearance settings.");
+        if (!isOneOf(["system", "light", "dark"], theme) || !isOneOf(["green", "blue", "purple", "orange", "rose", "lime", "coral"], accent) ||
+            !isOneOf(["penguin", "slate", "ocean", "sand", "grove", "clay"], systemColor)) throw bad("Choose supported appearance settings.");
         const density = update.density ?? previous.density ?? "normal";
-        if (!["normal", "compact"].includes(density)) throw bad("Choose a supported density.");
+        if (!isOneOf(["normal", "compact"], density)) throw bad("Choose a supported density.");
         const palette = normalizePalette(update.palette ?? previous.palette);
         if (update.palette !== undefined && (!update.palette || typeof update.palette !== "object" ||
             Array.isArray(update.palette) || Object.keys(update.palette).length !== Object.keys(palette).length)) {
           throw bad("Use six-digit HEX colors for the custom palette.");
         }
         next.appearance = { theme, accent, systemColor, density, palette };
-      } else if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
+      } else if (isOneOf(PROJECT_CHANGES, update.kind)) {
         next.projects ??= [];
         if (update.kind === "projectCreate" || update.kind === "projectUpdate") {
-          const project = update.project;
+          const project = update.project as Untrusted<Project>;
           if (!project || typeof project !== "object" || typeof project.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(project.id)) {
             throw bad("Invalid project.");
           }
@@ -272,11 +307,13 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
           const index = next.projects.findIndex((item) => item.id === project.id);
           if (update.kind === "projectCreate" && index >= 0) throw bad("This project already exists.", 409);
           if (update.kind === "projectUpdate" && index < 0) throw bad("This project no longer exists.", 404);
-          let projectWorkspace = project.workspace ?? null;
-          if (projectWorkspace !== null && next.projects[index]?.workspace !== projectWorkspace) {
-            try { projectWorkspace = await realpath(field(projectWorkspace, 4096)); }
+          const requested = project.workspace ?? null;
+          let projectWorkspace = next.projects[index]?.workspace ?? null;
+          if (requested === null) projectWorkspace = null;
+          else if (requested !== projectWorkspace) {
+            try { projectWorkspace = await realpath(field(requested, 4096)); }
             catch (error) {
-              if (error?.code === "ENOENT" || error?.code === "ENOTDIR") throw bad("Project workspace does not exist.");
+              if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") throw bad("Project workspace does not exist.");
               throw error;
             }
             if (!(await stat(projectWorkspace)).isDirectory()) throw bad("Project workspace must be a directory.");
@@ -332,19 +369,19 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
         next.defaults = { ...next.defaults, sandbox };
       } else if (update.kind === "notifications") {
         const { notifyApprovals, notifyFinishedRuns, approvalSound } = update;
-        if (![notifyApprovals, notifyFinishedRuns, approvalSound].every((value) => typeof value === "boolean")) {
+        if (typeof notifyApprovals !== "boolean" || typeof notifyFinishedRuns !== "boolean" || typeof approvalSound !== "boolean") {
           throw bad("Choose on or off for each desktop notification.");
         }
         next.defaults = { ...next.defaults, notifyApprovals, notifyFinishedRuns, approvalSound };
       } else if (update.kind === "composer") {
-        if (!["true", "false"].includes(update.enterToSend)) throw bad("Choose a send shortcut.");
-        const patch = { enterToSend: update.enterToSend === "true" };
+        if (!isOneOf(["true", "false"], update.enterToSend)) throw bad("Choose a send shortcut.");
+        const patch: StoredPreferences["defaults"] = { enterToSend: update.enterToSend === "true" };
         if (update.duringRunMode !== undefined) {
-          if (!["queue", "steer"].includes(update.duringRunMode)) throw bad("Choose queue or steer mode.");
+          if (!isOneOf(["queue", "steer"], update.duringRunMode)) throw bad("Choose queue or steer mode.");
           patch.duringRunMode = update.duringRunMode;
         }
         if (update.queueAfterRun !== undefined) {
-          if (!["true", "false", true, false].includes(update.queueAfterRun)) {
+          if (!isOneOf(["true", "false", true, false], update.queueAfterRun)) {
             throw bad("Invalid after-run queue setting.");
           }
           patch.queueAfterRun = update.queueAfterRun === true || update.queueAfterRun === "true";
@@ -352,8 +389,8 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
         next.defaults = { ...next.defaults, ...patch };
       } else if (update.kind === "providerFallbacks") {
         if (!Array.isArray(update.fallbacks) || update.fallbacks.length > 10) throw bad("Choose up to 10 fallback models.");
-        const seen = new Set();
-        const fallbacks = update.fallbacks.map((target) => {
+        const seen = new Set<string>();
+        const fallbacks = update.fallbacks.map((target: Untrusted<{ provider: string; model: string }>) => {
           const provider = field(target?.provider, 63);
           const model = field(target?.model, 200);
           const key = JSON.stringify([provider, model]);
@@ -364,7 +401,7 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
           return { provider, model };
         });
         next.defaults = { ...next.defaults, fallbacks };
-      } else if (["provider", "removeProvider", "providerModelList", "providerModelSettings"].includes(update.kind)) {
+      } else if (isOneOf(["provider", "removeProvider", "providerModelList", "providerModelSettings"], update.kind)) {
         const id = field(update.id, 63);
         if (!/^profile-[a-z0-9-]+$/.test(id)) throw bad("Invalid provider ID.");
         const list = next.providers ?? [];
@@ -372,10 +409,12 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
         if (update.kind === "removeProvider") {
           if (index >= 0) list.splice(index, 1);
         } else if (update.kind === "providerModelList") {
-          if (index < 0 || !Array.isArray(update.models) || update.models.some((name) => !field(name, 200))) {
+          if (index < 0 || !Array.isArray(update.models) || update.models.some((name: unknown) => !field(name, 200))) {
             throw bad("Choose a saved provider and valid model list.");
           }
-          list[index] = { ...list[index], models: update.models, modelPreferences: update.modelPreferences };
+          // The server read both from the provider (refreshProviderModelList in providers.ts).
+          list[index] = { ...list[index], models: update.models,
+            modelPreferences: update.modelPreferences as (typeof list)[number]["modelPreferences"] };
         } else if (update.kind === "providerModelSettings") {
           if (index < 0) throw bad("Choose a saved provider.");
           const secret = update.name ? await this.key(id) : undefined;
@@ -397,15 +436,15 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
         }
         next.providers = list;
         cleanProviderSelections(next.defaults, list);
-      } else if (["mcp", "removeMcp", "toggleMcp"].includes(update.kind)) {
+      } else if (isOneOf(["mcp", "removeMcp", "toggleMcp"], update.kind)) {
         const name = field(update.name, 63);
         if (!identifier.test(name) || ["constructor", "prototype"].includes(name)) throw bad("Use letters, numbers, underscores or hyphens for the server name.");
         // New servers are user-level; a legacy workspace-bound entry is edited in place.
         const projectScoped = mcpServerScope(next, name, workspace) === "project";
-        const servers = projectScoped ? next.mcp[workspace] : (next.mcpServers ??= {});
+        const servers = (projectScoped ? next.mcp?.[workspace] : undefined) ?? (next.mcpServers ??= {});
         if (update.kind === "removeMcp") {
           delete servers[name];
-          if (projectScoped && !Object.keys(servers).length) delete next.mcp[workspace];
+          if (projectScoped && !Object.keys(servers).length) delete next.mcp?.[workspace];
           if (next.mcp && !Object.keys(next.mcp).length) delete next.mcp;
         }
         else if (update.kind === "toggleMcp") {
@@ -418,7 +457,7 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
           if (transport === "stdio" && !command) throw bad("Enter the server executable.");
           const args = transport === "stdio" ? field(update.args, 8000).split("\n").filter(Boolean) : undefined;
           const url = transport === "http" ? endpoint(update.url, true) : undefined;
-          const serverConfig = transport === "http"
+          const serverConfig: StoredMcpServer = transport === "http"
             ? { transport, url, disabled: update.disabled === true }
             // A global stdio server starts in the workspace of the run that uses it.
             : { transport, command, args, ...(projectScoped ? { cwd: workspace } : servers[name]?.cwd ? { cwd: servers[name].cwd } : {}),
@@ -437,18 +476,19 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
             if (oauth && Object.keys(oauth).length) serverConfig.oauth = oauth;
           }
           const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
-          if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(catalogId)) throw bad("Choose a valid MCP catalog ID.");
+          if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(String(catalogId))) throw bad("Choose a valid MCP catalog ID.");
           if (catalogId) serverConfig.catalogId = catalogId;
           // Shared ACP runtimes: an explicit `shareWithRuntimes` list wins; otherwise the
           // per-runtime checkboxes, keeping an earlier OpenCode choice the form did not show.
           const shareable = ["antigravity", "opencode"];
+          const sharedBefore = servers[name]?.shareWithRuntimes;
           const requested = update.shareWithRuntimes !== undefined
             ? (Array.isArray(update.shareWithRuntimes) ? update.shareWithRuntimes : String(update.shareWithRuntimes).split(","))
               .map((item) => String(item).trim()).filter(Boolean)
             : [
               ...(update.shareWithAntigravity === "on" ? ["antigravity"] : []),
               ...(update.shareWithOpenCode === "on" || (update.shareWithOpenCode === undefined &&
-                servers[name]?.shareWithRuntimes?.includes?.("opencode") && (transport === "stdio"
+                (Array.isArray(sharedBefore) || typeof sharedBefore === "string") && sharedBefore.includes("opencode") && (transport === "stdio"
                   ? servers[name]?.transport === "stdio" && servers[name]?.command === command
                   : servers[name]?.url === url)) ? ["opencode"] : []),
             ];
@@ -461,7 +501,7 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
             // Remote servers must use HTTPS; local (stdio) servers are reached
             // through the desktop's per-run loopback proxy (src/desktop/stdio-mcp-proxy.ts).
             const shareableLocal = transport === "stdio" && Boolean(command?.trim());
-            if (!shareableLocal && (transport !== "http" || new URL(url).protocol !== "https:")) {
+            if (!shareableLocal && (url === undefined || new URL(url).protocol !== "https:")) {
               throw bad(shareWith.length === 1 && shareWith[0] === "antigravity"
                 ? "Sharing with Antigravity requires an HTTPS MCP endpoint or a local MCP server."
                 : "Sharing with another runtime requires an HTTPS MCP endpoint or a local MCP server.");
@@ -499,7 +539,7 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
           if (authEnv) serverConfig.authEnv = authEnv;
           servers[name] = serverConfig;
         }
-      } else if (["skill", "removeSkill", "toggleSkill"].includes(update.kind)) {
+      } else if (isOneOf(["skill", "removeSkill", "toggleSkill"], update.kind)) {
         const id = field(update.id, 63);
         if (!/^[a-z0-9-]+$/.test(id)) throw bad("Skill ID must be lowercase letters, numbers, and hyphens only.");
         // The profile holds only the user's own skills; configured and built-in ones stay where they are.
@@ -516,32 +556,35 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
           const description = field(update.description, 500);
           const instructions = field(update.instructions, 10000);
           if (!name || !instructions) throw bad("Enter a skill name and instructions.");
-          const tags = Array.isArray(update.tags) ? update.tags.map((t) => field(t, 50)).filter(Boolean) :
+          const tags = Array.isArray(update.tags) ? update.tags.map((t: unknown) => field(t, 50)).filter(Boolean) :
             field(update.tags, 500).split(",").map((t) => t.trim()).filter(Boolean);
           const enabled = update.enabled === "on" || update.enabled === "true";
           const entry = { id, name, description, instructions, tags, enabled };
           if (index >= 0) skills[index] = entry;
           else skills.push(entry);
         }
-      } else if (["hook", "removeHook"].includes(update.kind)) {
+      } else if (isOneOf(["hook", "removeHook"], update.kind)) {
         next.hooks = updateGlobalHooks(next.hooks, update);
         if (!next.hooks.length) delete next.hooks;
       } else throw bad("Unknown settings change.");
-      if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
+      if (isOneOf(PROJECT_CHANGES, update.kind)) {
+        // The project as saved above; a deleted one is gone from `next`.
+        const entryId = update.kind === "projectCreate" || update.kind === "projectUpdate"
+          ? (update.project as Untrusted<Project>)?.id : update.id;
+        const entry = next.projects.find((item) => item.id === entryId);
         const shared = await updateProjectRegistry(penguinHome, (current) => {
           if (update.kind === "projectCreate") {
-            const entry = next.projects.find((item) => item.id === update.project.id);
             if (!entry || current.projects.some((item) => item.id === entry.id)) throw bad("This project already exists.", 409);
             current.projects.push(entry);
             current.activeProjectId = entry.id;
           } else if (update.kind === "projectUpdate") {
-            const index = current.projects.findIndex((item) => item.id === update.project.id);
-            if (index < 0) throw bad("This project no longer exists.", 404);
-            current.projects[index] = next.projects.find((item) => item.id === update.project.id);
+            const index = current.projects.findIndex((item) => item.id === entryId);
+            if (index < 0 || !entry) throw bad("This project no longer exists.", 404);
+            current.projects[index] = entry;
           } else if (update.kind === "projectSources") {
-            const project = current.projects.find((item) => item.id === update.id);
-            if (!project) throw bad("This project no longer exists.", 404);
-            project.sources = next.projects.find((item) => item.id === update.id).sources;
+            const project = current.projects.find((item) => item.id === entryId);
+            if (!project || !entry) throw bad("This project no longer exists.", 404);
+            project.sources = entry.sources;
           } else if (update.kind === "projectActivate") {
             const id = field(update.id, 63);
             if (!current.projects.some((item) => item.id === id)) throw bad("This project no longer exists.", 404);

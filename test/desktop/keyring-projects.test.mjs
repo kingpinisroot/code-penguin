@@ -14,7 +14,7 @@ register(`data:text/javascript,${encodeURIComponent(`
   export const resolve = (specifier, context, next) => specifier === "electron"
     ? { url: ${JSON.stringify(stub)}, format: "module", shortCircuit: true } : next(specifier, context);
 `)}`);
-const { createPreferencesStore } = await import("../../electron/keyring.mjs");
+const { createPreferencesStore } = await import("../../src/electron/keyring.ts");
 
 const project = (id) => ({ id, name: id, workspace: null, sources: [] });
 

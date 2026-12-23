@@ -17,11 +17,8 @@ install -d "$app" "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/application
 cp -a "$runtime/." "$app/"
 chmod 4755 "$app/chrome-sandbox"
 install -d "$app/resources/app/dist" "$app/resources/app/bin"
-install -m 644 electron.mjs "$app/resources/app/"
 install -d "$app/resources/app/dist/electron"
-install -m 644 dist/electron/preload.cjs "$app/resources/app/dist/electron/"
-install -d "$app/resources/app/electron"
-install -m 644 electron/*.mjs "$app/resources/app/electron/"
+install -m 644 dist/electron/{main.mjs,preload.cjs} "$app/resources/app/dist/electron/"
 install -m 644 dist/penguin.mjs "$app/resources/app/dist/"
 install -m 755 bin/penguin.js "$app/resources/app/bin/"
 install -d "$app/resources/app/dist/desktop"
@@ -67,7 +64,7 @@ for license in node_modules/{@xterm,@codemirror,@lezer}/*/LICENSE node_modules/{
 done
 install -d "$stage/usr/share/doc/code-penguin/transcribe-cpp-native"
 install -m 644 node_modules/@transcribe-cpp/linux-x64-cpu-vulkan/licenses/* "$stage/usr/share/doc/code-penguin/transcribe-cpp-native/"
-printf '{"name":"code-penguin","version":"%s","type":"module","main":"electron.mjs"}\n' "$version" > "$app/resources/app/package.json"
+printf '{"name":"code-penguin","version":"%s","type":"module","main":"dist/electron/main.mjs"}\n' "$version" > "$app/resources/app/package.json"
 cat > "$stage/usr/bin/code-penguin-desktop" <<'LAUNCHER'
 #!/bin/sh
 exec /opt/code-penguin/electron "$@"

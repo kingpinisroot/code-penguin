@@ -1,10 +1,14 @@
 // The workbench's embedded browser for the Electron main process (see
-// electron.mjs): the pool's WebContentsViews, their shared session behind the
+// main.ts): the pool's WebContentsViews, their shared session behind the
 // filtering proxy, and the browser IPC channels.
-import { dialog, ipcMain, session, WebContentsView } from "electron";
+import { dialog, ipcMain, session, WebContentsView, type BrowserWindow } from "electron";
+import type { BrowserPage, BrowserPageError } from "../browser/agent.js";
+import type { BrowserBounds } from "../desktop/browser-policy.js";
 import {
   BROWSER_PARTITION, BrowserPool, browserNavigationContext, browserProxy, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl,
-} from "../dist/desktop/server.mjs";
+  type BrowserPoolState, type BrowserSlotAdapter, type BrowserSlotContext,
+} from "../desktop/server.js";
+import type { SenderCheck } from "./ipc.js";
 
 const BROWSER_CHANNEL = "workbench-browser";
 // Isolated world for the agent's fixed page scripts (src/browser/agent.ts).
@@ -13,6 +17,16 @@ const AGENT_WORLD_ID = 1717;
 // CSS-pixel size given to a view the renderer has not laid out yet, so pages
 // the agent opens before the Browser tab is shown still have a viewport.
 const AGENT_DEFAULT_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
+
+export interface WorkbenchBrowserOptions {
+  window: BrowserWindow;
+  /** Whether an event may drive the browser (see createSenderCheck in ipc.ts). */
+  isTrusted: SenderCheck;
+  /** Origins no page may reach: the desktop's own API server. */
+  blockedOrigins(): string[];
+  /** The origin of the desktop's preview server, which pages may reach. */
+  previewOrigin(): string | undefined;
+}
 
 /**
  * The workbench's embedded browser: a BrowserPool of WebContentsViews layered
@@ -25,7 +39,7 @@ const AGENT_DEFAULT_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
  * (src/desktop/BROWSER_AGENT_CONTRACT.md). They never get arbitrary script
  * execution or the app's IPC.
  */
-export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins, previewOrigin }) {
+export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins, previewOrigin }: WorkbenchBrowserOptions) {
   const browserSession = session.fromPartition(BROWSER_PARTITION);
   const proxy = await browserProxy({ blockedOrigins, previewOrigin });
   window.once("closed", () => proxy.close());
@@ -36,28 +50,30 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
   browserSession.setPermissionRequestHandler((_contents, _permission, done) => done(false));
   browserSession.setPermissionCheckHandler(() => false);
   browserSession.setDevicePermissionHandler(() => false);
-  const refuseDownload = (event) => event.preventDefault();
+  const refuseDownload = (event: { preventDefault(): void }) => event.preventDefault();
   browserSession.on("will-download", refuseDownload);
   // The request hook is session-wide: a blocked main-frame load is reported to
   // the slot whose WebContents made it, never to whichever slot is shown.
-  const slotsByWebContentsId = new Map();
+  const slotsByWebContentsId = new Map<number, (url: string) => void>();
   browserSession.webRequest.onBeforeRequest((details, done) => {
     if (!isAllowedBrowserRequest(details.url, blockedOrigins())) return done({ cancel: true });
     void proxy.network.allowsRequest(new URL(details.url)).then(allowed => {
-      if (!allowed && details.resourceType === "mainFrame") slotsByWebContentsId.get(details.webContentsId)?.(details.url);
+      if (!allowed && details.resourceType === "mainFrame" && details.webContentsId !== undefined) {
+        slotsByWebContentsId.get(details.webContentsId)?.(details.url);
+      }
       done({ cancel: !allowed });
     }, () => done({ cancel: true }));
   });
 
-  let requested; // last validated bounds, CSS px relative to the renderer viewport
-  const allowed = (url) => isAllowedBrowserUrl(url, blockedOrigins());
+  let requested: BrowserBounds | undefined; // last validated bounds, CSS px relative to the renderer viewport
+  const allowed = (url: string) => isAllowedBrowserUrl(url, blockedOrigins());
 
   /** One slot's view, created lazily, with the same isolation for every slot. */
-  const createSlot = ({ id, onChange, isVisible, isActive }) => {
-    let view;
-    let lastError = null;
-    let httpStatus = null; // HTTP status of the last committed main-frame navigation
-    let contentsId;
+  const createSlot = ({ id, onChange, isVisible, isActive }: BrowserSlotContext): BrowserSlotAdapter => {
+    let view: WebContentsView | undefined;
+    let lastError: BrowserPageError | null = null;
+    let httpStatus: number | null = null; // HTTP status of the last committed main-frame navigation
+    let contentsId: number | undefined;
     let destroyed = false;
     const web = () => (view && !view.webContents.isDestroyed() ? view.webContents : undefined);
     const slotState = () => {
@@ -80,13 +96,14 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
       const [width, height] = window.getContentSize();
       view.setBounds(normalizeBrowserBounds(requested, window.webContents.getZoomFactor(), { width, height }));
     };
-    const blocked = (url) => {
+    const blocked = (url: string) => {
       lastError = { kind: "blocked", code: null, description: "Address blocked. To allow a local development server, enter its URL in the Browser address bar.", url: String(url).slice(0, 2048) };
       onChange();
     };
     const ensureView = () => {
       if (destroyed || window.isDestroyed()) throw new Error("The workbench browser was closed.");
-      if (web()) return web();
+      const current = web();
+      if (current) return current;
       if (view) {
         if (contentsId !== undefined) {
           slotsByWebContentsId.delete(contentsId);
@@ -130,9 +147,11 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
         onChange();
       });
       contents.on("did-navigate", (_event, _url, code) => { httpStatus = Number.isInteger(code) && code > 0 ? code : null; });
-      for (const name of ["did-start-loading", "did-stop-loading", "did-navigate", "did-navigate-in-page", "page-title-updated"]) {
-        contents.on(name, onChange);
-      }
+      contents.on("did-start-loading", onChange);
+      contents.on("did-stop-loading", onChange);
+      contents.on("did-navigate", onChange);
+      contents.on("did-navigate-in-page", onChange);
+      contents.on("page-title-updated", onChange);
       contents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
         if (!isMainFrame || code === -3) return; // -3: aborted by a newer navigation
         if (code === -20 && lastError?.kind === "blocked") return;
@@ -146,7 +165,7 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
       layout();
       return contents;
     };
-    const page = {
+    const page: BrowserPage = {
       state: () => ({ ...slotState(), visible: isVisible() && Boolean(requested) }),
       load(url) {
         const contents = ensureView();
@@ -155,7 +174,7 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
         onChange();
         // Rejects with { errno, code } on failure (e.g. -102 ERR_CONNECTION_REFUSED);
         // did-fail-load records the same failure as lastError for browserState.
-        return contents.loadURL(url).catch((error) => {
+        return contents.loadURL(url).catch((error: NodeJS.ErrnoException) => {
           if (!lastError && typeof error?.errno === "number" && error.errno !== -3) {
             lastError = { kind: "load", code: error.errno, description: String(error.code ?? "Load failed"), url: String(url).slice(0, 2048) };
             onChange();
@@ -256,30 +275,34 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
     };
   };
 
-  let pool;
   const emit = () => {
-    if (pool && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(`${BROWSER_CHANNEL}:state`, pool.getState());
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(`${BROWSER_CHANNEL}:state`, pool.getState());
   };
-  pool = new BrowserPool({
+  const pool: BrowserPool = new BrowserPool({
     createSlot,
     onChange: emit,
     setBounds(bounds) {
       // Validate now so bad input fails the call, then keep the CSS-pixel value
       // so zoom and window size are re-applied on every layout.
       normalizeBrowserBounds(bounds, 1, { width: Number.MAX_SAFE_INTEGER, height: Number.MAX_SAFE_INTEGER });
-      requested = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+      const { x, y, width, height } = bounds as BrowserBounds;
+      requested = { x, y, width, height };
     },
     hasBounds: () => Boolean(requested),
   });
-  const slotId = (value) => {
+  const slotId = (value: unknown) => {
     if (typeof value !== "string" || value.length === 0 || value.length > 128) throw new Error("Choose a browser session.");
     return value;
   };
-  const handlers = {
+  const handlers: Record<string, (first?: unknown, second?: unknown) => BrowserPoolState | Promise<BrowserPoolState> | void> = {
     show: (bounds) => pool.show(bounds),
     hide: () => pool.hide(),
     "set-bounds"(bounds) { pool.setBounds(bounds); },
-    navigate: (input, context) => pool.navigate(input, browserNavigationContext(context)),
+    navigate(input, context) {
+      const from = browserNavigationContext(context);
+      if (typeof input !== "string") throw new Error("Enter a web address.");
+      return pool.navigate(input, from);
+    },
     back: () => pool.back(),
     forward: () => pool.forward(),
     reload: () => pool.reload(),
@@ -289,13 +312,17 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
   };
   const channels = Object.keys(handlers).map((name) => `${BROWSER_CHANNEL}:${name}`);
   for (const [name, handler] of Object.entries(handlers)) {
-    ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, first, second) => {
+    ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, first: unknown, second: unknown) => {
       if (!isTrusted(event)) throw new Error("Untrusted sender.");
       return handler(first, second);
     });
   }
   const layout = () => pool.layout();
-  for (const name of ["resize", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) window.on(name, layout);
+  window.on("resize", layout);
+  window.on("maximize", layout);
+  window.on("unmaximize", layout);
+  window.on("enter-full-screen", layout);
+  window.on("leave-full-screen", layout);
   // A renderer reload or workspace switch removes the container the view was
   // aligned to; hide it until the new renderer shows it again.
   const hide = () => pool.hide();

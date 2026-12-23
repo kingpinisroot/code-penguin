@@ -331,6 +331,7 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | `src/llm/openaiCompatible.ts` | OpenAI-compatible HTTP provider, retries, redacted errors |
 | `src/llm/anthropic.ts` | Anthropic Messages provider |
 | `src/llm/routing.ts` | Per-turn provider fallback and transport retry policy |
+| `src/electron/` | Electron main process (window, tray, embedded browser, IPC, encrypted preferences) and preload, bundled to `dist/electron/` |
 | `src/desktop/providers.ts` | Desktop provider profiles, migration, and endpoint resolution |
 | `src/desktop/artifact-capture.ts` | Keeps documents and code a chat run produced as conversation artifacts |
 | `src/desktop/agent-tools.ts` | `artifactWrite` and `proposeMemory` for every runtime's lead agent; drafts need the user's acceptance |

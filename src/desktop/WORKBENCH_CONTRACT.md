@@ -1,6 +1,6 @@
 # Desktop workbench contract
 
-This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions, an embedded browser and an integrated terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts` (facade over `workbench-fs.ts`, `git-read.ts` and `turn-checkpoints.ts`), `src/desktop/workbench-api.ts`, `src/desktop/terminals.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `electron.mjs` (plus `electron/browser-view.mjs`, `electron/ipc.mjs`, `electron/keyring.mjs`, `electron/window.mjs`) and `src/electron/preload.ts` (built to `dist/electron/preload.cjs`).
+This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions, an embedded browser and an integrated terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts` (facade over `workbench-fs.ts`, `git-read.ts` and `turn-checkpoints.ts`), `src/desktop/workbench-api.ts`, `src/desktop/terminals.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `src/electron/main.ts` (plus `browser-view.ts`, `ipc.ts`, `keyring.ts` and `window.ts` beside it, built to `dist/electron/main.mjs`) and `src/electron/preload.ts` (built to `dist/electron/preload.cjs`).
 
 ## Renderer layout
 
@@ -759,7 +759,7 @@ IPC channels, for reference: `workbench:reveal-file` and `workbench:open-file` (
 `window.penguinDesktop.showContextMenu({ x, y, actions })` opens a native menu at CSS pixel coordinates and resolves once it has closed. Types are in `ipc-types.ts`; the renderer's menus are built in `context-menu.ts`.
 
 - An action is an edit role (`cut`, `copy`, `paste`, `selectAll`), a separator, or `{ id, label, disabled? }`. IDs are strings of 1–128 characters. Labels become one line of at most 80 characters.
-- The main process (`electron/context-menu.mjs`) drops invalid rows and needless separators, and refuses more than 20 actions.
+- The main process (`src/electron/context-menu.ts`) drops invalid rows and needless separators, and refuses more than 20 actions.
 - `onContextMenuAction(callback)` reports the chosen `id` and returns an unsubscribe function. The event can arrive just before or just after the menu closes, so `context-menu.ts` gives every menu its own ID prefix and runs one action per menu.
 - Open the menu inside `workbench.withMenu()`, which keeps the embedded browser hidden until the menu has closed.
 

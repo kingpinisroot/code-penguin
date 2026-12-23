@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import vm from "node:vm";
-import { contextMenuItems, MAX_MENU_ACTIONS } from "../../electron/context-menu.mjs";
+import { transform } from "esbuild";
+import { contextMenuItems, MAX_MENU_ACTIONS } from "../../src/electron/context-menu.ts";
 import { menuSession, tidyEntries, webAddress } from "../../src/desktop/context-menu.ts";
 
 const separator = { type: "separator" };
@@ -75,19 +76,19 @@ test("a menu yields one action, and older menus yield none", async () => {
   assert.equal(session.take("menu4:a"), undefined);
 });
 
-/** Loads a file of the Electron app with a stand-in for the electron module. */
+/** Loads src/electron/ipc.ts with a stand-in for the electron module. No handler used here needs the server. */
 async function mainProcess() {
   const handlers = new Map(), menus = [];
   const electron = {
     clipboard: {}, dialog: {}, shell: {}, ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
     Menu: { buildFromTemplate: template => ({ popup: options => menus.push({ template, options }) }) },
   };
-  const source = (await readFile(new URL("../../electron/ipc.mjs", import.meta.url), "utf8"))
-    .replace(/^import \{[^}]*\} from "[^"]+";$/gm, "").replaceAll("export const", "const").replaceAll("export function", "function");
-  const names = { ...electron, contextMenuItems };
-  const register = new Function(...Object.keys(names), source + "\nreturn registerIpcHandlers;")(...Object.values(names));
+  const { code } = await transform(await readFile(new URL("../../src/electron/ipc.ts", import.meta.url), "utf8"), { loader: "ts", format: "cjs" });
+  const modules = { electron, "./context-menu.js": { contextMenuItems }, "../desktop/server.js": {} };
+  const module = { exports: {} };
+  new Function("module", "require", code)(module, name => modules[name]);
   const window = {};
-  register({ window, fromWindow: event => event.trusted });
+  module.exports.registerIpcHandlers({ window, fromWindow: event => event.trusted });
   const sent = [];
   const sender = { destroyed: false, isDestroyed() { return this.destroyed; }, send: (...args) => sent.push(args) };
   return { menus, sent, sender, window, show: (options, trusted = true) => handlers.get("show-context-menu")({ trusted, sender }, options) };

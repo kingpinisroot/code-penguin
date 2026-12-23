@@ -1,13 +1,16 @@
-// Background behavior of the Electron main process (see electron.mjs): start at
+// Background behavior of the Electron main process (see main.ts): start at
 // login, OS notifications, the tray, and closing the window while conversations
 // run or an edited file is not saved.
-import { app, dialog, Menu, nativeImage, Notification, Tray } from "electron";
+import { app, dialog, Menu, nativeImage, Notification, Tray, type BrowserWindow, type MessageBoxOptions } from "electron";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { FocusRunTarget } from "../desktop/ipc-types.js";
+import type { DesktopNotification, DesktopServer } from "../desktop/server.js";
+import type { StoredPreferences } from "./keyring.js";
 
 export function createAutostartController() {
   // Background, Phase 1: keep running in the tray when the window closes, and start at login through an XDG
@@ -16,7 +19,7 @@ export function createAutostartController() {
     "autostart", "code-penguin.desktop");
   const launcher = "/usr/bin/code-penguin-desktop";
   const startAtLoginAvailable = () => process.platform === "linux" && app.isPackaged && existsSync(launcher);
-  const setStartAtLogin = async (enabled) => {
+  const setStartAtLogin = async (enabled: boolean) => {
     if (!enabled) { await rm(autostartFile, { force: true }); return; }
     await mkdir(join(autostartFile, ".."), { recursive: true });
     const temp = `${autostartFile}.${randomUUID()}`;
@@ -30,17 +33,35 @@ export function createAutostartController() {
   return { autostartFile, startAtLoginAvailable, setStartAtLogin };
 }
 
+/** `stopping`: every run is being ended. `ready`: the app may exit. */
+export type QuitState = "running" | "stopping" | "ready";
+
+export interface BackgroundOptions {
+  window: BrowserWindow;
+  icon: string;
+  getDesktop(): DesktopServer | undefined;
+  getPrefs(): StoredPreferences;
+  getQuitState(): QuitState;
+  /** Whether the user has agreed to lose the unsaved edits. */
+  isDiscardConfirmed(): boolean;
+  /** Ask before unsaved edits are lost; true when there are none or the user agrees. */
+  mayDiscardEdits(): Promise<boolean>;
+  setTrayVisible(shown: boolean): void;
+}
+
 /**
  * Notifications, tray and close handling for one window. The getters read
  * values that main() replaces while the app runs.
  */
-export function createBackground({ window, icon, getDesktop, getPrefs, getQuitState, isDiscardConfirmed, mayDiscardEdits, setTrayVisible }) {
+export function createBackground({
+  window, icon, getDesktop, getPrefs, getQuitState, isDiscardConfirmed, mayDiscardEdits, setTrayVisible,
+}: BackgroundOptions) {
   // OS notifications for approvals and finished runs, only while the window
   // is not focused. Bodies never contain request arguments (see
   // DesktopNotification in src/desktop/server.ts). A click focuses the window
   // and tells the renderer which run to show.
-  const shownNotifications = new Set();
-  const notifyRun = (note) => {
+  const shownNotifications = new Set<Notification>();
+  const notifyRun = (note: DesktopNotification) => {
     if (!Notification.isSupported() || window.isDestroyed() || window.isFocused()) return;
     const item = new Notification({ title: String(note.title ?? "Code Penguin").slice(0, 120),
       body: String(note.body ?? "").slice(0, 240), silent: note.silent });
@@ -64,22 +85,23 @@ export function createBackground({ window, icon, getDesktop, getPrefs, getQuitSt
   };
   // Bring the window back and tell the renderer which run to show (preload onFocusRun).
   // `kind` is "approval", "finished" or "failed" from notifications, "run" from the tray.
-  const focusRun = (target) => {
+  const focusRun = (target: FocusRunTarget) => {
     showWindow();
     if (window.isDestroyed()) return;
-    window.webContents.send("desktop:focus-run", { kind: String(target.kind ?? "run"), runId: String(target.runId ?? ""),
-      sessionId: target.sessionId ?? null, projectId: target.projectId ?? null });
+    const message: FocusRunTarget = { kind: String(target.kind ?? "run"), runId: String(target.runId ?? ""),
+      sessionId: target.sessionId ?? null, projectId: target.projectId ?? null };
+    window.webContents.send("desktop:focus-run", message);
   };
 
   // Tray: open the window, see running conversations and waiting approvals,
   // stop every run, quit. Labels are run labels the server already redacted.
   // A tray is optional: where the desktop has no status area it is skipped.
-  let tray;
+  let tray: Tray | undefined;
   const runState = () => {
     try { return { active: getDesktop()?.runs.list() ?? [], pending: getDesktop()?.runs.pendingApprovals?.() ?? [] }; }
     catch { return { active: [], pending: [] }; }
   };
-  const confirmBox = async (options) => {
+  const confirmBox = async (options: MessageBoxOptions) => {
     // A hidden window cannot host a modal dialog.
     const parent = !window.isDestroyed() && window.isVisible() ? window : undefined;
     const { response } = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options);
@@ -96,9 +118,7 @@ export function createBackground({ window, icon, getDesktop, getPrefs, getQuitSt
       message: count === 1 ? "Stop the running conversation?" : `Stop all ${count} running conversations?`,
       detail: "Finished work is kept in the chat history. Open requests are denied." }).catch(() => 0);
     if (response === 1 && getQuitState() === "running") {
-      try {
-        if (getDesktop()?.runs.stop) getDesktop().runs.stop(ids);
-      } catch { /* the server is gone */ }
+      try { getDesktop()?.runs.stop(ids); } catch { /* the server is gone */ }
     }
     refreshTray?.(true);
   };
@@ -157,7 +177,7 @@ export function createBackground({ window, icon, getDesktop, getPrefs, getQuitSt
       // Counts change with run events; a cheap poll keeps the menu current without hooks into every event.
       const trayTimer = setInterval(() => refreshTray(), 2_000);
       trayTimer.unref?.();
-      app.once("will-quit", () => { clearInterval(trayTimer); if (!tray.isDestroyed()) tray.destroy(); });
+      app.once("will-quit", () => { clearInterval(trayTimer); if (tray && !tray.isDestroyed()) tray.destroy(); });
     }
   } catch {
     tray = undefined;
@@ -169,7 +189,7 @@ export function createBackground({ window, icon, getDesktop, getPrefs, getQuitSt
   const trayShown = () => {
     if (!tray || tray.isDestroyed()) return Promise.resolve(false);
     if (process.platform !== "linux") return Promise.resolve(true);
-    return new Promise((resolveShown) => {
+    return new Promise<boolean>((resolveShown) => {
       try {
         execFile("gdbus", ["call", "--session", "--dest", "org.kde.StatusNotifierWatcher", "--object-path", "/StatusNotifierWatcher",
           "--method", "org.freedesktop.DBus.Properties.Get", "org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered"],

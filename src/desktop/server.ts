@@ -182,7 +182,7 @@ export interface DesktopNotification {
   body: string;
 }
 
-interface DesktopOptions {
+export interface DesktopOptions {
   subscriptionLimits?: typeof subscriptionLimits;
   cwd?: string;
   /**
@@ -241,7 +241,7 @@ export type DesktopBrowser =
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
   defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean; duringRunMode?: "queue" | "steer"; queueAfterRun?: boolean; notifyApprovals?: boolean; notifyFinishedRuns?: boolean; approvalSound?: boolean };
-  /** Electron only: keep running in the tray and start at login (see electron.mjs). */
+  /** Electron only: keep running in the tray and start at login (see src/electron/background.ts). */
   background?: { keepRunning: boolean; startAtLogin: boolean; startAtLoginAvailable?: boolean; trayAvailable?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose" | "lime" | "coral"; density?: "normal" | "compact"; systemColor?: "penguin" | "slate" | "ocean" | "sand" | "grove" | "clay"; palette?: ThemePalette };
   /** Desktop MCP servers this workspace sees: global ones plus legacy workspace-bound ones. */
@@ -257,6 +257,9 @@ export interface DesktopPreferences {
   activeProjectId?: string;
   projects?: Array<{ id?: string; path?: string; workspace?: string | null; name: string; sources: SourceReference[] }>;
 }
+
+/** A running desktop server as its host controls it. */
+export type DesktopServer = Awaited<ReturnType<typeof startDesktop>>;
 
 export async function startDesktop(settings: DesktopOptions = {}) {
   const workspace = workspaceFromFlags(settings.cwd ? { cwd: settings.cwd } : {});
