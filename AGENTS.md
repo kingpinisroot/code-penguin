@@ -68,7 +68,7 @@ Rules:
 
 Exceptions:
 - Build scripts and tooling where JavaScript is intentionally required (`build.js`, `scripts/`).
-- Unbundled Electron entrypoints and preload scripts loaded directly by Electron (`electron.mjs`, `electron/*.mjs`, `preload.cjs`), whose IPC contracts must still be centrally typed in TypeScript.
+- Unbundled Electron entrypoints loaded directly by Electron (`electron.mjs`, `electron/*.mjs`), whose IPC contracts must still be centrally typed in TypeScript. The preload is not an exception: `src/electron/preload.ts` is bundled to `dist/electron/preload.cjs`.
 - CLI launcher shims (`bin/`), `node:test` test files and helpers (`test/**/*.mjs`), and the zero-build static landing page (`site/`).
 - Third-party generated files.
 - Explicitly documented runtime-specific exceptions.

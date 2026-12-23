@@ -40,7 +40,8 @@ function openTerminal(term: Terminal, host: HTMLElement) {
   const nonce = document.querySelector<HTMLMetaElement>('meta[name="penguin-style-nonce"]')!.content;
   const create = document.createElement;
   document.createElement = function (this: Document, tag: string, options?: ElementCreationOptions) {
-    const node = create.call(this, tag, options);
+    // Electron's types add a "webview" overload, which call() would pick by itself.
+    const node = create.call<Document, [string, ElementCreationOptions?], HTMLElement>(this, tag, options);
     if (tag === "style") node.nonce = nonce;
     return node;
   } as typeof document.createElement;

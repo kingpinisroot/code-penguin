@@ -48,11 +48,12 @@ jobs:
       - name: Check the syntax of unbundled JavaScript
         # node --check reads only its first file argument.
         run: |
-          for file in electron.mjs electron/*.mjs preload.cjs build.js bin/*.js; do
+          for file in electron.mjs electron/*.mjs build.js bin/*.js; do
             echo "$file"
             node --check "$file"
           done
       - run: npm run build
+      - run: node --check dist/electron/preload.cjs
       - name: Run the routine tests with coverage
         # Calls tsx directly: npm test would build again. Browser tests skip here and run in desktop-browser.
         # Baseline on 2026-12-22 (Node 24.24.0, no browser): 84.57% lines, 82.70% branches, 81.26% functions.

@@ -74,7 +74,8 @@ Every attachment reaches a run as an absolute path that `normalizeSources` in
 per message). The renderer never sends file bytes with a message.
 
 - **Dropped files and folders.** `penguinDesktop.getPathForFile(file)` and
-  `getPathsForFiles(files)` in `preload.cjs` return the paths Electron's
+  `getPathsForFiles(files)` in `src/electron/preload.ts` (built to
+  `dist/electron/preload.cjs`) return the paths Electron's
   `webUtils.getPathForFile` reports. The composer checks them with
   `POST /api/attachments` like picker selections.
 - **Pasted images.** `penguinDesktop.readClipboardImage()` asks the main
@@ -144,7 +145,7 @@ open-window, run and approval counts, per-run focus, stop-all and quit. With a
 tray, the close guard offers "Hide to tray" so runs continue; quitting from the
 tray asks first while runs are active and then stops them through the same
 bounded shutdown as any quit. Notification and tray clicks focus the window and
-send `desktop:focus-run` (`onFocusRun` in `preload.cjs`).
+send `desktop:focus-run` (`onFocusRun` in `src/electron/preload.ts`).
 
 Settings → Notifications controls desktop alerts for waiting approvals and
 finished or failed runs across all projects. Only approvals can play a sound.
