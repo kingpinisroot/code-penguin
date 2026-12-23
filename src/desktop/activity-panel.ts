@@ -780,7 +780,7 @@ function mountReviews(options: ReviewDeps, history: PanelSection, layout: () => 
     // An unrelated render must not drop the selection or the focused row.
     if (shown === content && list.childElementCount) return;
     shown = content;
-    history.count.textContent = checkpoints.length as unknown as string;
+    history.count.textContent = String(checkpoints.length);
     list.replaceChildren(...checkpoints.map(item => historyItem(item, preview(item))));
   }
 

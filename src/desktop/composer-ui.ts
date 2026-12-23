@@ -3,6 +3,7 @@ import type { RenderMode } from "./composer-markdown.js";
 import type {
   ApiError, ComposerAttachment, ContextDraft, ContextToken, DraftState, RendererDeps, RunView, SessionEvent, ShortcutKey, SourceKind,
 } from "./renderer-types.js";
+import type { FailedSend } from "./run-cockpit-ui.js";
 import type { SourceReference } from "../sources.js";
 
 type SendOverride = "alternate" | "after";
@@ -30,8 +31,6 @@ interface AttachmentSelection {
 
 /** A message in the guidance tray. Only follow-ups for after the run (`afterRun`) always have a draft and a chat. */
 interface GuidanceCard { session?: string; afterRun?: boolean; draft?: DraftState }
-/** A message that was not sent. `key` is the composer it returns to. */
-interface FailedSend { key: string; attachments: ComposerAttachment[] }
 
 /** A draft in local storage, with its stashes and when it last changed. */
 interface StoredDraft extends DraftState { stashes?: DraftState[]; updatedAt?: number }
@@ -68,7 +67,7 @@ export interface ComposerDeps extends Pick<RendererDeps, "$" | "icon" | "request
   readonly runs: ReadonlyMap<string, Pick<RunView, "sentDraft">>;
   readonly guidanceCards: ReadonlyMap<string | undefined, GuidanceCard>;
   readonly failedSends: ReadonlyMap<string, FailedSend>;
-  readonly sameAttachments: (left: ComposerAttachment[], right: ComposerAttachment[]) => boolean;
+  readonly sameAttachments: (left: readonly ComposerAttachment[], right: readonly ComposerAttachment[]) => boolean;
   readonly removeFailure: (failure: FailedSend) => void;
   readonly runChat: (prompt: string) => Promise<unknown>;
   /** Follow-ups that wait for the chat's run to end, in sending order. */
@@ -983,8 +982,10 @@ export function mountComposer(deps: ComposerDeps) {
     search.setAttribute("aria-controls", list.id + " " + preview.id);
     list.setAttribute("aria-controls", preview.id);
     const describe = (item: DraftState) => [item.text, ...contextFiles(item.context).map(file => file.name)].filter(Boolean).join("\n");
+    // Without a selection the value is empty, and Number("") would pick the first prompt.
+    const selectedItem = (): DraftState | undefined => list.value === "" ? undefined : items[Number(list.value)];
     function update() {
-      const item: DraftState | undefined = items[list.value as unknown as number];
+      const item = selectedItem();
       preview.textContent = item ? describe(item) : items.length ? "No matching prompts." : "No messages or stashes in this chat yet.";
     }
     function filter() {
@@ -1008,7 +1009,7 @@ export function mountComposer(deps: ComposerDeps) {
     list.ondblclick = () => $<HTMLFormElement>("dialog-form").requestSubmit();
     filter();
     modal("Prompt history", "Restore prompt", () => {
-      const item: DraftState | undefined = items[list.value as unknown as number];
+      const item = selectedItem();
       if (!item) throw new Error("Choose a prompt first.");
       if (composerKey() !== key) throw new Error("Chat changed. Reopen prompt history.");
       const current = snapshotPrompt();

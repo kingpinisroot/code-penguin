@@ -239,8 +239,7 @@ export function mountAppearance({ $, state, request, ui, onState = () => {} }: A
       else option.removeAttribute("aria-describedby");
     }
     picker.value = color;
-    // The input turns the number into its text.
-    if (!hsb.includes(source as HTMLInputElement)) hexToHsb(color).forEach((value, i) => { hsb[i].value = value as unknown as string; });
+    if (!hsb.includes(source as HTMLInputElement)) hexToHsb(color).forEach((value, i) => { hsb[i].value = String(value); });
     showError();
     const text = contrastRatio(colors.text, colors.canvas).toFixed(2);
     const action = contrastRatio(colors.ink, colors.accent).toFixed(2);

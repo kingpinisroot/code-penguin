@@ -6,6 +6,10 @@ import type { desktopModelName, formatModelName } from "../llm/model-names.js";
 import type { ProviderStatus } from "../llm/provider.js";
 import type { RuntimeSelection } from "../runtime/agent.js";
 import type { StreamingRedactorUpdate } from "../sessions/streaming-redactor.js";
+import type { PanelActivity } from "./activity-panel.js";
+import type { HelperAgent } from "./chat-activity.js";
+import type { GuidanceQueue } from "./chat-guidance.js";
+import type { ChatTurn, ConversationTurns } from "./chat-turns.js";
 import type {
   ApiError, ApprovalRequest, ArtifactRecord, ChatSettings, ComposerAttachment, ContextDraft, ContextToken, DraftState, HttpMethod, InboxItem,
   LiveModel, MemoryDraftRecord, ModelSelection, PendingHandoff, PermissionPreset, ProviderProfile, ReadEventsFn, ReasoningMode, RendererDeps,
@@ -37,7 +41,7 @@ interface RetryNotice {
 }
 
 /** Why a run ended early. Sessions and `result` events state only the stop reason, so the counters can be missing. */
-interface CockpitLimit {
+export interface CockpitLimit {
   kind: "turns" | "output" | "context";
   source: "application" | "provider";
   continuable: boolean;
@@ -54,56 +58,17 @@ interface PausedRun {
 
 type RunOutcome = NonNullable<EndedRun["outcome"]>;
 
-/** A subagent of a live or reattached run. While `status` is "running", `state` tells what it does. */
-interface HelperAgent {
-  id: string;
-  name: string;
-  status: ToolDisplayStatus;
-  state?: SubagentState;
-  activity?: string | null;
-  lastActivityAt?: number;
-  canStop?: boolean;
-  turnId?: string;
-  parentToolCallId?: string;
-}
-
-/** Sources and subagents of one conversation (chat-activity.ts). */
-interface ActivityModel {
-  agents: Map<string, HelperAgent>;
+/** Sources and subagents of one conversation, kept current by the run stream (chat-activity.ts). */
+export interface ActivityModel extends PanelActivity {
   /** True when the event changed the activity. */
   receive(type: string, data: unknown, at?: number): boolean;
-}
-
-/** One turn of the transcript (chat-turns.ts). */
-interface ConversationTurn {
-  section: HTMLElement;
-}
-
-interface ConversationTurns {
-  begin(id?: string, cause?: string): ConversationTurn;
-  resolve(id?: string): ConversationTurn;
-  model(turn: ConversationTurn | undefined, label: string): void;
-  assistant(turn: ConversationTurn, runtime?: RuntimeId, label?: string): HTMLElement;
-  divider(node: HTMLElement): void;
-}
-
-type GuidanceMode = RunSummary["steering"];
-
-/** The part of a guidance queue (chat-guidance.ts) that belongs to one run. */
-interface RunGuidance {
-  readonly mode: GuidanceMode | undefined;
-  start(id: string, mode: GuidanceMode): void;
-  bind(sessionId: string | null | undefined): void;
-  event(data: GuidanceUpdate | RunSummary["guidance"]["items"][number]): void;
-  delivered(id: string): void;
-  end(stopped?: boolean): void;
 }
 
 /** A tool call in the transcript (chat-renderer.ts). The cockpit adds the turn, the call and whether it ended. */
 interface ToolRow {
   row: HTMLDetailsElement;
-  turn?: ConversationTurn;
-  call?: ToolCallRef;
+  turn?: ChatTurn;
+  call?: Partial<ToolCallRef>;
   finished?: boolean;
   describe(args?: Record<string, unknown>): void;
   set(text: string, content?: unknown, failed?: boolean): void;
@@ -119,7 +84,7 @@ interface ToolCallRef {
 }
 
 interface ApprovalEntry {
-  panel: HTMLElement;
+  panel: HTMLFormElement;
   tool?: ToolRow;
   helper?: boolean;
 }
@@ -131,11 +96,11 @@ interface RunOptions {
 }
 
 /** The shared view with the fields only the run cockpit and the transcript use. */
-interface CockpitView extends RunView {
+export interface CockpitView extends RunView {
   approvals: Map<string, ApprovalEntry>;
   activity: ActivityModel;
   turns: ConversationTurns;
-  guidance: RunGuidance;
+  guidance: GuidanceQueue;
   options?: RunOptions;
   info?: string;
   error?: string;
@@ -170,7 +135,7 @@ interface CockpitView extends RunView {
 }
 
 /** What remains visible of a run after its view was replaced. */
-type RunOutcomeRecord = Pick<CockpitView, "paused" | "loopGuard" | "limit" | "error" | "info"> & {
+export type RunOutcomeRecord = Pick<CockpitView, "paused" | "loopGuard" | "limit" | "error" | "info"> & {
   status: string | null;
   timing: string | null;
 };
@@ -189,7 +154,7 @@ interface StartedEvent {
   canPause?: boolean;
   command?: { name: string };
   handoff?: { from: RuntimeId; to: RuntimeId } | null;
-  guidance?: { mode: GuidanceMode };
+  guidance?: { mode: RunSummary["steering"] };
   browser?: { available: boolean; reason: string | null };
 }
 
@@ -234,11 +199,12 @@ interface RuntimeActivityEvent extends TurnRef {
   display?: ToolDisplay;
 }
 
-/** A committed or previewed message. A preview has no ID and no event index. */
-type MessageEvent = Omit<TimelineMessage, "id" | "eventIndex"> & Partial<Pick<TimelineMessage, "id" | "eventIndex">> & {
-  responseId?: string;
-  name?: string;
-};
+type StreamedMessage = TimelineMessage & { responseId?: string; name?: string };
+type UserMessageEvent = StreamedMessage & { role: "user" };
+/** A committed or previewed message. Only answers and tool results are previewed; a preview has no ID and no event index. */
+type MessageEvent = (StreamedMessage & { role: "system" }) | UserMessageEvent |
+  Omit<StreamedMessage, "id" | "eventIndex" | "role"> & Partial<Pick<TimelineMessage, "id" | "eventIndex">> & { role: "assistant" | "tool" };
+type ActivitiesEvent = MessageEvent & Required<Pick<TimelineMessage, "activities">>;
 
 type AgentEvent = Omit<RunAgentState, "at" | "session" | "events" | "done">;
 
@@ -341,7 +307,7 @@ interface AttachedSkill {
 }
 
 /** A message that could not be delivered, kept in the transcript for a retry. */
-interface FailedSend {
+export interface FailedSend {
   /** Composer key of the draft it belongs to. */
   key: string;
   id: string;
@@ -377,7 +343,7 @@ type RunSelection = RuntimeSelection & { provider?: string };
 
 /** The part of the assistant's answer that streams before its message is committed. */
 interface PendingResponse {
-  turn: ConversationTurn;
+  turn: ChatTurn;
   node: HTMLElement;
   stage: HTMLElement;
   details: HTMLDetailsElement | null;
@@ -555,7 +521,7 @@ interface RunCockpitDeps extends SharedDeps {
   readonly modelIdentity: (item: { responseModel?: unknown } | null, fallback?: unknown) => string;
   readonly activityStatus: (display: ToolDisplay) => ToolDisplayStatus;
   readonly pluginUses: WeakMap<HTMLElement, PluginUse>;
-  readonly includePlugin: (turn: ConversationTurn, use: PluginUse, anchor: Element | null) => void;
+  readonly includePlugin: (turn: ChatTurn, use: PluginUse, anchor: Element | null) => void;
   readonly finishTool: (tool: ToolRow, content: unknown, changes: ChangeArtifact | undefined, display: ToolDisplay | undefined) => void;
   readonly activity: (title: string, text: string) => HTMLElement;
   readonly followingChat: (scroll: HTMLElement) => boolean;
@@ -563,13 +529,13 @@ interface RunCockpitDeps extends SharedDeps {
   readonly responseNode: (eventIndex: number) => HTMLElement | null;
   readonly reasoningBlock: (text: string, options?: { interrupted?: boolean; streaming?: boolean }) => HTMLDetailsElement;
   readonly appendUser: (
-    turns: ConversationTurns, item: MessageEvent, session: SessionDetail | null | undefined, activity: ActivityModel) => void;
+    turns: ConversationTurns, item: UserMessageEvent, session: SessionDetail | null | undefined, activity: ActivityModel) => void;
   readonly turnRail: { sync(): void };
   readonly reasoningState: (details: HTMLDetailsElement | null | undefined) => ReasoningDisclosure | null | undefined;
   readonly restoreReasoning: (
     details: HTMLDetailsElement | null | undefined, state: ReasoningDisclosure | null | undefined) => void;
   readonly runtimeActivity: (item: MessageEvent, activity: ActivityModel) => HTMLElement;
-  readonly appendSavedActivities: (item: MessageEvent, block: HTMLElement, turn: ConversationTurn, activity: ActivityModel) => void;
+  readonly appendSavedActivities: (item: ActivitiesEvent, block: HTMLElement, turn: ChatTurn, activity: ActivityModel) => void;
   readonly activityKey: (item: MessageEvent) => string;
   readonly storageNotice: (item: MessageEvent) => HTMLElement | null;
   readonly placeResponse: (block: HTMLElement, node: HTMLElement | null, pending?: PendingResponse) => void;
@@ -601,7 +567,7 @@ interface RunCockpitDeps extends SharedDeps {
   readonly refreshInbox: () => Promise<void>;
   readonly removeInboxItem: (id: string) => void;
   readonly approve: (
-    data: ApprovalRequest, view: CockpitView, expired: (id: string, allow?: boolean | null) => void) => HTMLElement;
+    data: ApprovalRequest, view: CockpitView, expired: (id: string, allow?: boolean | null) => void) => HTMLFormElement;
   readonly setSecretVisibility: (field: Element, visible: boolean) => void;
   readonly pollError: (key: string, message: string) => void;
   readonly clearPollError: (key: string) => void;
@@ -612,6 +578,8 @@ interface RunCockpitDeps extends SharedDeps {
   readonly onboardingUi: { pending: boolean };
   readonly syncOnboarding: () => Promise<void>;
 }
+
+const hasActivities = (item: MessageEvent): item is ActivitiesEvent => Boolean(item.activities?.length);
 
 export function mountRunCockpit(deps: RunCockpitDeps) {
   const {
@@ -834,7 +802,7 @@ export function mountRunCockpit(deps: RunCockpitDeps) {
     deps.workbench.activity.tick();
     for (const timer of document.querySelectorAll<HTMLElement>(".approval-countdown")) {
       const seconds = Math.max(0, Math.ceil((Number(timer.dataset.expiresAt) - now) / 1000));
-      timer.style.setProperty("--time-left", Math.min(1, seconds * 1000 / Number(timer.dataset.duration)) as unknown as string);
+      timer.style.setProperty("--time-left", String(Math.min(1, seconds * 1000 / Number(timer.dataset.duration))));
       if (seconds) {
         timer.textContent = "Auto-deny in " + Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
       } else if (timer.textContent !== "Expired") {
@@ -1646,7 +1614,7 @@ export function mountRunCockpit(deps: RunCockpitDeps) {
       change();
       if (follow) scroll.scrollTop = scroll.scrollHeight;
     }
-    const responseBlock = (turn: ConversationTurn) => preview ?? turns.assistant(turn, runtime);
+    const responseBlock = (turn: ChatTurn) => preview ?? turns.assistant(turn, runtime);
     function append(item: HTMLElement | null, turn = turns.resolve()) {
       keepFollowing(() => {
         if (!item) return;
@@ -1793,7 +1761,7 @@ export function mountRunCockpit(deps: RunCockpitDeps) {
         renderTimer = 0;
       }
     }
-    function getTool(call: ToolCallRef, turn: ConversationTurn, start = false) {
+    function getTool(call: ToolCallRef, turn: ChatTurn, start = false) {
       let tool = toolCalls.get(call.id);
       if (!tool || tool.turn !== turn || (start && tool.finished)) {
         tool = deps.toolActivity(call, view.activity);
@@ -2081,7 +2049,7 @@ export function mountRunCockpit(deps: RunCockpitDeps) {
           } else if (data.role === "tool") {
             const turn = turns.resolve(data.turnId);
             if (info.session === "vendor") {
-              if (!runtimeRows.length && data.activities?.length) deps.appendSavedActivities(data, preview ?? turns.assistant(turn, runtime), turn, view.activity);
+              if (!runtimeRows.length && hasActivities(data)) deps.appendSavedActivities(data, preview ?? turns.assistant(turn, runtime), turn, view.activity);
               else if (data.display || !runtimeRows.length) append(deps.runtimeActivity(data, view.activity), turn);
               else if (data.id) {
                 for (const row of runtimeRows.splice(0)) row.dataset.activityKey = deps.activityKey(data);

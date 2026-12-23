@@ -265,7 +265,7 @@ export function quickOpen({ $, el, request, choose, currentProject }: QuickOpenD
       return true;
     }
     async function load(path: string) {
-      const params = new URLSearchParams({ projectId, path, depth: 4 } as unknown as Record<string, string>);
+      const params = new URLSearchParams({ projectId: projectId!, path, depth: "4" });
       try {
         const data = await request(`/api/workspace/tree?${params}`, "GET", undefined, false, signal);
         if (signal.aborted || !dialog.open) return;

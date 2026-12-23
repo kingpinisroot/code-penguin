@@ -141,7 +141,7 @@ export interface RunInfo {
 /** A queued guidance message, as the server reports it. */
 export interface GuidanceView {
   id: string;
-  status: "queued" | "delivering";
+  status: "queued";
   priority: "queue" | "steer";
   text: string;
   submittedAt: number;

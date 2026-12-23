@@ -31,7 +31,7 @@ export interface ConversationTurns {
   reset(retained?: readonly Pick<SealedTurn, "turn">[]): void;
   begin(id?: string, cause?: string): ChatTurn;
   resolve(id?: string): ChatTurn;
-  user(item: { id?: string; turnId?: string }, node?: Node): void;
+  user(item: { id?: string; turnId?: string }, node?: Node | null): void;
   model(turn: ChatTurn | undefined, label?: string): void;
   assistant(turn: ChatTurn, runtime?: string, label?: string): HTMLElement;
   divider(node: Node): void;
@@ -84,7 +84,7 @@ export function conversationTurns(root: HTMLElement, el: ElFn,
   function resolve(id?: string): ChatTurn {
     return id ? turns.get(id) ?? begin(id) : current ?? begin();
   }
-  function user(item: { id?: string; turnId?: string }, node?: Node) {
+  function user(item: { id?: string; turnId?: string }, node?: Node | null) {
     const turn = item.turnId ? resolve(item.turnId) : begin(item.id);
     current = turn;
     if (node) turn.section.prepend(node);

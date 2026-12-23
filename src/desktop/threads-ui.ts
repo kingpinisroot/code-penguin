@@ -180,8 +180,8 @@ export function mountThreads(ui: ThreadsDeps) {
       if (!visible(root)) return;
       controller = new AbortController();
       const { signal } = controller;
-      const params = new URLSearchParams({ projectId, limit: 20, archived: (archive.lastElementChild as HTMLSelectElement).value,
-        sort: (order.lastElementChild as HTMLSelectElement).value, q: input.value.trim() } as unknown as Record<string, string>);
+      const params = new URLSearchParams({ projectId: projectId!, limit: "20", archived: (archive.lastElementChild as HTMLSelectElement).value,
+        sort: (order.lastElementChild as HTMLSelectElement).value, q: input.value.trim() });
       for (const filter of [pinned, unread]) {
         const control = filter.lastElementChild as HTMLInputElement;
         if (control.checked) params.set(control.name, "true");

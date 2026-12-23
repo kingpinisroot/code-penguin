@@ -15,7 +15,7 @@ export interface HelperAgent extends Partial<Omit<SubagentDisplay, "id" | "statu
   status: string;
   /** The phase while `status` is "running". */
   state?: string;
-  activity?: string;
+  activity?: string | null;
   lastActivityAt?: number;
   turnId?: string;
   parentToolCallId?: string;
@@ -315,7 +315,7 @@ function closeActivity(group: HTMLElement) {
   }
   if (group.dataset.startedAt !== undefined &&
       !group.querySelector('.tool-status:is([data-lifecycle="pending"], [data-lifecycle="running"])')) {
-    group.dataset.elapsedMs = elapsedTime(group) as unknown as string;
+    group.dataset.elapsedMs = String(elapsedTime(group));
     group.dataset.measured = "";
     delete group.dataset.startedAt;
   }
@@ -324,7 +324,7 @@ function closeActivity(group: HTMLElement) {
 
 // Saved messages only carry the time they were committed.
 export function addActivityTime(group: HTMLElement, ms: number | undefined) {
-  if (Number.isFinite(ms) && ms! >= 0) group.dataset.elapsedMs = (Number(group.dataset.elapsedMs ?? 0) + ms!) as unknown as string;
+  if (Number.isFinite(ms) && ms! >= 0) group.dataset.elapsedMs = String(Number(group.dataset.elapsedMs ?? 0) + ms!);
   else group.dataset.untimed = "";
   renderActivity(group);
 }
@@ -436,8 +436,8 @@ export function activityDisclosures(root: ParentNode) {
       const { lifecycle } = node.dataset;
       const active = elapsed && previous.spent !== undefined && ["pending", "running"].includes(lifecycle!);
       // A rebuilt row of an active call would count from zero again.
-      if (active && lifecycle === "running") elapsed.dataset.startedAt = (previous.at - previous.spent!) as unknown as string;
-      else if (active) elapsed.dataset.elapsedMs = previous.spent as unknown as string;
+      if (active && lifecycle === "running") elapsed.dataset.startedAt = String(previous.at - previous.spent!);
+      else if (active) elapsed.dataset.elapsedMs = String(previous.spent);
       if (elapsed && (active || !elapsed.textContent)) elapsed.textContent = previous.elapsed as string;
       if (previous.focused) (node.firstElementChild as HTMLElement).focus({ preventScroll: true });
     }

@@ -1,15 +1,25 @@
 // The chat transcript: messages, tool rows, response variants and the follow-up queue.
-// Interfaces below describe only what this module uses of its (still untyped) dependencies.
+// Interfaces below describe only what this module uses of its dependencies. Contracts with
+// the run cockpit, activity rows, turns and queue come from the modules that own them.
+import type { HLJSApi } from "highlight.js";
 import type { marked as Marked } from "marked";
+import type { ChangeArtifact } from "../core/changes.js";
 import type { BackgroundMarker } from "../core/guidance.js";
-import type { SubagentDisplay, ToolDisplay, ToolDisplayOutput, ToolDisplayStatus } from "../core/tool-display.js";
-import type { CheckpointRestoreRecord, SessionEvent } from "../sessions/index.js";
+import type { ToolDisplay, ToolDisplayOutput, ToolDisplayStatus } from "../core/tool-display.js";
+import type { SessionEvent } from "../sessions/index.js";
 import type { responseVariants as ResponseVariants } from "../sessions/variants.js";
 import type { SourceReference } from "../sources.js";
+import type { TurnRecord } from "./activity-panel.js";
 import type { ApiRequest } from "./api-client.js";
 import type { ChatCommand } from "./chat.js";
-import type { ButtonFn, ChoiceOption, ElFn, FieldFn, IconFn, ModalFn, NoticeFn } from "./renderer-types.js";
-import type { SubagentState } from "./run-subagents.js";
+import type { HelperAgent } from "./chat-activity.js";
+import type { GuidanceCard as QueuedCard, guidanceQueue, GuidanceQueue } from "./chat-guidance.js";
+import type { createChatMarkdown } from "./chat-markdown.js";
+import type { ChatTurn, ConversationTurns } from "./chat-turns.js";
+import type {
+  ButtonFn, ChoiceOption, ContextDraft, DraftState, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, PermissionPreset, ProjectRecord,
+} from "./renderer-types.js";
+import type { ActivityModel as ConversationActivity, CockpitLimit, CockpitView, RunOutcomeRecord } from "./run-cockpit-ui.js";
 
 /** Controls whose element type matters here. Any other ID yields a plain element. */
 interface ControlIds {
@@ -73,7 +83,8 @@ interface TimelineItem {
   runtimeHandoff?: boolean;
   runtimeInterrupted?: boolean;
   reasoning?: string;
-  responseModel?: string | ResponseModel;
+  /** Older transcripts vary, so `modelIdentity` narrows it. */
+  responseModel?: unknown;
   actions?: TimelineAction[];
   variants?: VariantState;
   command?: { name: string; skillId?: string };
@@ -85,10 +96,12 @@ interface TimelineItem {
   name?: string;
   display?: ToolDisplay;
   activities?: SavedActivity[];
-  changes?: unknown;
+  changes?: ChangeArtifact;
 }
+/** A message of the run stream. A preview has no ID and no event index. */
+type StreamedItem = Omit<TimelineItem, "id" | "eventIndex"> & Partial<Pick<TimelineItem, "id" | "eventIndex">>;
 type VariantItem = TimelineItem & { variants: VariantState };
-type SavedActivitiesItem = TimelineItem & { activities: SavedActivity[] };
+type SavedActivitiesItem = StreamedItem & { activities: SavedActivity[] };
 
 interface ModelChoice { model?: string; effort?: string }
 interface DividerSettings {
@@ -104,7 +117,7 @@ interface ChatSession {
   events: ChatEvent[];
   timeline?: TimelineItem[];
   activity?: SavedConversationActivity;
-  runtimeSegments: Array<{ startEventIndex: number; label: string; settings: DividerSettings }>;
+  runtimeSegments?: Array<{ startEventIndex: number; label: string; settings: DividerSettings }>;
 }
 
 interface PluginSummary {
@@ -126,44 +139,21 @@ interface RendererState {
   view: string;
   busy: boolean;
   steer: boolean;
-  picking?: unknown;
+  picking: boolean;
   operation?: unknown;
   run?: string | null;
   liveModel?: ResponseModel | null;
   tracking: number;
+  drafts: Map<string, string>;
+  contextDrafts: Map<string, ContextDraft>;
 }
 
 // Activity
-
-interface HelperEntry {
-  kind: "task" | "assistant" | "tool";
-  text?: string;
-  name?: string;
-  display?: ToolDisplay;
-}
-
-/** A helper from the live stream or a saved row. `state` refines the status "running". */
-interface HelperAgent extends Omit<SubagentDisplay, "id"> {
-  id: string;
-  state?: SubagentState;
-  activity?: string;
-  startedAt?: string | number;
-  finishedAt?: string;
-  canStop?: boolean;
-  entries?: HelperEntry[];
-}
 
 interface ActivityLink { id?: string; title?: string; host?: string; url: string }
 interface SavedConversationActivity {
   sources?: ActivityLink[];
   subagents?: Array<Pick<HelperAgent, "id" | "name" | "status">>;
-}
-
-interface ConversationActivity {
-  sources: Map<string, ActivityLink>;
-  agents: Map<string, HelperAgent>;
-  turns?: TurnReview[];
-  restores?: CheckpointRestoreRecord[];
 }
 
 type ToolStream = string | ToolDisplayOutput;
@@ -214,23 +204,13 @@ interface PluginUse {
 
 // Transcript
 
-interface Turn {
-  section: HTMLElement;
-  block?: HTMLElement;
-  header?: HTMLElement;
-  label?: string;
+interface Turn extends ChatTurn {
   plugins?: Map<string, PluginUse>;
   pluginList?: HTMLDetailsElement;
 }
 
-interface TurnReview {
-  start?: number;
-  end?: number;
-  eventIndex?: number;
-  prompt?: string;
-  section?: HTMLElement;
-  changes: unknown[];
-}
+/** The section is set with the first answer, so a turn without one stays out of the activity panel. */
+type TurnReview = Omit<TurnRecord, "section"> & Partial<Pick<TurnRecord, "section">>;
 
 /** A finished turn that a later render can keep as it is. */
 interface SealedTurn {
@@ -240,15 +220,6 @@ interface SealedTurn {
   entries: TimelineItem[];
   end: number;
   models: Array<string | undefined>;
-}
-
-type UserItem = Pick<TimelineItem, "id" | "turnId">;
-interface ConversationTurns {
-  reset(retained?: readonly SealedTurn[]): void;
-  resolve(id?: string): Turn;
-  user(item: UserItem, node: Node | null): void;
-  assistant(turn: Turn, runtime?: string, label?: string): HTMLElement;
-  divider(node: Node): void;
 }
 
 interface MessageBody { key: string; text: string; nodes: Element[] }
@@ -266,85 +237,22 @@ interface VariantUndo { sessionId: string | undefined; eventIndex: number; varia
 
 // Composer and queue
 
-interface PromptDraft { text: string; context?: unknown[] }
+interface PromptDraft { text: string; context?: object[] }
 interface QueueControls { controls: HTMLElement; up: HTMLButtonElement; down: HTMLButtonElement; send: HTMLButtonElement }
-interface GuidanceCard {
-  id: string;
-  node: HTMLElement;
+/** A card of the tray. Queued follow-ups always have an action, and can be reordered. */
+interface GuidanceCard extends QueuedCard {
   action: HTMLButtonElement;
-  text: string;
-  session?: string;
-  status?: string;
-  draft?: PromptDraft;
-  afterRun?: boolean;
+  draft?: DraftState;
   starting?: boolean;
   order?: number;
   queue?: QueueControls;
 }
 type GuidanceCards = Map<string, GuidanceCard>;
 
-interface GuidanceQueue {
-  show(): void;
-  reconcile(timeline?: readonly TimelineItem[]): void;
-}
-type GuidanceDeps = Pick<ChatRendererDeps, "$" | "el" | "button" | "state" | "request" | "syncDraft" | "snapshotPrompt" |
-  "restorePrompt" | "contextFiles" | "discardUnusedPastes"> & {
-    cards: GuidanceCards;
-    notice: NoticeFn;
-    announce(text: string): void;
-  };
-
-/** How a run ended when it did not simply finish. Shown by the run note. */
-interface RunLimits {
-  limit?: object | null;
-  paused?: { turns?: number; skippedToolCalls: number } | null;
-  loopGuard?: boolean;
-  error?: string;
-  info?: string;
-}
-interface RunOutcome extends RunLimits { status: string; timing: string }
-
-interface ConversationView extends RunLimits {
-  messages: HTMLElement;
-  status: HTMLElement;
-  timing: HTMLElement;
-  approval: HTMLElement;
-  activity: ConversationActivity;
-  approvals: Map<string, unknown>;
-  turns: ConversationTurns;
-  guidance: GuidanceQueue;
-  steer: boolean;
+/** The shared view with what only the transcript keeps on it. */
+interface ConversationView extends CockpitView {
   sealed?: SealedTurn[];
-  sessionId?: string;
-  pendingApprovals?: number;
-  running?: boolean;
-  finished?: boolean;
-  completed?: boolean;
-  restored?: boolean;
-  stopping?: boolean;
-  preview?: HTMLElement | null;
-  id?: string | null;
-  options?: { provider?: string; model?: string };
-  liveModel?: ResponseModel | null;
 }
-
-// Markdown
-
-interface ChatMarkdown {
-  rawCardIndexes(root: Element): number[];
-  restoreRawCards(root: Element, indexes?: readonly number[]): void;
-  renderChatContent(container: Element, text: string, assistant: boolean, streaming?: boolean, messageKey?: string | null): void;
-  markdown(text: string): HTMLElement;
-  codeLines(text: string, language?: string, kind?: string): HTMLElement;
-  codeLabel(language?: string): HTMLElement;
-  codeWindow(raw: string, info?: string, streaming?: boolean, output?: Element): HTMLElement;
-  standaloneCode(tokens: ReturnType<typeof Marked.lexer>): HTMLElement;
-}
-type ChatMarkdownDeps = Pick<ChatRendererDeps, "$" | "el" | "button" | "icon" | "state" | "hljs" | "notice" | "modal" |
-  "activeProject" | "activePermissionPreset" | "composerKey" | "safeFenceFor" | "syncDraft" | "focusComposer" |
-  "openCodeComposer" | "insertCodeBlock" | "workbench" | "codeComposer"> & {
-    copyIcon(source: () => string, label: string): HTMLButtonElement;
-  };
 
 type Keyed<T> = [key: string | undefined, value: T];
 type WorkerState = [label: string, icon: string];
@@ -367,11 +275,8 @@ export interface ChatRendererDeps {
   prependPluginIcon(parent: Element, url: string, cls: string): void;
 
   marked: Pick<typeof Marked, "lexer">;
-  hljs: {
-    getLanguage(name: string): unknown;
-    highlight(code: string, options: { language: string; ignoreIllegals?: boolean }): { value: string };
-  };
-  createChatMarkdown(deps: ChatMarkdownDeps): ChatMarkdown;
+  hljs: HLJSApi;
+  createChatMarkdown: typeof createChatMarkdown;
   codeOnly(tokens: ReturnType<typeof Marked.lexer>): boolean;
   displayText(value: unknown): string;
 
@@ -405,7 +310,7 @@ export interface ChatRendererDeps {
   testSummary(output: string): { passed: number; failed: number; skipped?: number; durationMs?: number } | undefined;
   toolLifecycle(state: string): string;
   responseVariants: typeof ResponseVariants;
-  guidanceQueue(deps: GuidanceDeps): GuidanceQueue;
+  guidanceQueue: typeof guidanceQueue;
 
   formatModelName(name: string): string;
   latestModel(events: readonly ChatEvent[]): ResponseModel | null;
@@ -413,24 +318,24 @@ export interface ChatRendererDeps {
   modelOptions(provider: string): ChoiceOption[];
   renderModel(): void;
   chatFind: { close(): void };
-  activeProject(): { id: string } | undefined;
+  activeProject(): ProjectRecord | undefined;
   runtimeNames: Record<string, string>;
   activeRuntime(): string;
   runtimeInfo(): { features: { regenerate?: boolean; commands?: boolean } } | undefined;
   segmentStart(): number;
   runtimeLogo(runtime?: string): SVGSVGElement;
-  modelFamilyLogo(model: string | undefined, name: string, fallback: string): string;
+  modelFamilyLogo(model: string | undefined, name: string | undefined, fallback: string): string;
   syncControls(): void;
   syncDraft(): void;
 
-  outcomes: Map<string | undefined, RunOutcome>;
+  outcomes: Map<string | undefined, RunOutcomeRecord>;
   autoDrafts: Map<string | undefined, string>;
   guidanceCards: GuidanceCards;
   runFor(sessionId?: string): ConversationView | undefined;
   renderHelperStrip(helpers: readonly HelperAgent[]): void;
   stopHelper(id?: string): Promise<void>;
   restoredStatus(view: ConversationView): void;
-  resultLimit(result: ChatEvent, runtime: string): object | null;
+  resultLimit(result: ChatEvent, runtime: string): CockpitLimit | null;
   runCommand(text: string): void;
   renderRunNote(): void;
   renderBranchOrigin(): void;
@@ -446,7 +351,7 @@ export interface ChatRendererDeps {
   restorePrompt(draft: PromptDraft, focus?: boolean): void;
   focusComposer(options?: FocusOptions): void;
   attachmentItem(file: SourceReference, context: { session?: string }): HTMLElement;
-  activePermissionPreset(): string;
+  activePermissionPreset(): PermissionPreset;
   openCodeComposer(options?: { start?: number; end?: number; initialCode?: string; lang?: string }): void;
   safeFenceFor(code: string): string;
   insertCodeBlock(): void;
@@ -466,6 +371,7 @@ export interface ChatRendererDeps {
   readonly codeComposer: { open: boolean };
   readonly threads: { manage(id: string | undefined, action: string, eventIndex?: number): void };
   readonly workbench: {
+    openFile(path: string): unknown;
     activity: {
       openAgent(id?: string): boolean;
       sync(sessionId: string | undefined, activity: ConversationActivity): void;
@@ -605,7 +511,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
       row.dataset.lifecycle = toolLifecycle(phase);
       const logo = modelFamilyLogo(agent.model, agent.name, agent.runtime || "penguin");
       if ((heading.firstElementChild as SVGElement).dataset.runtimeId !== logo) heading.firstElementChild!.replaceWith(runtimeLogo(logo));
-      if (title.textContent !== agent.name) title.textContent = title.title = agent.name;
+      if (title.textContent !== agent.name) title.textContent = title.title = agent.name!;
       const model = [agent.model || agent.runtimeLabel || agent.runtime, agent.effort].filter(Boolean).join(" · ");
       if (target.textContent !== model) target.textContent = target.title = model;
       background.hidden = !agent.background;
@@ -615,13 +521,13 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
       stop.hidden = !live || !agent.canStop;
       stop.disabled = phase === "stopping";
       const latest = agent.entries?.at(-1);
-      const progress = agent.activity === "writing" ? latest?.text?.slice(-500)
+      const progress = agent.activity === "writing" ? latest?.kind === "tool" ? undefined : latest?.text?.slice(-500)
         : latest?.kind === "tool" && agent.activity === latest.name ? latest.display!.summary : undefined;
       preview.textContent = (live ? progress || (agent.activity !== "starting" && agent.activity) || agent.task || label
         : agent.error || agent.summary || agent.task || label).replace(/\s+/g, " ").trim();
       const start = typeof agent.startedAt === "number" ? agent.startedAt : Date.parse(agent.startedAt!);
       if (live) elapsed.dataset.startedAt = String(Number.isFinite(start) ? start - deps.clockOffset : elapsed.dataset.startedAt ?? Date.now());
-      const duration = agent.durationMs ?? elapsedTime(elapsed) ?? (Date.parse(agent.finishedAt!) - start);
+      const duration = agent.durationMs ?? elapsedTime(elapsed) ?? (Date.parse(String(agent.finishedAt)) - start);
       elapsed.textContent = formatDuration(Math.max(0, duration)) || elapsed.textContent;
       if (!live) delete elapsed.dataset.startedAt;
       if (!live || !output.childElementCount) output.replaceChildren(helperDetail(el, agent, formatDuration));
@@ -842,10 +748,10 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
     return heading;
   }
 
-  function modelIdentity(item?: Pick<TimelineItem, "responseModel">, fallback?: string | ResponseModel | null) {
+  function modelIdentity(item?: Pick<TimelineItem, "responseModel"> | null, fallback?: unknown) {
     const raw = item?.responseModel ?? fallback;
     if (!raw) return "";
-    return typeof raw === "string" ? raw : displayResponseIdentity(raw);
+    return typeof raw === "string" ? raw : displayResponseIdentity(raw as ResponseModel);
   }
 
   // A command or a started tool is evidence of use. Mentions, availability and
@@ -1271,7 +1177,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
     return JSON.stringify([item.id, item.timestamp]);
   }
 
-  function runtimeActivity(item: TimelineItem, activity?: ConversationActivity) {
+  function runtimeActivity(item: StreamedItem, activity?: ConversationActivity) {
     const tool = toolActivity({ id: item.id, name: runtimeNames[item.runtime ?? activeRuntime()] + " activity" }, activity);
     if (!item.display) tool.row.dataset.recorded = "";
     if (item.display) tool.update(item.display, item.content);
@@ -1471,7 +1377,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
     return view;
   }
 
-  function queuedFor(session?: string) {
+  function queuedFor(session?: string | null) {
     return [...guidanceCards.values()].filter(card => card.afterRun && card.session === session && card.status === "queued")
       .sort((left, right) => (left.order ?? Infinity) - (right.order ?? Infinity));
   }
@@ -1562,7 +1468,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
   // must never turn the transcript into a stream of screen-reader announcements.
   let announcementTimer: ReturnType<typeof setTimeout> | undefined;
   let lastAnnouncement = -Infinity;
-  function announceResponse(view: ConversationView, message: string, approval = false) {
+  function announceResponse(view: ConversationView, message: string | null, approval = false) {
     if (view !== deps.currentView || state.view !== "chat") return;
     clearTimeout(announcementTimer);
     const publish = () => {
@@ -1733,7 +1639,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
         for (const tool of openTools.values()) tool.set("Interrupted");
         openTools.clear();
         previousTimestamp = undefined;
-        const segment = state.session!.runtimeSegments.find(({ startEventIndex }) => startEventIndex === item.eventIndex)!;
+        const segment = state.session!.runtimeSegments!.find(({ startEventIndex }) => startEventIndex === item.eventIndex)!;
         deps.turns.divider(runtimeDivider(item, segment.label, segment.settings));
         continue;
       }
@@ -1830,7 +1736,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
     }
     const records = [...reviews.values()];
     if (deps.currentView.running && !deps.currentView.finished && !deps.currentView.completed && !stopped) records.pop();
-    deps.currentView.activity.turns = records.filter(record => record.section);
+    deps.currentView.activity.turns = records.filter((record): record is TurnRecord => Boolean(record.section));
     deps.currentView.activity.restores = state.session?.events?.flatMap(event => event.checkpointRestore ?? []);
     deps.workbench.activity.sync(state.session?.id, deps.currentView.activity);
     restoreActivity();

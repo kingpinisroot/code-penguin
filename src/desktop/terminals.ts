@@ -76,7 +76,7 @@ export class TerminalManager {
   private pty(): Promise<Spawn | undefined> {
     this.spawn ??= (this.options.loadPty ?? (async () => {
       try {
-        const module = await import("node-pty") as unknown as { spawn?: Spawn; default?: { spawn?: Spawn } };
+        const module: { spawn?: Spawn; default?: { spawn?: Spawn } } = await import("node-pty");
         return module.spawn ?? module.default?.spawn;
       } catch { return undefined; }
     }))();

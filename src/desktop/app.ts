@@ -476,8 +476,8 @@ async function wallpaper(method: HttpMethod, data?: object) {
     }
     $("wallpaper-options").hidden = !item;
     $("wallpaper-enabled").checked = Boolean(item?.enabled);
-    $("wallpaper-dim").value = (item?.dim ?? 0) as unknown as string;
-    $("wallpaper-blur").value = (item?.blur ?? 0) as unknown as string;
+    $("wallpaper-dim").value = String(item?.dim ?? 0);
+    $("wallpaper-blur").value = String(item?.blur ?? 0);
     previewWallpaper();
   } catch (error) {
     status.textContent = (error as Error).message;
@@ -613,7 +613,7 @@ function runtimeSettingsPath(probe = false) {
 function describeAgentSettings() {
   const autonomy = Number($("autonomy").value);
   const range = runtimeSettings?.autonomyRanges.find((range) => autonomy <= range.max);
-  $("autonomy-value").textContent = range ? `${autonomy} · ${range.label}` : autonomy as unknown as string;
+  $("autonomy-value").textContent = range ? `${autonomy} · ${range.label}` : String(autonomy);
   $("autonomy-description").textContent = range?.description ?? "";
   const mode = $("prompt-settings").elements.promptMode.value;
   $("custom-instructions").hidden = mode === "standard";
@@ -1092,9 +1092,9 @@ const {
   get sendAction() { return sendAction; },
   get runs() { return runs; },
   get guidanceCards() { return guidanceCards as ComposerDeps["guidanceCards"]; },
-  get failedSends() { return failedSends as unknown as ComposerDeps["failedSends"]; },
+  get failedSends() { return failedSends; },
   get sameAttachments() { return sameAttachments; },
-  get removeFailure() { return removeFailure as unknown as ComposerDeps["removeFailure"]; },
+  get removeFailure() { return removeFailure; },
   get runChat() { return runChat; },
   get queuedFor() { return queuedFor as ComposerDeps["queuedFor"]; },
   get currentView() { return currentView; },
@@ -1146,7 +1146,7 @@ const {
   get updateCommandHint() { return updateCommandHint; },
   get closeSlash() { return closeSlash; },
   get effort() { return effort; },
-  get threads() { return threads as unknown as SidebarDeps["threads"]; },
+  get threads() { return threads; },
   get workbench() { return workbench; },
 });
 
@@ -1255,7 +1255,7 @@ const {
   get renderChatContent() { return renderChatContent; },
   get restoreRawCards() { return restoreRawCards; },
   get rawCardIndexes() { return rawCardIndexes; },
-  get toolActivity() { return toolActivity as unknown as CockpitDeps["toolActivity"]; },
+  get toolActivity() { return toolActivity; },
   get modelIdentity() { return modelIdentity as CockpitDeps["modelIdentity"]; },
   get activityStatus() { return activityStatus; },
   get pluginUses() { return pluginUses as CockpitDeps["pluginUses"]; },
@@ -1266,23 +1266,23 @@ const {
   get setEmpty() { return setEmpty; },
   get responseNode() { return responseNode; },
   get reasoningBlock() { return reasoningBlock; },
-  get appendUser() { return appendUser as unknown as CockpitDeps["appendUser"]; },
+  get appendUser() { return appendUser; },
   get turnRail() { return turnRail; },
   get reasoningState() { return reasoningState as CockpitDeps["reasoningState"]; },
-  get runtimeActivity() { return runtimeActivity as unknown as CockpitDeps["runtimeActivity"]; },
+  get runtimeActivity() { return runtimeActivity; },
   get activityKey() { return activityKey as CockpitDeps["activityKey"]; },
   get storageNotice() { return storageNotice; },
   get placeResponse() { return placeResponse; },
   get restoreReasoning() { return restoreReasoning; },
   get recoveryNotice() { return recoveryNotice; },
   get transcript() { return transcript; },
-  get appendSavedActivities() { return appendSavedActivities as unknown as CockpitDeps["appendSavedActivities"]; },
+  get appendSavedActivities() { return appendSavedActivities; },
   get messageNode() { return messageNode as CockpitDeps["messageNode"]; },
   get queuedFor() { return queuedFor as CockpitDeps["queuedFor"]; },
-  get newConversationView() { return newConversationView as unknown as CockpitDeps["newConversationView"]; },
-  get restoreTerminalState() { return restoreTerminalState as unknown as CockpitDeps["restoreTerminalState"]; },
-  get runNotice() { return runNotice as unknown as CockpitDeps["runNotice"]; },
-  get announceResponse() { return announceResponse as unknown as CockpitDeps["announceResponse"]; },
+  get newConversationView() { return newConversationView; },
+  get restoreTerminalState() { return restoreTerminalState; },
+  get runNotice() { return runNotice; },
+  get announceResponse() { return announceResponse; },
   get refreshQueueRail() { return refreshQueueRail; },
   get renderMessages() { return renderMessages; },
   get mountConversation() { return mountConversation as CockpitDeps["mountConversation"]; },
@@ -1314,7 +1314,7 @@ const {
   get removeInboxItem() { return removeInboxItem; },
   get approve() { return approve as CockpitDeps["approve"]; },
   get threads() { return threads as CockpitDeps["threads"]; },
-  get workbench() { return workbench as unknown as CockpitDeps["workbench"]; },
+  get workbench() { return workbench; },
   get reloadSequences() { return reloadSequences; },
   get onboardingState() { return onboardingState; },
   get onboardingDetectedSet() { return onboardingDetectedSet; },
@@ -1339,19 +1339,19 @@ const {
   helperDetail: helperDetail as ChatDeps["helperDetail"], openActivity, placeDocument, presentTense, refreshActivity,
   responseDiff, sourceLink,
   startActivity, testSummary, toolLifecycle, responseVariants,
-  guidanceQueue: guidanceQueue as unknown as ChatDeps["guidanceQueue"], marked, hljs, displayText,
-  formatModelName, latestModel: latestModel as unknown as ChatDeps["latestModel"],
-  createChatMarkdown: createChatMarkdown as unknown as ChatDeps["createChatMarkdown"], codeOnly, prependPluginIcon, pretty,
+  guidanceQueue: guidanceQueue, marked, hljs, displayText,
+  formatModelName, latestModel: latestModel,
+  createChatMarkdown: createChatMarkdown, codeOnly, prependPluginIcon, pretty,
   chatFind, show,
   activeProject, runtimeNames, activeRuntime, runtimeInfo, segmentStart, runtimeLogo, modelFamilyLogo,
   describeDisabled, syncControls, syncDraft, outcomes: outcomes as ChatDeps["outcomes"], autoDrafts,
   guidanceCards: guidanceCards as ChatDeps["guidanceCards"], runFor: runFor as ChatDeps["runFor"],
   renderHelperStrip: renderHelperStrip as ChatDeps["renderHelperStrip"], stopHelper,
-  restoredStatus: restoredStatus as unknown as ChatDeps["restoredStatus"], resultLimit, runCommand, renderRunNote,
+  restoredStatus: restoredStatus, resultLimit, runCommand, renderRunNote,
   renderBranchOrigin, revertMessage, editMessage, modal, field, composerKey, contextFiles: contextFiles as ChatDeps["contextFiles"],
   snapshotPrompt, discardUnusedPastes, restorePrompt, focusComposer, attachmentItem,
   displayResponseIdentity, modelOptions, choices, renderModel, activePermissionPreset, runChat,
-  runFollowUp: runFollowUp as unknown as ChatDeps["runFollowUp"], openCodeComposer, safeFenceFor, insertCodeBlock, clearRecall, stashPrompt,
+  runFollowUp: runFollowUp, openCodeComposer, safeFenceFor, insertCodeBlock, clearRecall, stashPrompt,
   get transcriptDetail() { return transcriptDetail; },
   get currentView() { return currentView as ChatDeps["currentView"]; },
   set currentView(value) { currentView = value as LiveView; },
@@ -1360,7 +1360,7 @@ const {
   get guidance() { return guidance as ChatDeps["guidance"]; },
   set guidance(value) { guidance = value as LiveView["guidance"]; },
   get followUps() { return followUps; },
-  get helpersOf() { return helpersOf as unknown as ChatDeps["helpersOf"]; },
+  get helpersOf() { return helpersOf; },
   get clockOffset() { return clockOffset; },
   get viewInstalledPlugin() { return viewInstalledPlugin; },
   get failedSends() { return failedSends; },
@@ -2322,7 +2322,7 @@ const {
 }: ReturnType<typeof mountMcpProviders> = mountMcpProviders({
   $, el, button, icon, state: state as McpDeps["state"], request, notice, savedNotice, statePanel, modal, field,
   editorButton: editorButton as McpDeps["editorButton"],
-  mountModelAtelier: mountModelAtelier as unknown as McpDeps["mountModelAtelier"], settingsUi, selectSettings, selectedSection,
+  mountModelAtelier: mountModelAtelier, settingsUi, selectSettings, selectedSection,
   settingsBusy, describeDisabled, catalogUi,
   save, saveRunDefaults, reloadBoot, syncControls, profiles, modelPreference, desktopModelName, formatModelName,
   modelFamilyLogo, formatTokens, effortLabel, reasoningLevels,
@@ -2338,7 +2338,7 @@ const {
 
 const approvalsUi = mountApprovals({
   $, el, button, icon, state, request, notice, pretty, codeLines, formatModelName, runs: runs as ApprovalsDeps["runs"],
-  updateRunCount, updateTimers, restoredStatus: restoredStatus as unknown as ApprovalsDeps["restoredStatus"], renderSessions,
+  updateRunCount, updateTimers, restoredStatus: restoredStatus, renderSessions,
   runTitle, focusRun, closeSidebar, focusComposer,
   get currentView() { return currentView as ApprovalsDeps["currentView"]; },
   get runSummaries() { return runSummaries; },

@@ -222,13 +222,13 @@ interface SidebarDeps {
   readonly closeSlash: () => void;
   readonly effort: { drafts: Map<string, unknown> };
   readonly threads: {
-    /** `request` with readable errors for the threads API. */
-    api: RequestFn;
+    /** `request` with readable errors for the threads API. It always parses the response. */
+    api<T = unknown>(path: string, method?: HttpMethod, data?: object): Promise<T>;
     picker(): void;
     manage(id: string, action?: "fork" | "archive" | "delete"): void;
     usage(id: string): void;
-    markRead(id: string, unread?: boolean): Promise<void>;
-    shown(): Promise<void> | undefined;
+    markRead(id: string, unread?: boolean): Promise<unknown>;
+    shown(): Promise<unknown> | undefined;
   };
   readonly workbench: {
     /** False when the user keeps an unsaved file open. */
@@ -655,7 +655,7 @@ export function mountSidebar(deps: SidebarDeps) {
     const generation = ++sidebarRequest;
     const id = activeProject()?.id;
     const { query, pinned, unread, archived } = chatFilters();
-    const params = new URLSearchParams({ limit: 100, projectId: id } as unknown as Record<string, string>);
+    const params = new URLSearchParams({ limit: "100", projectId: String(id) });
     const all = "/api/threads?" + params;
     if (query) params.set("query", query);
     if (pinned) params.set("pinned", "true");

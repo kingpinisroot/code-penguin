@@ -6,12 +6,10 @@ import { matchesKey } from "./commands.js";
 import type { ApiError, RendererDeps, TerminalInfo } from "./renderer-types.js";
 import type { TerminalEvent } from "./terminals.js";
 
-/** The private part of xterm 6.0.0 that openTerminal() adapts. */
-interface TerminalInternals {
-  _core?: { _renderService?: { _renderer?: { value?: { _rowFactory?: {
-    _addStyle?: (cell: HTMLElement, declaration: string) => void;
-  } } } } };
-}
+/** The private `_core` of xterm 6.0.0, as far as openTerminal() adapts it. */
+type TerminalCore = { _renderService?: { _renderer?: { value?: { _rowFactory?: {
+  _addStyle?: (cell: HTMLElement, declaration: string) => void;
+} } } } } | undefined;
 
 interface TerminalItem {
   host: HTMLElement;
@@ -52,7 +50,8 @@ function openTerminal(term: Terminal, host: HTMLElement) {
   // xterm 6.0.0 also uses setAttribute("style", ...) for truecolor cells.
   // Nonces cover stylesheets only. Keep the CSSOM adapter on this renderer
   // instance and revisit this private hook when upgrading xterm.
-  const rows = (term as unknown as TerminalInternals)._core?._renderService?._renderer?.value?._rowFactory;
+  const core = "_core" in term ? term._core as TerminalCore : undefined;
+  const rows = core?._renderService?._renderer?.value?._rowFactory;
   if (rows?._addStyle) rows._addStyle = (cell, declaration) => {
     const [property, value] = declaration.split(":");
     if (property === "color" || property === "background-color") cell.style.setProperty(property, value);
