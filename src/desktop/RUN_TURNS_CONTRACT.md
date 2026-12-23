@@ -9,7 +9,7 @@ The last section lists the renderer requirements for Astra. Stream envelopes sta
 
 Implementation:
 - `src/core/guidance.ts`: the queue.
-- `src/core/loop.ts`: delivery at boundaries.
+- `src/core/loop-run.ts`: delivery at boundaries.
 - `src/cli.ts`: persistence.
 - `src/desktop/runtime-chat.ts`: turn events.
 - `src/desktop/chat.ts`: `turnId` in history replay.

@@ -10,7 +10,7 @@ Implementation:
 - `src/desktop/server.ts` and `src/desktop/runs-api.ts`: bind each native run to a browser slot and own the preview server's lifecycle. With the desktop's `BrowserPool`, every concurrent native run gets its own slot; only when all slots (8) belong to running conversations does a new run get `started.browser = { available: false, reason: BROWSER_BUSY_REASON }` and no browser tools. A single `BrowserAgent` host (tests, embedders) keeps the old rule: the first native run that receives it keeps it until it ends.
 - `src/desktop/preview-server.ts`: the managed, read-only workspace preview server.
 - `src/runtime/prompt.ts`: `BROWSER_PROMPT_GUIDANCE`, added to the system prompt only when the browser tools are available.
-- `src/desktop/workbench-ui.ts`: the indicator.
+- `src/desktop/workbench-browser-ui.ts`: the control indicator, activity list and Stop. `src/desktop/workbench-ui-panels.ts`: the running badge on the Tools button and the Browser tab.
 
 ## Components
 
