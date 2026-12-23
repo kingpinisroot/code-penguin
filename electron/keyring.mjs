@@ -43,13 +43,21 @@ export async function createPreferencesStore({ penguinHome, autostartFile, start
   projectsConfigured ||= sharedProjects.projects.length > 0;
 
   function refreshProjectPrefs() {
+    let shared;
     try {
-      const shared = JSON.parse(readFileSync(join(penguinHome, "projects.json"), "utf8"));
-      if (Array.isArray(shared.projects)) prefs.projects = shared.projects;
-      prefs.activeProjectId = shared.activeProjectId;
+      shared = JSON.parse(readFileSync(join(penguinHome, "projects.json"), "utf8"));
     } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+      if (error?.code === "ENOENT") return;
+      if (!(error instanceof SyntaxError)) throw error;
     }
+    // Every request reads this file, so a damaged one keeps the last valid list.
+    // The parser's message quotes the file and must not be logged.
+    if (!shared || typeof shared !== "object" || Array.isArray(shared)) {
+      console.warn("Ignoring projects.json: it is not a valid JSON object. Keeping the last project list.");
+      return;
+    }
+    if (Array.isArray(shared.projects)) prefs.projects = shared.projects;
+    prefs.activeProjectId = shared.activeProjectId;
   }
 
   async function persist(value) {

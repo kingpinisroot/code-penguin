@@ -47,6 +47,8 @@ export const grepSpec: ToolSpec = {
 
 const GREP_TIMEOUT_MS = 10_000;
 const MAX_GREP_STDOUT_CHARS = 4 * 1024 * 1024;
+/** Bubblewrap started, but the sandbox has no ripgrep. Other `bwrap:` errors are setup failures. */
+const RIPGREP_MISSING = /^bwrap:\s+execvp\s+rg:\s+No such file or directory\b/i;
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -115,7 +117,8 @@ function ripgrepSearch(
           return;
         }
         if (sandboxed && stderr.trim().startsWith("bwrap:")) {
-          reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
+          if (RIPGREP_MISSING.test(stderr.trim())) resolve(null);
+          else reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
           return;
         }
         if (!outputTruncated && code !== 0 && code !== 1) {
@@ -150,7 +153,8 @@ function ripgrepSearch(
       });
     }).catch((error) => {
       if (signal?.aborted) reject(new DOMException("The operation was aborted", "AbortError"));
-      else if (error instanceof SandboxFailure && error.kind === "runtime-unavailable") resolve(null);
+      // The fallback starts no process and checks paths itself, so it needs no sandbox backend.
+      else if (error instanceof SandboxFailure && (error.kind === "runtime-unavailable" || error.kind === "backend-unavailable")) resolve(null);
       else reject(error);
     });
   });
@@ -166,12 +170,32 @@ async function fallbackSearch(
 ): Promise<GrepMatch[]> {
   const re = new RegExp(regex ? pattern : escapeRegExp(pattern));
   const matches: GrepMatch[] = [];
+  const searchFile = async (abs: string): Promise<void> => {
+    const file = await readBoundedFile(abs, { strictPath: true, maxBytes: 2 * 1024 * 1024 }).catch(() => undefined);
+    if (!file) return;
+    const buf = file.data;
+    if (buf.includes(0)) return;
+    const text = buf.toString("utf8");
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        matches.push({
+          path: displayToolPath(workspace, abs),
+          line: i + 1,
+          content: lines[i],
+        });
+        if (matches.length >= cap) return;
+      }
+    }
+  };
   const walk = async (abs: string): Promise<void> => {
     if (matches.length >= cap) return;
     let dirents;
     try {
       dirents = await fsp.readdir(abs, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      // The search target itself can be a file.
+      if (abs === rootAbs && (error as NodeJS.ErrnoException).code === "ENOTDIR") await searchFile(abs);
       return;
     }
     for (const d of dirents) {
@@ -185,22 +209,7 @@ async function fallbackSearch(
         continue;
       }
       if (!d.isFile() || d.isSymbolicLink()) continue;
-      const file = await readBoundedFile(childAbs, { strictPath: true, maxBytes: 2 * 1024 * 1024 }).catch(() => undefined);
-      if (!file) continue;
-      const buf = file.data;
-      if (buf.includes(0)) continue;
-      const text = buf.toString("utf8");
-      const lines = text.split("\n");
-      for (let i = 0; i < lines.length; i++) {
-        if (re.test(lines[i])) {
-          matches.push({
-            path: displayToolPath(workspace, childAbs),
-            line: i + 1,
-            content: lines[i],
-          });
-          if (matches.length >= cap) return;
-        }
-      }
+      await searchFile(childAbs);
     }
   };
   await walk(rootAbs);

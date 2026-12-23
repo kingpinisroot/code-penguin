@@ -556,9 +556,6 @@ export type SkillDetail = CatalogSkill & { instructions: string; path?: string }
  */
 export interface BootSkillRecord extends Omit<SkillConfig, "instructions">, Partial<Pick<CodexSkill, "location" | "trusted">> {
   instructions?: string;
-  /** Read by the integrations overview, but not sent by the current bootstrap. */
-  state?: CatalogSkill["state"];
-  reason?: string;
 }
 
 /** An installed plugin. Hook commands and MCP environment or header values are left out. */

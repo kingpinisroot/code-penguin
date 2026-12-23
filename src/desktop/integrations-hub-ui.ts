@@ -35,8 +35,7 @@ interface McpServer {
   projectOptIn?: boolean;
   credentialSource?: string;
 }
-/** Older bootstraps report `state` and `reason`; the current one leaves them out. */
-interface BootSkill { id?: string; name: string; enabled?: boolean; trusted?: boolean; state?: string; reason?: string }
+interface BootSkill { id?: string; name: string; enabled?: boolean; trusted?: boolean }
 interface BootHook { id?: string; event: string; status?: string; toggleable?: boolean }
 /** An installed plugin (`kind: "penguin"`) or an inventory entry, which lacks the optional fields. */
 interface BootPlugin extends Partial<Pick<PluginManifest, "displayName" | "permissions">> {
@@ -280,8 +279,7 @@ export function mountIntegrationsHub(deps: IntegrationsHubDeps) {
         });
       } else if (kind === "skills") {
         items = (state.boot.skills ?? []).map((skill) => {
-          const status = skill.enabled === false || skill.state === "untrusted" && skill.reason === "user" ? "off"
-            : skill.trusted === false || skill.state === "untrusted" ? "needs-trust" : "active";
+          const status = skill.enabled === false ? "off" : skill.trusted === false ? "needs-trust" : "active";
           add(status);
           return { id: "skill:" + (skill.id ?? skill.name), name: skill.name ?? skill.id!, status, toggleable: true };
         });

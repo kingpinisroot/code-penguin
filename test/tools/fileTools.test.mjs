@@ -7,6 +7,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 
+import { SandboxFailure } from "../../src/sandbox/contract.ts";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { readFile } from "../../src/tools/readFile.ts";
 import { writeFile } from "../../src/tools/writeFile.ts";
@@ -316,6 +317,55 @@ test("grep runs ripgrep through the sandbox execution contract", async () => {
   assert.equal(requests[0].command, "rg");
   assert.ok(requests[0].args.includes(p("src")));
   assert.deepEqual(result.matches, [{ path: "src/a.ts", line: 1, content: "needle" }]);
+});
+
+/** A sandboxed manager whose Bubblewrap process fails with this message. */
+function failingBwrap(message) {
+  const sandbox = new SandboxManager("workspace-write", [], tmpDir);
+  sandbox.execute = async () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    setImmediate(() => {
+      child.stdout.end();
+      child.stderr.end(message);
+      child.stderr.once("end", () => child.emit("close", 1));
+    });
+    return { child, enforcement: sandbox.enforcement(), completion: Promise.resolve({ status: "exited", code: 1, signal: null }) };
+  };
+  return sandbox;
+}
+
+const FALLBACK_RESULT = { matches: [{ path: "note.txt", line: 2, content: "needle" }], truncated: false, engine: "fallback" };
+
+test("grep falls back when the sandbox has no ripgrep", async () => {
+  fs.writeFileSync(p("note.txt"), "hay\nneedle\n");
+  const sandbox = failingBwrap("bwrap: execvp rg: No such file or directory\n");
+  assert.deepEqual(await grep({ pattern: "needle" }, { workspace: tmpDir, sandbox }), FALLBACK_RESULT);
+});
+
+test("the grep fallback searches a single file", async () => {
+  fs.writeFileSync(p("note.txt"), "hay\nneedle\n");
+  fs.writeFileSync(p("other.txt"), "needle\n");
+  const sandbox = failingBwrap("bwrap: execvp rg: No such file or directory\n");
+  assert.deepEqual(await grep({ pattern: "needle", path: "note.txt" }, { workspace: tmpDir, sandbox }), FALLBACK_RESULT);
+});
+
+test("grep falls back when the sandbox backend is unavailable", async () => {
+  fs.writeFileSync(p("note.txt"), "hay\nneedle\n");
+  fs.writeFileSync(p("denied.txt"), "needle\n");
+  const sandbox = new SandboxManager("workspace-write", [p("denied.txt")], tmpDir);
+  sandbox.execute = async () => { throw new SandboxFailure("backend-unavailable", "Required sandbox enforcement is unavailable."); };
+  // Denied files stay hidden without the sandbox.
+  assert.deepEqual(await grep({ pattern: "needle" }, { workspace: tmpDir, sandbox }), FALLBACK_RESULT);
+});
+
+test("grep still reports other Bubblewrap setup failures", async () => {
+  fs.writeFileSync(p("note.txt"), "hay\nneedle\n");
+  const sandbox = failingBwrap("bwrap: Creating new namespace failed: Operation not permitted\n");
+  await assert.rejects(grep({ pattern: "needle" }, { workspace: tmpDir, sandbox }),
+    (error) => error instanceof SandboxFailure && error.kind === "setup-failed");
 });
 
 test("grep reads outside the workspace with absolute result paths", async () => {
