@@ -41,8 +41,8 @@ Recognition uses [transcribe.cpp](https://github.com/handy-computer/transcribe.c
 | `src/dictation/worker.ts` | Speech process: finds speech, splits it at pauses, transcribes |
 | `src/dictation/text.ts` | Filler sounds and dictionary |
 | `src/desktop/dictation-api.ts` | Routes |
-| `src/desktop/dictation-capture.js`, `dictation-recorder.js` | Microphone to 16 kHz mono PCM |
-| `src/desktop/dictation-ui.js` | Composer and settings |
+| `src/desktop/dictation-capture.ts`, `dictation-recorder.ts` | Microphone to 16 kHz mono PCM |
+| `src/desktop/dictation-ui.ts` | Composer and settings |
 
 ## Routes
 

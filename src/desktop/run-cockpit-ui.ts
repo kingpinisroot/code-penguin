@@ -67,14 +67,14 @@ interface HelperAgent {
   parentToolCallId?: string;
 }
 
-/** Sources and subagents of one conversation (chat-activity.js). */
+/** Sources and subagents of one conversation (chat-activity.ts). */
 interface ActivityModel {
   agents: Map<string, HelperAgent>;
   /** True when the event changed the activity. */
   receive(type: string, data: unknown, at?: number): boolean;
 }
 
-/** One turn of the transcript (chat-turns.js). */
+/** One turn of the transcript (chat-turns.ts). */
 interface ConversationTurn {
   section: HTMLElement;
 }
@@ -89,7 +89,7 @@ interface ConversationTurns {
 
 type GuidanceMode = RunSummary["steering"];
 
-/** The part of a guidance queue (chat-guidance.js) that belongs to one run. */
+/** The part of a guidance queue (chat-guidance.ts) that belongs to one run. */
 interface RunGuidance {
   readonly mode: GuidanceMode | undefined;
   start(id: string, mode: GuidanceMode): void;
@@ -99,7 +99,7 @@ interface RunGuidance {
   end(stopped?: boolean): void;
 }
 
-/** A tool call in the transcript (chat-renderer.js). The cockpit adds the turn, the call and whether it ended. */
+/** A tool call in the transcript (chat-renderer.ts). The cockpit adds the turn, the call and whether it ended. */
 interface ToolRow {
   row: HTMLDetailsElement;
   turn?: ConversationTurn;
@@ -350,7 +350,7 @@ interface FailedSend {
   node: HTMLElement;
 }
 
-/** A guidance message or a follow-up that waits for the run to end (chat-guidance.js). */
+/** A guidance message or a follow-up that waits for the run to end (chat-guidance.ts). */
 interface GuidanceCard {
   id: string;
   session?: string | null;
@@ -440,9 +440,9 @@ interface CockpitWorkbench {
 type SharedDeps = Pick<RendererDeps,
   "$" | "icon" | "request" | "state" | "el" | "button" | "notice" | "modal" | "field" | "activeProject">;
 
-/** Everything app.js passes in. From `runSummaries` on these are accessors, because their values change or are set after mounting. */
+/** Everything app.ts passes in. From `runSummaries` on these are accessors, because their values change or are set after mounting. */
 interface RunCockpitDeps extends SharedDeps {
-  // Activity rows (chat-activity.js)
+  // Activity rows (chat-activity.ts)
   helperStatus(agents: readonly HelperAgent[], now: number): string;
   helperState(agent: HelperAgent): string;
   helperActivity(agent: HelperAgent, now: number): string;
@@ -546,7 +546,7 @@ interface RunCockpitDeps extends SharedDeps {
   readonly refreshAgents: () => Promise<void>;
   readonly toolPhase: (name: string) => string;
 
-  // Transcript (chat-renderer.js, chat-markdown.js)
+  // Transcript (chat-renderer.ts, chat-markdown.ts)
   readonly markdown: (text: string) => Node;
   readonly renderChatContent: (container: HTMLElement, text: string, assistant: boolean, streaming?: boolean) => void;
   readonly restoreRawCards: (root: HTMLElement, indexes: number[] | undefined) => void;
@@ -595,7 +595,7 @@ interface RunCockpitDeps extends SharedDeps {
     failFollowUps(sessionId: string | null | undefined, stopped?: boolean, reason?: string): void;
   };
 
-  // Approvals (approvals-ui.js)
+  // Approvals (approvals-ui.ts)
   readonly approvalsUi: { inboxItems: InboxItem[] };
   readonly inbox: HTMLDialogElement;
   readonly refreshInbox: () => Promise<void>;

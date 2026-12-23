@@ -1,4 +1,3 @@
-/// <reference lib="es2024.collection" />
 import type { CatalogSkill, SkillSourceKind } from "./skill-catalog.js";
 
 const sources: Record<string, string> = {

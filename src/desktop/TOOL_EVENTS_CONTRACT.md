@@ -89,7 +89,7 @@ Render a compact row from `display` when it is present:
 - a status chip, with the exit code;
 - an expandable output area with `stdout`, `stderr` or `output`.
 
-Do not also print `args` or `result` for that row. When `display` is absent (other producers, or older servers), fall back to the current `args`/`result` parsing (`toolOutcome` in `chat-turns.js`). Match `runtime_activity` start and completion by `data.id` instead of `[turnId, name]`.
+Do not also print `args` or `result` for that row. When `display` is absent (other producers, or older servers), fall back to the current `args`/`result` parsing (`toolOutcome` in `chat-turns.ts`). Match `runtime_activity` start and completion by `data.id` instead of `[turnId, name]`.
 
 No saved data is rewritten. `display` is derived on load, so there is no migration step, and downgrading simply ignores the field.
 

@@ -1,4 +1,3 @@
-/// <reference lib="es2023.array" />
 import type { Finding } from "../review/findings.js";
 
 export interface PatchRow {

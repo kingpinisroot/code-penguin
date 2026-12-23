@@ -1,4 +1,3 @@
-/// <reference lib="es2023.array" />
 import type { SubagentDisplay, ToolDisplay } from "../core/tool-display.js";
 import type { ToolSource } from "../core/tool-sources.js";
 

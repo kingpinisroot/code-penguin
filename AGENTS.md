@@ -46,7 +46,7 @@ When delegation is requested, use the agreed roles when available.
 Follow `.editorconfig` with two spaces, LF, UTF-8 and a final newline. Use strict TypeScript, ESM imports with `.js` suffixes, descriptive camelCase names and PascalCase types and classes. Match surrounding file names.
 
 - Keep source modules around 15–35 KB (~300–700 lines) with one clear responsibility. Do not add new features or route groups to files over 50 KB without extracting a focused module first. Keep existing exports via re-exports when splitting, and keep the runtime import graph acyclic.
-- For model logos, update the SVG symbols in `src/desktop/partials/icons.svg` (bundled into `dist/desktop/index.html`) and family matching in `src/desktop/runtime-picker-ui.js`. Prefer the model family over its hosting provider. Check fallback behavior and light and dark themes.
+- For model logos, update the SVG symbols in `src/desktop/partials/icons.svg` (bundled into `dist/desktop/index.html`) and family matching in `src/desktop/runtime-picker-ui.ts`. Prefer the model family over its hosting provider. Check fallback behavior and light and dark themes.
 - For catalog plugins, verify the upstream manifest, install path, supported components, author and license. Update `src/plugins/catalog.ts`, add safe SVGs under `src/desktop/plugin-logos/` and register them in both `build.js` and `src/desktop/server.ts`. Check catalog filters and installation metadata.
 
 ## TypeScript-First Development Policy
@@ -69,7 +69,7 @@ Rules:
 Exceptions:
 - Build scripts and tooling where JavaScript is intentionally required (`build.js`, `scripts/`).
 - Unbundled Electron entrypoints and preload scripts loaded directly by Electron (`electron.mjs`, `electron/*.mjs`, `preload.cjs`), whose IPC contracts must still be centrally typed in TypeScript.
-- CLI launcher shims (`bin/`), `node:test` test files (`test/**/*.test.mjs`), and the zero-build static landing page (`site/`).
+- CLI launcher shims (`bin/`), `node:test` test files and helpers (`test/**/*.mjs`), and the zero-build static landing page (`site/`).
 - Third-party generated files.
 - Explicitly documented runtime-specific exceptions.
 

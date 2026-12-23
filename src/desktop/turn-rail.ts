@@ -1,4 +1,3 @@
-/// <reference lib="es2023.array" />
 // A minimap of the chat: one dash per question at the left edge, brighter for
 // the ones on screen. Pointing at a dash previews the turn, a click jumps there.
 // Very long chats show their latest questions, so a dash stays wide enough to hit.
