@@ -16,12 +16,12 @@ const groupOrder = ["project", "penguin", "config", "agents", "codex", "plugin",
 
 type SkillDetail = CatalogSkill & { instructions: string; path?: string };
 
-/** Values of the edit dialog. Tags are typed as one string and saved as a list. */
+/** What the edit dialog saves. Tags are typed as one string and saved as a list. */
 interface SkillFormData {
   name: string;
   description: string;
   instructions: string;
-  tags: string | string[];
+  tags: string[];
   id?: string;
   revision?: string;
 }
@@ -96,9 +96,12 @@ export function mountSkills({ $, el, button, icon, statePanel, field, modal, req
     ];
     [80, 500, 10000].forEach((limit, index) => { (inputs[index].lastChild as HTMLInputElement | HTMLTextAreaElement).maxLength = limit; });
     modal(skill ? "Edit skill" : "Add skill", "Save skill", async form => {
-      const data = Object.fromEntries(form) as unknown as SkillFormData;
-      data.tags = (data.tags as string).split(",").map(tag => tag.trim()).filter(Boolean);
-      if (id.hidden) delete data.id;
+      const text = (name: string) => String(form.get(name));
+      const data: SkillFormData = {
+        name: text("name"), description: text("description"), instructions: text("instructions"),
+        tags: text("tags").split(",").map(tag => tag.trim()).filter(Boolean),
+      };
+      if (!id.hidden) data.id = text("id");
       if (skill) data.revision = skill.revision;
       try {
         await write(skill ? path(skill.id) : "/api/skills", skill ? "PUT" : "POST", data);

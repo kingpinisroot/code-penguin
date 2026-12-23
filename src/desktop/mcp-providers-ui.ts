@@ -3,13 +3,14 @@ import type { ModelReasoningOptions } from "../llm/models.js";
 import type { ReasoningControl, ReasoningLevel } from "../llm/reasoning.js";
 import type { McpCatalogEntry } from "../mcp/catalog.js";
 import type { HookItem } from "./hooks-api.js";
-import type { IntegrationItem, IntegrationKind, IntegrationReason, IntegrationStatus } from "./integrations.js";
+import type { IntegrationItem, IntegrationKind } from "./integrations.js";
 import type { SourceKind } from "./ipc-types.js";
 import type { DesktopModelPreference } from "./providers.js";
 import type {
-  ButtonFn, ChoiceOption, DomQuery, ElFn, FieldControl, FieldFn, FieldLabel, IconFn, ModalFn, NextRunResult, NoticeFn,
+  BootPayload, ButtonFn, ChoiceOption, DomQuery, ElFn, FieldControl, FieldFn, FieldLabel, IconFn, ModalFn, NextRunResult, NoticeFn,
   NoticeSeverity, ProviderProfile, RequestFailure, RequestFn, StatePanelFn,
 } from "./renderer-types.js";
+import type { CurrentChat, mountModelAtelier, SettingsUi } from "./settings-models-ui.js";
 
 // ---- DOM helpers ----------------------------------------------------------
 
@@ -129,7 +130,7 @@ interface AgentRecord {
   events?: string[];
 }
 
-interface BootState {
+interface BootState extends Pick<BootPayload, "preferences" | "defaults"> {
   native: boolean;
   keyStorage?: boolean;
   mcp: McpServer[];
@@ -164,40 +165,6 @@ interface ProviderDialogOptions {
   onSaved?: (profile: ProviderProfile) => void;
 }
 
-/** The open chat as the model settings show and change it. */
-interface AtelierChat {
-  title: string;
-  provider: string;
-  model: string;
-  data: unknown;
-  mode: string;
-  busy: boolean;
-  setReasoning(mode: string): void;
-  setModel(provider: string, model: string): void;
-  open(): void;
-}
-
-interface ModelAtelier {
-  render(): void;
-  inspect(item: unknown, focus?: string): void;
-  renderChat(): void;
-  reveal(anchor: string): void;
-  entities(): Array<{ title: string; section: string; terms: string; tags: string[]; run(): void }>;
-}
-
-interface ModelAtelierDeps extends Pick<McpProvidersDeps, "$" | "el" | "button" | "icon" | "state" | "request" | "save" | "notice" |
-  "savedNotice" | "modal" | "field" | "editorButton" | "profiles" | "modelPreference" | "desktopModelName" | "formatModelName" |
-  "formatTokens" | "effortLabel" | "reasoningLevels" | "statusChip" | "statePanel" | "reloadBoot" | "syncControls" | "settingsBusy" |
-  "describeDisabled" | "modelFamilyLogo"> {
-  ui: unknown;
-  saveDefaults: McpProvidersDeps["saveRunDefaults"];
-  providerDialog(item?: ProviderProfile, options?: ProviderDialogOptions): void;
-  modelSettingsDialog(profile: ProviderProfile): void;
-  testProviderConnection(profile: ProviderProfile, signal?: AbortSignal): Promise<ConnectionTestOutcome>;
-  navigate: McpProvidersDeps["selectSettings"];
-  chat(): AtelierChat | null;
-}
-
 /** One browser sign-in. It is current while `oauthPolls` still holds it. */
 interface OAuthFlow {
   timer?: ReturnType<typeof setTimeout>;
@@ -214,13 +181,13 @@ interface McpProvidersDeps {
   state: McpProvidersState;
   request: RequestFn;
   notice: NoticeFn;
-  savedNotice(message: string, result: NextRunResult): void;
+  savedNotice(message: string, result: NextRunResult | undefined): void;
   statePanel: StatePanelFn;
   modal: ModalFn;
   field: FieldFn;
-  mountModelAtelier(deps: ModelAtelierDeps): ModelAtelier;
+  mountModelAtelier: typeof mountModelAtelier;
   /** Only passed on to the model settings. */
-  settingsUi: unknown;
+  settingsUi: SettingsUi;
   selectSettings(section: string, anchor?: string, options?: object): void;
   selectedSection(): HTMLElement | null;
   settingsBusy(): boolean;
@@ -240,7 +207,7 @@ interface McpProvidersDeps {
   reasoningLevels(control: ReasoningControl): ReasoningLevel[];
   providerRuntime(): boolean;
   displayText(value: unknown): string;
-  effort: { data: unknown; saving: boolean };
+  effort: { data: CurrentChat["data"]; saving: boolean };
   choices(select: HTMLSelectElement, values: readonly ChoiceOption[], preferred?: string): void;
   modelOptions(provider: string): ChoiceOption[];
   show(view: string): void;
@@ -251,7 +218,7 @@ interface McpProvidersDeps {
   rowFocus(list: HTMLElement, attribute: string): () => void;
   discover(server: string): Promise<void>;
   record(title: string, description?: string, actions?: Node[], status?: string): RecordRow;
-  statusChip(status: IntegrationStatus, reason?: IntegrationReason): HTMLElement;
+  statusChip(status: string, reason?: string, label?: string): HTMLElement;
   integrationItemFor(kind: IntegrationKind, id: string): IntegrationItem | undefined;
   mcpStepper(server: McpServer): HTMLElement;
   runtimeMatrix(server: McpServer): HTMLElement | null;

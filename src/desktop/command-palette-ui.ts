@@ -417,7 +417,7 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
     controller = new AbortController();
     const { signal } = controller;
     timer = setTimeout(async () => {
-      const params = new URLSearchParams({ q: query, projectId, limit: prefix ? 40 : 10 } as unknown as Record<string, string>);
+      const params = new URLSearchParams({ q: query, projectId, limit: prefix ? "40" : "10" });
       if (prefix) params.set("kinds", kinds[prefix]);
       const search = () => request<SearchResponse>("/api/search?" + params, "GET", undefined, false, signal);
       try {

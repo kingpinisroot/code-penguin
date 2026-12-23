@@ -709,9 +709,26 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
 
   // The pending node belongs to a single request. Closing a preview, refreshing
   // a list or switching projects detaches it, including nested folder requests.
-  async function loadInto<T>(target: HTMLElement, endpoint: string, query: Record<string, string | number | boolean | undefined>,
-    render: (data: T & { projectId: string }) => Node, recover?: (error: ApiError) => boolean | undefined): Promise<void> {
-    const retry = () => { if (target.isConnected) void loadInto(target, endpoint, query, render, recover); };
+  type LoadQuery = Record<string, string | number | boolean | undefined>;
+  type LoadRecovery = (error: ApiError) => boolean | undefined;
+  function loadInto<T>(target: HTMLElement, endpoint: string, query: LoadQuery,
+    render: (data: T & { projectId: string }) => Node, recover?: LoadRecovery): Promise<void> {
+    return loadWith(url => request<T & { projectId: string }>(url, "GET", undefined, false), target, endpoint, query, render, recover);
+  }
+  // A preview is the raw response. Everything else is parsed.
+  function loadPreview(target: HTMLElement, query: LoadQuery,
+    render: (data: { projectId: string; kind: string | null; blob: Blob }) => Node): Promise<void> {
+    return loadWith(async url => {
+      const response = await request(url, "GET", undefined, true);
+      return {
+        projectId: decodeURIComponent(response.headers.get("X-Penguin-Project-Id")!),
+        kind: response.headers.get("X-Penguin-Preview-Kind"), blob: await response.blob(),
+      };
+    }, target, "workspace/preview", query, render);
+  }
+  async function loadWith<T extends { projectId: string }>(read: (url: string) => Promise<T>, target: HTMLElement, endpoint: string,
+    query: LoadQuery, render: (data: T) => Node, recover?: LoadRecovery): Promise<void> {
+    const retry = () => { if (target.isConnected) void loadWith(read, target, endpoint, query, render, recover); };
     const pending = workbenchState("loading", "Loading…", "");
     target.replaceChildren(pending);
     if (!project) {
@@ -725,13 +742,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
     }
     const params = new URLSearchParams({ projectId: project.id, ...query } as Record<string, string>);
     try {
-      const preview = endpoint === "workspace/preview";
-      // A preview is the raw response. Everything else is parsed.
-      const response = await request<Response>(`/api/${endpoint}?${params}`, "GET", undefined, preview);
-      const data = (preview ? {
-        projectId: decodeURIComponent(response.headers.get("X-Penguin-Project-Id")!),
-        kind: response.headers.get("X-Penguin-Preview-Kind"), blob: await response.blob(),
-      } : response) as unknown as T & { projectId: string };
+      const data = await read(`/api/${endpoint}?${params}`);
       if (!pending.isConnected || data.projectId !== project?.id) return;
       pending.replaceWith(render(data));
       const list = target.closest(".wb-list");
@@ -826,7 +837,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
         content.append(el("p", available ? "Use Open externally to view this PDF in your system viewer."
           : "Open this PDF in a system viewer. Inline PDF previews are unavailable.", "wb-note"));
       } else if (/\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(path)) {
-        void loadInto<{ kind: string | null; blob: Blob }>(content, "workspace/preview", { path }, ({ kind, blob }) => {
+        void loadPreview(content, { path }, ({ kind, blob }) => {
           if (kind !== "image" || !blob.type.startsWith("image/")) throw new Error("Unsupported image format.");
           const image = el("img", undefined, "wb-image");
           image.alt = path;

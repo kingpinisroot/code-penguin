@@ -25,8 +25,8 @@ interface GuidanceEvent {
 /** One main run that can take guidance. `final` holds the IDs that reached an end state. */
 interface GuidanceRun {
   id: string;
-  mode: string;
-  session?: string;
+  mode: string | null;
+  session?: string | null;
   final: Set<string>;
   submission?: string | null;
   sendingNode?: HTMLElement | null;
@@ -34,10 +34,10 @@ interface GuidanceRun {
 }
 
 /** A message in the tray: guidance of `run`, or a local follow-up (`afterRun`) with its `draft`. */
-interface GuidanceCard {
+export interface GuidanceCard {
   node: HTMLElement;
   id: string;
-  session?: string;
+  session?: string | null;
   text: string;
   run?: GuidanceRun;
   priority?: GuidancePriority;
@@ -56,8 +56,8 @@ interface GuidanceDeps {
     session?: { id: string } | null;
     busy: boolean;
     steer: boolean;
-    drafts: Map<string | undefined, string>;
-    contextDrafts: Map<string | undefined, ContextToken[]>;
+    drafts: Map<string | null | undefined, string>;
+    contextDrafts: Map<string | null | undefined, ContextToken[]>;
   };
   request: ApiRequest;
   notice: NoticeFn;
@@ -69,6 +69,8 @@ interface GuidanceDeps {
   contextFiles: (context: ContextToken[]) => Array<{ name: string }>;
   discardUnusedPastes: () => void;
 }
+
+export type GuidanceQueue = ReturnType<typeof guidanceQueue>;
 
 export function guidanceQueue({ $, el, button, state, request, notice, announce, syncDraft, cards, snapshotPrompt, restorePrompt, contextFiles, discardUnusedPastes }: GuidanceDeps) {
   // Unsent text stays local to the chat. Only the server's committed user
@@ -289,11 +291,11 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     },
     get sending() { return Boolean(active?.submission); },
     get mode() { return active?.mode; },
-    start(id: string, mode: string) { active = { id, mode, session: state.session?.id, final: new Set<string>() }; },
-    bind(session: string) {
+    start(id: string, mode: string | null) { active = { id, mode, session: state.session?.id, final: new Set<string>() }; },
+    bind(session: string | null) {
       if (!active) return;
       active.session = session;
-      if (active.sendingNode) active.sendingNode.dataset.session = session;
+      if (active.sendingNode) active.sendingNode.dataset.session = String(session);
       for (const card of cards.values()) if (card.run === active) card.session = session;
       show();
     },

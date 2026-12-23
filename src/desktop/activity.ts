@@ -57,6 +57,11 @@ interface TimelineItem {
   activities?: Array<{ id: string; display: ToolDisplay }>;
 }
 
+/** Copies one field unless the target already has it. */
+function fillIn<K extends keyof SubagentDisplay>(target: Pick<SubagentDisplay, K>, source: Pick<SubagentDisplay, K>, key: K) {
+  if (target[key] === undefined && source[key] !== undefined) target[key] = source[key];
+}
+
 export function conversationActivity(timeline: readonly TimelineItem[], events: readonly SessionEvent[],
   hasTranscript: (id: string) => boolean = () => false): ConversationActivity {
   const sources = new Map<string, ActivitySource>();
@@ -76,7 +81,7 @@ export function conversationActivity(timeline: readonly TimelineItem[], events: 
       // The same helper reported twice (a runtime row and its lifecycle): keep the first, fill in what it lacks.
       const first = subagents[known];
       for (const key of ["runtime", "runtimeLabel", "model", "provider", "delegated", "summary", "error", "task"] as const) {
-        if (first[key] === undefined && agent[key] !== undefined) (first as unknown as Record<string, unknown>)[key] = agent[key];
+        fillIn(first, agent, key);
       }
       return;
     }

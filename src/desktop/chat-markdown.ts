@@ -20,7 +20,7 @@ export interface ChatMarkdownDeps {
   button: ButtonFn;
   icon: IconFn;
   copyIcon(source: () => string, label: string): HTMLButtonElement;
-  state: DesktopState;
+  state: Pick<DesktopState, "picking"> & { session?: { id: string } | null };
   hljs: HLJSApi;
   notice: Notice;
   modal: ModalFn;
@@ -186,7 +186,7 @@ export function createChatMarkdown(deps: ChatMarkdownDeps) {
     return segments;
   }
 
-  function renderChatContent(container: Element, text: string, assistant: boolean, streaming = false, messageKey?: string) {
+  function renderChatContent(container: Element, text: string, assistant: boolean, streaming = false, messageKey?: string | null) {
     // All segments of one message share a fence counter, including embedded documents.
     const scope = (messageKey && { messageKey, index: 0 }) as FenceScope | undefined;
     const tokens = marked.lexer(text);
@@ -274,7 +274,7 @@ export function createChatMarkdown(deps: ChatMarkdownDeps) {
         if (side === "remove") removed++;
         else if (side !== "add") removed = 0;
         const paired = side === "add" && removed;
-        item.style.setProperty("--diff-row", (paired ? row - removed : row) as unknown as string);
+        item.style.setProperty("--diff-row", String(paired ? row - removed : row));
         if (paired) removed--;
         else row++;
       }
@@ -420,9 +420,9 @@ export function createChatMarkdown(deps: ChatMarkdownDeps) {
     grip.ariaLabel = "Resize code block";
     block.append(grip);
     const describeGrip = (height: number) => {
-      grip.setAttribute("aria-valuenow", Math.round(height) as unknown as string);
+      grip.setAttribute("aria-valuenow", String(Math.round(height)));
       grip.setAttribute("aria-valuemin", "64");
-      grip.setAttribute("aria-valuemax", Math.round(innerHeight * 0.7) as unknown as string);
+      grip.setAttribute("aria-valuemax", String(Math.round(innerHeight * 0.7)));
     };
     const resize = (height: number) => {
       const value = Math.max(64, Math.min(innerHeight * 0.7, height));

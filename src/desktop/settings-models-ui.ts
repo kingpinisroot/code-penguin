@@ -1,8 +1,7 @@
 import type { ModelCapabilities } from "../llm/models.js";
 import type { ReasoningControl, ReasoningLevel, ReasoningMode } from "../llm/reasoning.js";
-import type { ApiRequest } from "./api-client.js";
 import type { DesktopModelPreference, desktopModelDetails, ModelPricing, ModelReasoningMetadata } from "./providers.js";
-import type { ButtonFn, ChoiceOption, DomQuery, ElFn, FieldFn, IconFn, ModalFn, StatePanelFn } from "./renderer-types.js";
+import type { ButtonFn, ChoiceOption, DomQuery, ElFn, FieldFn, IconFn, ModalFn, ProviderProfile, RequestFn, StatePanelFn } from "./renderer-types.js";
 import type { Notice } from "./workbench-file-actions.js";
 
 type ModelDetails = ReturnType<typeof desktopModelDetails>;
@@ -10,20 +9,6 @@ type ValueSource = ModelReasoningMetadata["source"];
 type PriceKey = "input" | "output" | "read" | "write";
 type AtelierView = "cards" | "matrix" | "pricing";
 type ModelFilter = "all" | "enabled" | "disabled" | "reasoning" | "tools" | "images" | "unpriced";
-
-interface ProviderProfile {
-  id: string;
-  label: string;
-  baseUrl: string;
-  hasKey?: boolean;
-  protocol?: string;
-  /** Enabled models. */
-  models: string[];
-  disabledModels?: string[];
-  modelPreferences?: Record<string, DesktopModelPreference>;
-  modelDetails?: Record<string, ModelDetails | undefined>;
-  reasoningByModel?: Record<string, { modes: ReasoningMode[] } | undefined>;
-}
 
 /** One model with everything a card, table row or the inspector shows. */
 interface ModelItem extends Pick<ModelDetails, "id" | "name" | "enabled" | "contextWindow" | "contextWindowSource" | "maxTokens" |
@@ -57,7 +42,7 @@ interface ModelDiff { added?: string[]; updated?: string[]; unlisted?: string[];
 type SpecRow = [name: string, value: string, note?: string];
 
 /** The open chat and the composer controls that change it. */
-interface CurrentChat {
+export interface CurrentChat {
   title: string;
   provider: string;
   model: string;
@@ -69,7 +54,7 @@ interface CurrentChat {
   open: () => void;
 }
 
-interface SettingsUi {
+export interface SettingsUi {
   setState: (id: string, value: string, retry?: () => void) => void;
   action: (text: string, symbol: string, run: () => void) => HTMLButtonElement;
   openPopover: (owner: HTMLElement, title: string, children: Node[]) => void;
@@ -87,7 +72,7 @@ export interface ModelAtelierDeps {
   icon: IconFn;
   state: { boot: BootPayload | null; operation: boolean };
   ui: SettingsUi;
-  request: ApiRequest;
+  request: RequestFn;
   save: (update: { kind: string } & Record<string, unknown>) => Promise<SaveResult | undefined>;
   saveDefaults: (values: ModelTarget & { maxTurns: string | number; autoContinue: string }) => Promise<void>;
   notice: Notice;
@@ -115,8 +100,6 @@ export interface ModelAtelierDeps {
   navigate: (section: string, anchor: string) => void;
   /** `null` while no saved chat with a provider model is open. */
   chat: () => CurrentChat | null;
-  show: (view: string) => void;
-  focusComposer: () => void;
 }
 
 // Values a fresh profile starts with. Resetting writes them through the live
@@ -161,7 +144,7 @@ const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").
  */
 export function mountModelAtelier({ $, el, button, icon, state, ui, request, save, saveDefaults, notice, savedNotice, modal, field, editorButton,
   profiles, modelPreference, desktopModelName, formatModelName, formatTokens, effortLabel, reasoningLevels, providerDialog, modelSettingsDialog,
-  testProviderConnection, statusChip, statePanel, reloadBoot, syncControls, settingsBusy, describeDisabled, modelFamilyLogo, navigate, chat, show, focusComposer }: ModelAtelierDeps) {
+  testProviderConnection, statusChip, statePanel, reloadBoot, syncControls, settingsBusy, describeDisabled, modelFamilyLogo, navigate, chat }: ModelAtelierDeps) {
   let view: AtelierView = "cards", filter: ModelFilter = "all";
   const expanded = new Set<string>(), diffs = new Map<string, ModelDiff>(), statuses = new Map<string, ProviderStatus>();
   const native = () => Boolean(state.boot?.native);

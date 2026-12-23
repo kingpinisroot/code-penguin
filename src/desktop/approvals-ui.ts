@@ -1,6 +1,7 @@
 import type { ApiRequest } from "./api-client.js";
 import type { ApprovalRisk } from "./approval-cache.js";
 import type { ButtonFn, DomQuery, ElFn, IconFn, NoticeFn, RequestFailure } from "./renderer-types.js";
+import type { CockpitView } from "./run-cockpit-ui.js";
 import type { PendingApproval, RunSummary } from "./run-registry.js";
 
 interface Question {
@@ -80,14 +81,7 @@ interface ApprovalDecision {
 }
 
 /** The run a card belongs to. A run without a view in this window has only its ID. */
-interface ApprovalOwner { id: string; sessionId?: string | null; projectId?: string | null }
-interface RunView extends ApprovalOwner {
-  restored?: boolean;
-  pendingApprovals?: number;
-  approval: HTMLElement;
-  approvals: Map<string, { panel: HTMLFormElement }>;
-}
-
+interface ApprovalOwner { id?: string | null; sessionId?: string | null; projectId?: string | null }
 interface ApprovalTarget extends Omit<ApprovalOwner, "id"> { runId: string; approvalId: string }
 
 interface ApprovalsDeps {
@@ -101,10 +95,10 @@ interface ApprovalsDeps {
   pretty: (value: unknown) => string;
   codeLines: (text: string, language: string, kind: string) => HTMLElement;
   formatModelName: (name: string) => string;
-  runs: Map<string, RunView>;
+  runs: Map<string, CockpitView>;
   updateRunCount: (id: string, count: number) => void;
   updateTimers: () => void;
-  restoredStatus: (view: RunView) => void;
+  restoredStatus: (view: CockpitView) => void;
   renderSessions: () => void;
   runTitle: (run: ApprovalRequest | RunSummary) => string;
   focusRun: (target: ApprovalTarget, permissions?: boolean) => Promise<unknown>;
@@ -219,7 +213,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
         const selected = multiple ? Array.isArray(field.default) && field.default.includes(option.value) : field.default === option.value;
         (control as HTMLSelectElement).add(new Option(option.name, String(index), false, Boolean(selected)));
       }
-      const values = () => Array.from((control as HTMLSelectElement).selectedOptions, ({ value }) => options[value as unknown as number]?.value);
+      const values = () => Array.from((control as HTMLSelectElement).selectedOptions, ({ value }) => value === "" ? undefined : options[Number(value)]?.value);
       if (multiple) control.onchange = () => {
         const count = values().length;
         control.setCustomValidity((count && count < field.minItems!) || count > field.maxItems! ? "Check the number of choices." : "");
@@ -233,8 +227,8 @@ export function mountApprovals(deps: ApprovalsDeps) {
     if (field.type === "number" || field.type === "integer") {
       (control as HTMLInputElement).type = "number";
       (control as HTMLInputElement).step = field.type === "integer" ? "1" : "any";
-      if (field.minimum !== undefined) (control as HTMLInputElement).min = field.minimum as unknown as string;
-      if (field.maximum !== undefined) (control as HTMLInputElement).max = field.maximum as unknown as string;
+      if (field.minimum !== undefined) (control as HTMLInputElement).min = String(field.minimum);
+      if (field.maximum !== undefined) (control as HTMLInputElement).max = String(field.maximum);
     } else if (field.type === "string") {
       (control as HTMLInputElement).type = field.format === "email" ? "email" : field.format === "uri" ? "url" : field.format === "date" ? "date" : "text";
       if (Number.isInteger(field.minLength) && field.minLength! >= 0) (control as HTMLInputElement).minLength = field.minLength!;
@@ -321,7 +315,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     renderInbox(deciding.has(id) && (focused === document.body || focused.closest<HTMLElement>(".approval")?.dataset.requestId === id));
   }
 
-  function syncRestoredApprovals(view: RunView, items: ApprovalRequest[]) {
+  function syncRestoredApprovals(view: CockpitView, items: ApprovalRequest[]) {
     const countChanged = view.pendingApprovals !== items.length;
     for (const [id, entry] of view.approvals) {
       if (!items.some(item => item.id === id)) {
@@ -384,7 +378,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
   });
 
   function approvalPanels(view: ApprovalOwner, id: string) {
-    return [runs.get(view.id)?.approvals.get(id)?.panel,
+    return [runs.get(view.id!)?.approvals.get(id)?.panel,
       $("approval-list").querySelector<HTMLFormElement>('[data-request-id="' + CSS.escape(id) + '"]')].filter(Boolean) as HTMLFormElement[];
   }
 
@@ -397,13 +391,13 @@ export function mountApprovals(deps: ApprovalsDeps) {
     }
     const panel = el("form", undefined, "approval");
     panel.dataset.requestId = data.id;
-    panel.dataset.runId = view.id;
+    panel.dataset.runId = view.id!;
     const meta = el("div", undefined, "approval-meta");
     meta.append(el("span", undefined, "approval-batch"));
     if (Number.isFinite(data.expiresAt)) {
       const countdown = el("span", undefined, "approval-countdown");
-      countdown.dataset.expiresAt = data.expiresAt as unknown as string;
-      countdown.dataset.duration = Math.max(1000, data.expiresAt! - (Number.isFinite(data.createdAt) ? data.createdAt! : Date.now() + deps.clockOffset)) as unknown as string;
+      countdown.dataset.expiresAt = String(data.expiresAt);
+      countdown.dataset.duration = String(Math.max(1000, data.expiresAt! - (Number.isFinite(data.createdAt) ? data.createdAt! : Date.now() + deps.clockOffset)));
       meta.append(countdown);
     }
     if (inInbox) panel.append(el("strong", runTitle(deps.runSummaries.find(run => run.id === view.id) ?? data)));
@@ -543,7 +537,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
       if (!inInbox && performance.now() < chatDecisionAfter) return;
       if (inInbox && allow && !focusedShortcut && performance.now() < inboxAllowAfter) return;
       if (deciding.has(data.id) || panel.hidden || allow && (!valid || !panel.reportValidity())) return;
-      const payload: ApprovalDecision = { id: data.id, runId: view.id, allow, remember: allow && Boolean(rememberChoice) };
+      const payload: ApprovalDecision = { id: data.id, runId: view.id!, allow, remember: allow && Boolean(rememberChoice) };
       if (allow && (input || elicitation && !urlMode)) {
         payload[input ? "answers" : "content"] = Object.fromEntries(Array.from(fields, ([key, read]): [string, unknown] => [key, read()]));
       }
@@ -621,7 +615,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     };
     panel.onsubmit = event => event.preventDefault();
     const links = el("div", undefined, "approval-links");
-    const target = { approvalId: data.id, runId: view.id, sessionId: data.sessionId ?? view.sessionId, projectId: data.projectId ?? view.projectId };
+    const target = { approvalId: data.id, runId: view.id!, sessionId: data.sessionId ?? view.sessionId, projectId: data.projectId ?? view.projectId };
     if (inInbox) links.append(button("Open chat", () => focusRun(target), "quiet-button"));
     if (!denyOnly) links.append(button("Change permissions for this chat", event => {
       event.stopPropagation();

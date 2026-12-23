@@ -91,6 +91,11 @@ export interface AIReview {
   syncChat(id: string | null | undefined, busy: boolean): void;
 }
 
+/** `nothing_to_review` lists the skipped files in its details. */
+function isCoverage(details: ApiError["details"]): details is Record<string, unknown> & Coverage {
+  return Array.isArray(details?.files);
+}
+
 const words = (text: string | null | undefined) => text?.replaceAll("_", " ");
 const staleReasons: Record<NonNullable<StaleReason>, string> = {
   changeset: "Files, staging or HEAD changed.",
@@ -118,7 +123,7 @@ const errors: Record<string, string> = {
 // A page can end early at the byte limit. Always follow the opaque cursor.
 // Keep both sides for findings, without caching up to 2000 full patches.
 export async function changeset(request: RequestFn, projectId: string, wanted: ReadonlySet<string>, signal: AbortSignal): Promise<LoadedChangeset> {
-  const params = new URLSearchParams({ projectId, limit: 50 as unknown as string });
+  const params = new URLSearchParams({ projectId, limit: "50" });
   const files: LoadedChangeset["files"] = new Map();
   let first: ChangesetPage | undefined, page: ChangesetPage, retained = 0;
   do {
@@ -161,7 +166,7 @@ export function mountAIReview(ui: AIReviewDeps): AIReview {
     problem.hidden = false;
     problem.textContent = errors[error.code!] ?? error.message;
     if (error.code === "invalid_reviewer" && error.details?.error) problem.append(" · " + error.details.error);
-    if (error.details?.files) problem.append(coverage(error.details as unknown as Coverage));
+    if (isCoverage(error.details)) problem.append(coverage(error.details));
   }
   function controls() {
     const wait = !session ? "Open a saved chat to run a review."

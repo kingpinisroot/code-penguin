@@ -98,7 +98,7 @@ export function chatTokenUsage(
   return totals as ChatTokenUsage;
 }
 
-export function latestModel(events: ModelUsageEvent[] = [], live?: ResponseModel | null): ResponseModel | null {
+export function latestModel(events: readonly Omit<ModelUsageEvent, "responseModel">[] = [], live?: ResponseModel | null): ResponseModel | null {
   if (live) return live;
   const last = events.findLast((event) => event.runUsageDetails || event.runUsage);
   if (!last) return null;

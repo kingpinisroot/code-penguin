@@ -483,7 +483,7 @@ export interface RunView extends StreamCursor {
   timing: HTMLElement;
   approval: HTMLElement;
   /** Open approval cards by request ID. */
-  approvals: Map<string, { panel: HTMLElement; tool?: unknown; helper?: boolean }>;
+  approvals: Map<string, { panel: HTMLFormElement; tool?: unknown; helper?: boolean }>;
   /** The run accepts guidance now. */
   steer: boolean;
   kind?: RunKind;
