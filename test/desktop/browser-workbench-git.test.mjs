@@ -1080,6 +1080,7 @@ test("browser tabs belong to their project, return with it and close when idle, 
     })`), [], `${width}px window`);
   }
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 760, deviceScaleFactor: 1, mobile: false });
+  await until("innerWidth === 1280");
   assert.ok(await evaluate('q("#browser-slots").scrollWidth <= q("#browser-slots").clientWidth + 1'), "two long titles fit side by side");
 
   await evaluate('calls.length = 0; q("[data-slot-id=\\"run:a2\\"] .browser-slot-close").click()');
