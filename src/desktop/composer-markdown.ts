@@ -1,4 +1,3 @@
-/// <reference lib="es2023.array" />
 import {
   CHIP, PLACEHOLDER, indentWidth, parseBlocks, buildTree, formatsOf, isContent, markAt, tidy, toSource, fold, unfold, removeSelection, insertText, insertNewline, mergeBackward, mergeForward, removeCharacter, toggleFormat, selectedItems,
 } from "./composer-markdown-source.js";

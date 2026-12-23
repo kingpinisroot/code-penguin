@@ -1,4 +1,3 @@
-/// <reference lib="es2024.collection" />
 import { findingCard, fixPrompt } from "./review-findings.js";
 import type { Finding, Rejection, REVIEW_LIMITS } from "../review/findings.js";
 import type { InvalidReviewer, ReviewerDefinition } from "../review/instructions.js";

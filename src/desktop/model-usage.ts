@@ -1,4 +1,3 @@
-/// <reference lib="es2023.array" />
 import type { RunTiming } from "../core/run-timing.js";
 
 const tokenFields = ["promptTokens", "completionTokens", "totalTokens"] as const;

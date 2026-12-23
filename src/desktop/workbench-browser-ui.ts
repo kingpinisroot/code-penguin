@@ -1,4 +1,3 @@
-/// <reference lib="es2023.array" />
 import { screenshotReasons } from "./chat-turns.js";
 import type { BrowserActivity, BrowserAgentState } from "../browser/agent.js";
 import type { BrowserPoolState, BrowserSlotSummary } from "../browser/pool.js";

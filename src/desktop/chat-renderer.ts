@@ -1,4 +1,3 @@
-/// <reference lib="es2023.array" />
 // The chat transcript: messages, tool rows, response variants and the follow-up queue.
 // Interfaces below describe only what this module uses of its (still untyped) dependencies.
 import type { marked as Marked } from "marked";
@@ -460,7 +459,7 @@ export interface ChatRendererDeps {
   clearRecall(): void;
   stashPrompt(draft: PromptDraft): void;
 
-  // Owned by app.js, read or replaced after mounting.
+  // Owned by app.ts, read or replaced after mounting.
   readonly transcriptDetail: string;
   currentView: ConversationView;
   turns: ConversationTurns;

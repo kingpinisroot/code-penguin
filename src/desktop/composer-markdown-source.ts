@@ -1,4 +1,3 @@
-/// <reference lib="es2023.array" />
 // Live Markdown for the chat composer. The textarea keeps the Markdown source at
 // all times. This editor is a view of it: every edit turns the DOM into a list of
 // items, changes that list, writes Markdown, and patches only the nodes that differ.

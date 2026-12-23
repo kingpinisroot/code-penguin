@@ -1,5 +1,5 @@
 // Keyboard shortcut overrides: PENGUIN_HOME/shortcuts.json, a map from a command key of the renderer's keymap
-// (src/desktop/commands.js) to a combination such as "Mod+Shift+g". The server checks the shape only; the
+// (src/desktop/commands.ts) to a combination such as "Mod+Shift+g". The server checks the shape only; the
 // renderer knows the commands, the fixed keys and the clashes.
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";

@@ -242,7 +242,7 @@ interface SidebarDeps {
   showUsage(): void;
   trackDisclosure(menu: HTMLDetailsElement): void;
 
-  // Read through `deps` at call time: app.js reassigns these or mounts their modules after the sidebar.
+  // Read through `deps` at call time: app.ts reassigns these or mounts their modules after the sidebar.
   readonly restoringRoute: boolean;
   routeSaveHold: boolean;
   sessionsLoaded: boolean;

@@ -1,4 +1,3 @@
-/// <reference lib="es2024.collection" />
 import type { desktopModelName, ModelCatalog } from "../llm/model-names.js";
 import type { RuntimeConfiguration, RuntimeDescriptor, RuntimeModel, RuntimeSelection } from "../runtime/agent.js";
 import type { Notice } from "./workbench-file-actions.js";
