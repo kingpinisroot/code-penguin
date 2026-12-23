@@ -670,11 +670,13 @@ export async function spawnIsolated(
     const config = child.stdio[4] as Writable;
     config.on("error", () => {});
     config.end([...args.slice(0, -1), ...variables].join("\0") + "\0");
-    const emptyFile = (child.stdio as unknown as Array<Writable | Readable | null | undefined>)[5] as Writable;
+    // Node types only the first five descriptors; the others follow in the order given above.
+    const stdio: ReadonlyArray<Writable | Readable | null | undefined> = child.stdio;
+    const emptyFile = stdio[5] as Writable;
     emptyFile.on("error", () => {});
     emptyFile.end();
     for (const [index, content] of data.entries()) {
-      const pipe = (child.stdio as unknown as Array<Writable | Readable | null | undefined>)[6 + runtimeHandles.length + index] as Writable;
+      const pipe = stdio[6 + runtimeHandles.length + index] as Writable;
       pipe.on("error", () => {});
       pipe.end(content);
     }

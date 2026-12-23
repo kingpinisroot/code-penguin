@@ -262,6 +262,11 @@ export function patchSessionHeader(file: string, patch: (header: Header) => Head
   return rewriteHeader(file, deriveHeader, patch);
 }
 
+/** Redact a header like the `meta` event it is stored as. */
+function redactHeader(header: Partial<SessionEvent>): Header {
+  return redactEvent(header as SessionEvent);
+}
+
 // Shared write queue keyed by file path so concurrent Session instances
 // appending to the same file are serialized.
 const writeQueues = new Map<string, Promise<void>>();
@@ -380,7 +385,7 @@ export async function updateSessionAttachments(
 ): Promise<void> {
   const file = session.filePath;
   await exclusively(file, async () => {
-    await patchSessionHeader(file, (meta) => redactEvent({ ...meta, attachments } as unknown as SessionEvent));
+    await patchSessionHeader(file, (meta) => redactHeader({ ...meta, attachments }));
     session.attachments = [...attachments];
   });
 }
@@ -403,7 +408,7 @@ export async function setSessionWorktree(session: Session, worktree: SessionWork
 
 export async function renameSession(session: Session, title: string): Promise<void> {
   const file = session.filePath;
-  await exclusively(file, () => patchSessionHeader(file, (meta) => redactEvent({ ...meta, title } as unknown as SessionEvent)));
+  await exclusively(file, () => patchSessionHeader(file, (meta) => redactHeader({ ...meta, title })));
 }
 
 async function appendToFile(session: Session, event: SessionEvent) {

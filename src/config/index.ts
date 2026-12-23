@@ -210,7 +210,7 @@ export function setConfigValue(
     throw new Error("Configuration key must not be empty");
   }
   for (const part of parts) assertSafePathSegment(part);
-  const clone: Record<string, unknown> = { ...config };
+  const clone = { ...config };
   let cursor: Record<string, unknown> = clone;
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i];
@@ -219,7 +219,7 @@ export function setConfigValue(
     cursor = cursor[part] as Record<string, unknown>;
   }
   cursor[parts[parts.length - 1]] = value;
-  return clone as unknown as PenguinConfig;
+  return clone;
 }
 
 export async function readUserSettings(penguinHome: string): Promise<PenguinConfig> {
@@ -234,7 +234,7 @@ export async function readUserSettings(penguinHome: string): Promise<PenguinConf
 export function storedHook(value: unknown): HookDef | undefined {
   if (!isPlainObject(value) || typeof value.event !== "string" || typeof value.command !== "string" || !value.command) return undefined;
   const { pluginId: _pluginId, ...hook } = value;
-  return hook as unknown as HookDef;
+  return { ...hook, event: value.event, command: value.command };
 }
 
 /**

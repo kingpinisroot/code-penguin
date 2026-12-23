@@ -91,7 +91,8 @@ async function nodeGlob(
   cap: number,
   isPathDenied?: PathDenyPredicate,
 ): Promise<string[] | null> {
-  const g = (fsp as unknown as { glob?: unknown }).glob;
+  // Only Node.js 22 and later have fs.glob.
+  const { glob: g }: { glob?: unknown } = fsp;
   if (typeof g !== "function") return null;
   try {
     const out: string[] = [];

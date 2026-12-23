@@ -160,6 +160,24 @@ function object(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
+/** Check a parsed plugin registry; each entry's install origin is reduced to its known fields in place. */
+function assertPluginStore(parsed: unknown): asserts parsed is PluginStore {
+  if (!object(parsed) || parsed.version !== 1 || !Array.isArray(parsed.plugins)) throw new Error("Invalid plugin registry.");
+  const ids = new Set<string>();
+  for (const plugin of parsed.plugins) {
+    if (!object(plugin) || typeof plugin.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(plugin.id) ||
+        ids.has(plugin.id) || typeof plugin.enabled !== "boolean" || typeof plugin.installedAt !== "string" ||
+        !Array.isArray(plugin.grantedPermissions) || plugin.grantedPermissions.some((item) => typeof item !== "string")) {
+      throw new Error("Invalid plugin registry entry.");
+    }
+    if (plugin.installOrigin !== undefined) {
+      try { plugin.installOrigin = validateInstallOrigin(plugin.installOrigin); }
+      catch { throw new Error("Invalid plugin registry entry."); }
+    }
+    ids.add(plugin.id);
+  }
+}
+
 function nonempty(value: unknown, max: number): value is string {
   return typeof value === "string" && Boolean(value.trim()) && value.trim().length <= max;
 }
@@ -460,21 +478,8 @@ export class PluginRegistry {
     await this.ensureRoot();
     try {
       const parsed: unknown = JSON.parse(await fs.readFile(this.storeFile, "utf8"));
-      if (!object(parsed) || parsed.version !== 1 || !Array.isArray(parsed.plugins)) throw new Error("Invalid plugin registry.");
-      const ids = new Set<string>();
-      for (const plugin of parsed.plugins) {
-        if (!object(plugin) || typeof plugin.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(plugin.id) ||
-            ids.has(plugin.id) || typeof plugin.enabled !== "boolean" || typeof plugin.installedAt !== "string" ||
-            !Array.isArray(plugin.grantedPermissions) || plugin.grantedPermissions.some((item) => typeof item !== "string")) {
-          throw new Error("Invalid plugin registry entry.");
-        }
-        if (plugin.installOrigin !== undefined) {
-          try { plugin.installOrigin = validateInstallOrigin(plugin.installOrigin); }
-          catch { throw new Error("Invalid plugin registry entry."); }
-        }
-        ids.add(plugin.id);
-      }
-      return parsed as unknown as PluginStore;
+      assertPluginStore(parsed);
+      return parsed;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, plugins: [] };
       throw error;

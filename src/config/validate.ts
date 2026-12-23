@@ -100,12 +100,12 @@ export function validateConfig(
     throw new ConfigError(`${source}: config must be a JSON object`, source);
   }
 
-  const version = (config as unknown as PenguinConfig).version;
+  const version = config.version;
   if (version !== undefined && typeof version !== "number") {
     throw new ConfigError(`${source}: "version" must be a number`, source);
   }
 
-  const model = (config as unknown as PenguinConfig).model;
+  const model = config.model;
   if (model !== undefined) {
     if (!isPlainObject(model)) {
       throw new ConfigError(`${source}: "model" must be an object`, source);
@@ -161,7 +161,7 @@ export function validateConfig(
     }
   }
 
-  const permissions = (config as unknown as PenguinConfig).permissions;
+  const permissions = config.permissions;
   if (permissions !== undefined) {
     if (!isPlainObject(permissions)) {
       throw new ConfigError(`${source}: "permissions" must be an object`, source);
@@ -183,13 +183,12 @@ export function validateConfig(
   }
 
   try {
-    const runtime = config as unknown as PenguinConfig;
-    readRuntimeSettings(runtime.agent, runtime.projectContext);
+    readRuntimeSettings(config.agent, config.projectContext);
   } catch (error) {
     throw new ConfigError(`${source}: ${(error as Error).message}`, source);
   }
 
-  const sandbox = (config as unknown as PenguinConfig).sandbox;
+  const sandbox = config.sandbox;
   if (sandbox !== undefined) {
     if (!isPlainObject(sandbox)) {
       throw new ConfigError(`${source}: "sandbox" must be an object`, source);
@@ -213,36 +212,36 @@ export function validateConfig(
         throw new ConfigError(`${source}: sandbox.${field} must contain nonempty strings.`, source);
       }
     }
-    const runtimeExecutables = (sandbox as unknown as SandboxConfig).runtimeExecutables;
+    const runtimeExecutables = (sandbox as SandboxConfig).runtimeExecutables;
     if (runtimeExecutables?.some((entry) => !path.isAbsolute(entry) && !entry.startsWith("~/"))) {
       throw new ConfigError(`${source}: sandbox.runtimeExecutables entries must be absolute paths or start with ~/.`, source);
     }
-    const readPaths = (sandbox as unknown as SandboxConfig).readPaths;
+    const readPaths = (sandbox as SandboxConfig).readPaths;
     if (readPaths?.some((entry) => !path.isAbsolute(entry) && !entry.startsWith("~/"))) {
       throw new ConfigError(`${source}: sandbox.readPaths entries must be absolute paths or start with ~/.`, source);
     }
   }
 
-  validateContextConfig(config as unknown as PenguinConfig, source);
+  validateContextConfig(config, source);
 
-  const maxTurns = (config as unknown as { maxTurns?: unknown }).maxTurns;
+  const maxTurns = config.maxTurns;
   if (maxTurns !== undefined && (typeof maxTurns !== "number" || !Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 500)) {
     throw new ConfigError(`${source}: "maxTurns" must be an integer between 1 and 500`, source);
   }
-  const autoContinue = (config as unknown as { autoContinue?: unknown }).autoContinue;
+  const autoContinue = config.autoContinue;
   if (autoContinue !== undefined && (typeof autoContinue !== "number" || !Number.isInteger(autoContinue) || autoContinue < 0 || autoContinue > 10)) {
     throw new ConfigError(`${source}: "autoContinue" must be an integer between 0 and 10`, source);
   }
-  const mcpServers = (config as unknown as PenguinConfig).mcpServers;
+  const mcpServers = config.mcpServers;
   if (mcpServers !== undefined) {
     if (!isPlainObject(mcpServers)) throw new ConfigError(`${source}: "mcpServers" must be an object`, source);
     for (const [name, raw] of Object.entries(mcpServers)) {
       if (!isPlainObject(raw)) throw new ConfigError(`${source}: MCP server "${name}" must be an object`, source);
-      const server = raw as unknown as McpServerConfig;
+      const server = raw as Partial<McpServerConfig>;
       if (server.catalogId !== undefined && (typeof server.catalogId !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(server.catalogId))) {
         throw new ConfigError(`${source}: MCP server "${name}" has an invalid catalog ID`, source);
       }
-      if (!["stdio", "http"].includes(server.transport)) {
+      if (server.transport !== "stdio" && server.transport !== "http") {
         throw new ConfigError(`${source}: MCP server "${name}" has an unsupported transport`, source);
       }
       if (server.authType !== undefined && !["bearer", "basic", "api-key", "header"].includes(server.authType)) {
@@ -283,7 +282,7 @@ export function validateConfig(
   }
 }
 
-function validateContextConfig(config: PenguinConfig, source: string): void {
+function validateContextConfig(config: Partial<PenguinConfig>, source: string): void {
   const positive = (value: unknown, max: number) => value === undefined || (Number.isInteger(value) && (value as number) > 0 && (value as number) <= max);
   const compaction = config.compaction;
   if (compaction !== undefined) {
@@ -338,7 +337,7 @@ function validateContextConfig(config: PenguinConfig, source: string): void {
 
 export function validateSecretNotStored(config: unknown, source: string): void {
   if (!isPlainObject(config)) return;
-  const model = (config as unknown as PenguinConfig).model;
+  const model = config.model;
   if (isPlainObject(model) && (model as ModelConfig).apiKeyEnv !== undefined) {
     const keys = Object.keys(model as Record<string, unknown>);
     for (const k of keys) {
