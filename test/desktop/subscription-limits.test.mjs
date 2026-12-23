@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { resetSubscriptionLimitsCache, SUBSCRIPTION_PROBE, subscriptionLimits } from "../../src/desktop/subscription-limits.ts";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const SECRET = "private@example.test";
 
@@ -45,7 +46,7 @@ async function setup(t, clis) {
   await writeFile(join(root, "log.jsonl"), "");
   const install = async (name, spec) => {
     await writeFile(join(root, `${name}.json`), JSON.stringify(spec));
-    await writeFile(join(bin, name), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "peer.mjs")}" ${name} "$@"\n`, { mode: 0o700 });
+    await writeFile(join(bin, name), nodeLauncher(join(root, "peer.mjs"), name), { mode: 0o700 });
   };
   for (const [name, spec] of Object.entries(clis)) await install(name, spec);
   process.env.PATH = bin;

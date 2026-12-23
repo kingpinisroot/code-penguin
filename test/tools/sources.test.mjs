@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse, relative } from "node:path";
 import { test } from "node:test";
 import { sourceList, sourceRead } from "../../src/tools/sources.ts";
 
@@ -24,6 +24,26 @@ test("source tools expose bounded read-only views and reject escapes", async (t)
   await assert.rejects(sourceRead({ sourceId: "project-ref", path: "../../outside.txt" }, sources), /outside source/);
   await assert.rejects(sourceRead({ sourceId: "project-ref", path: "escape/secret" }, sources), /Symlink/);
   await assert.rejects(sourceRead({ sourceId: "project-ref", path: ".env" }, sources, (file) => file.endsWith("/.env")), /deny rules/);
+});
+
+test("a source ends at its own folder, whatever its name", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-source-edge-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const folder of ["attached/..notes", "attached-evil"]) await mkdir(join(root, folder), { recursive: true });
+  await writeFile(join(root, "attached", "..notes", "todo.txt"), "inside\n");
+  await writeFile(join(root, "attached-evil", "todo.txt"), "outside\n");
+  const read = (path, source, isDenied) => sourceRead({ sourceId: "ref", path },
+    [{ id: "ref", name: "ref", path: source, kind: "folder", scope: "project" }], isDenied);
+
+  assert.equal((await read("..notes/todo.txt", join(root, "attached"))).content, "inside\n");
+  await assert.rejects(read("../attached-evil/todo.txt", join(root, "attached")), /outside source/);
+  await assert.rejects(read("..", join(root, "attached")), /outside source/);
+
+  // The file system root can be attached like any other folder. Deny rules still apply below it.
+  const top = parse(root).root;
+  const file = join(root, "attached", "..notes", "todo.txt");
+  assert.equal((await read(relative(top, file), top)).content, "inside\n");
+  await assert.rejects(read(relative(top, file), top, (candidate) => candidate === file), /deny rules/);
 });
 
 test("a single-file source reads without a child path", async (t) => {

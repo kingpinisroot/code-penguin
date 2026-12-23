@@ -8,6 +8,7 @@ import { capabilityInventory, CapabilityStore, resolveCapabilities, nativeCapabi
 import { prepareRuntimeMcp, sharedMcpRuntimes } from "../../src/desktop/runtime-mcp.ts";
 import { runtimes } from "../../src/runtime/registry.ts";
 import { startDesktop } from "../../src/desktop/server.ts";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const skill = { id: "guide", name: "Guide", description: "Fixture", instructions: "private-body" };
 const config = {
@@ -64,7 +65,7 @@ test("desktop resolves persisted choices per runtime and workspace without retur
   const oldPath = process.env.PATH;
   process.env.PATH = root + ":" + oldPath;
   t.after(() => { process.env.PATH = oldPath; });
-  await writeFile(join(root, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+  await writeFile(join(root, "codex"), nodeLauncher(peer), { mode: 0o700 });
   const prefs = { skills: [skill], hooks: config.hooks, mcp: { safe: { ...config.mcpServers.safe, authType: "bearer", authToken: "encrypted-private" } } };
   const { server, url } = await startDesktop({ cwd: workspace, preferences: { get: () => prefs, keyStorage: () => true } });
   t.after(() => { server.closeAllConnections(); server.close(); });

@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { DEFAULT_DENY_PATHS, SandboxManager } from "../sandbox/manager.js";
 import { resolveToolPath } from "../tools/fsutil.js";
+import { isInside, relativeInside } from "../util/pathContainment.js";
 
 export const CHECKPOINTS_DIR_NAME = "checkpoints";
 export const DEFAULT_MAX_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -72,11 +73,6 @@ function nowIso(): string {
 
 function safeId(): string {
   return `${Date.now().toString(36)}-${crypto.randomBytes(6).toString("hex")}`;
-}
-
-function isSubpath(child: string, parent: string): boolean {
-  const rel = path.relative(parent, child);
-  return !!rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function isExcluded(rel: string): boolean {
@@ -287,7 +283,7 @@ export class CheckpointStore {
   private async denyPredicate(workspace: string, denyPaths: string[]): Promise<(abs: string) => boolean> {
     const sandbox = new SandboxManager("workspace-write", denyPaths, workspace);
     const root = await fsPromises.realpath(checkpointRoot(this.options));
-    return (abs) => abs === root || isSubpath(abs, root) || sandbox.isPathDenied(abs);
+    return (abs) => isInside(root, abs) || sandbox.isPathDenied(abs);
   }
 
   async rewind(id: string, confirm: string): Promise<void> {
@@ -334,7 +330,7 @@ export class CheckpointStore {
     for (const file of meta.files) {
       const rel = file?.rel;
       if (typeof rel !== "string" || path.isAbsolute(rel) || path.normalize(rel) !== rel ||
-          !isSubpath(path.resolve(workspace, rel), workspace) || capturedRelPaths.has(rel)) {
+          !relativeInside(workspace, path.resolve(workspace, rel)) || capturedRelPaths.has(rel)) {
         throw new Error(`Checkpoint ${id}: invalid or duplicate manifest path`);
       }
       capturedRelPaths.add(rel);

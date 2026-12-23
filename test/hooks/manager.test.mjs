@@ -12,11 +12,12 @@ import { fileURLToPath } from "node:url";
 
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { HookManager, MAX_HOOK_CONTEXT } from "../../src/hooks/manager.ts";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, "fixture-hook.mjs");
 const hostSandbox = () => new SandboxManager("off", []);
-const hostHooks = (options = {}) => new HookManager({ ...options, sandbox: hostSandbox() });
+const hostHooks = (options = {}) => new HookManager({ ...options, env: killableEnv(options.env), sandbox: hostSandbox() });
 
 function hook(event, mode, extraArgs = [], extra = {}) {
   const args = [fixture, mode, ...extraArgs]

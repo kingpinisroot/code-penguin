@@ -11,6 +11,7 @@ import type { SkillConfig } from "../config/index.js";
 import type { SubagentDef } from "../subagents/index.js";
 import { HOOK_EVENTS, type HookDef, type HookEvent } from "../hooks/index.js";
 import { isSafeHookMatcher } from "../hooks/manager.js";
+import { isInside } from "../util/pathContainment.js";
 
 export const PLUGIN_MANIFEST = "penguin-plugin.json";
 const MAX_MANIFEST_BYTES = 256 * 1024;
@@ -288,7 +289,7 @@ function materialize(manifest: PluginManifest, pluginRoot: string, pluginData: s
     value && Object.fromEntries(Object.entries(value).map(([key, item]) => [key, expand(item)]));
   const inside = (relative: string) => {
     const absolute = path.resolve(pluginRoot, relative);
-    if (absolute !== pluginRoot && !absolute.startsWith(pluginRoot + path.sep)) invalid("Plugin component path escapes the plugin directory.");
+    if (!isInside(pluginRoot, absolute)) invalid("Plugin component path escapes the plugin directory.");
     return absolute;
   };
   return {

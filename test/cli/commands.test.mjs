@@ -67,6 +67,18 @@ test("help and version are successful and identify Code Penguin", async () => {
   assert.equal(version.stdout.trim(), `penguin version ${metadata.version}`);
 });
 
+test("session list keeps its JSON output clean when a session file is damaged", async (t) => {
+  const sessions = join(await workspace(t), "home", "sessions");
+  await mkdir(sessions, { recursive: true });
+  await writeFile(join(sessions, "healthy.jsonl"), `${JSON.stringify({ workspace: "/repo", title: "Healthy" })}\n`);
+  await writeFile(join(sessions, "damaged.jsonl"), "{");
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const listed = await invoke(["session", "list", "--all", "--json"]);
+  assert.equal(listed.code, 0);
+  assert.deepEqual(JSON.parse(listed.stdout).map((session) => session.id), ["healthy"]);
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [["warning: skipped session file damaged.jsonl: invalid JSON on line 1"]]);
+});
+
 test("a run emits one JSON result and persists a resumable session", async (t) => {
   const root = await workspace(t, true);
   const first = await invoke([

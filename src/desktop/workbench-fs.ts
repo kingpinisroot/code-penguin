@@ -8,6 +8,7 @@ import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { IGNORE_DIRS } from "../tools/fsutil.js";
+import { isInside } from "../util/pathContainment.js";
 import { RequestError } from "./request.js";
 
 export const WORKBENCH_LIMITS = Object.freeze({
@@ -117,10 +118,7 @@ export function normalizeRelativePath(input: unknown, required: boolean): string
   return parts.join("/");
 }
 
-export function isInside(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
-}
+export { isInside };
 
 export function toRelative(root: string, target: string): string {
   return path.relative(root, target).split(path.sep).join("/");

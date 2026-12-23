@@ -34,6 +34,27 @@ test("application host speaks NDJSON without requiring a terminal", async () => 
   }
 });
 
+test("a damaged session file neither breaks the terminal UI's list nor prints over its screen", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-host-damaged-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  await fs.mkdir(path.join(home, "sessions"));
+  await fs.writeFile(path.join(home, "sessions", "healthy.jsonl"), `${JSON.stringify({ workspace: "/repo", title: "Healthy" })}\n`);
+  await fs.writeFile(path.join(home, "sessions", "damaged.jsonl"), "{");
+  // The UI starts its backend with stderr inherited, so this process must not write there.
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let text = "";
+  output.on("data", (chunk) => { text += chunk.toString(); });
+  const host = runApplicationHost({ stdin: input, stdout: output, stderr: new PassThrough(), cwd: home, env: process.env, penguinHome: home }, async () => 0);
+  input.write(JSON.stringify({ id: "list", type: "listSessions" }) + "\n");
+  input.write(JSON.stringify({ id: "stop", type: "shutdown" }) + "\n");
+  await host;
+  const reply = text.trim().split("\n").map((line) => JSON.parse(line)).find((item) => item.id === "list");
+  assert.deepEqual(reply.data.map((session) => session.id), ["healthy"]);
+  assert.equal(warn.mock.callCount(), 0);
+});
+
 test("operation IDs and backend run IDs deduplicate reconnect retries, including new sessions", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-run-host-"));
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-run-workspace-"));

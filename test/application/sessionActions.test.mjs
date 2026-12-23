@@ -9,6 +9,7 @@ import { createSessionActions } from "../../src/application/sessionActions.ts";
 import { claimSessionRun } from "../../src/application/sessionRunLease.ts";
 import { loadConfig, saveUserConfig } from "../../src/config/index.ts";
 import { appendSessionEvent, chatSettings, createSession, listSessions, loadSession, sessionHistoryActions } from "../../src/sessions/index.ts";
+import { killableServerEnv } from "../fixtures/childProcess.mjs";
 
 async function fixture(t, invokeMain = async () => assert.fail("unexpected runtime call")) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-actions-"));
@@ -91,7 +92,7 @@ test("the MCP command probes a configured server and reports its real tool inven
   await saveUserConfig(penguinHome, {
     version: 1,
     sandbox: { mode: "off" },
-    mcpServers: { fixture: { transport: "stdio", command: process.execPath,
+    mcpServers: { fixture: { transport: "stdio", command: process.execPath, env: killableServerEnv,
       args: [fileURLToPath(new URL("../mcp/fakeServer.mjs", import.meta.url))] } },
   });
   const { message } = await actions.execute("mcp", { args: "test fixture" });

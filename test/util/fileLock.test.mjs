@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFile } from "node:child_process";
 import { spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const execFileAsync = promisify(execFile);
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -61,7 +62,7 @@ test("cross-process file locks prevent concurrent read-modify-write loss", async
     await Promise.all(Array.from({ length: 8 }, (_, index) => execFileAsync(
       process.execPath,
       ["--import", "tsx", "--input-type=module", "--eval", worker, lockPath, dataPath, String(index)],
-      { timeout: 10_000 },
+      { env: killableEnv(), timeout: 10_000 },
     )));
     assert.deepEqual((await fs.readFile(dataPath, "utf8")).trim().split("\n").sort(), [
       "0", "1", "2", "3", "4", "5", "6", "7",
@@ -120,7 +121,8 @@ test("competing stale-lock reapers do not delete a replacement live lock", async
 
   const children = [];
   const startWorker = (role) => {
-    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", worker, lockPath, role, markers], { stdio: "ignore" });
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", worker, lockPath, role, markers],
+      { env: killableEnv(), stdio: "ignore" });
     const exited = new Promise((resolve, reject) => {
       child.once("error", reject);
       child.once("exit", (code, signal) => code === 0 ? resolve() : reject(new Error(`${role} exited with ${signal ?? code}`)));

@@ -4,6 +4,7 @@ import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import type { AgentSource } from "../sources.js";
 import { readBoundedFile } from "../util/fsx.js";
+import { isInside } from "../util/pathContainment.js";
 
 const IGNORED = new Set([".git", "node_modules", "dist", ".penguin", ".aws"]);
 const MAX_SOURCE_OUTPUT = 200_000;
@@ -60,7 +61,7 @@ async function sourcePath(source: AgentSource, input = "."): Promise<string> {
     ? ""
     : input;
   const target = path.resolve(root, relative);
-  if (target !== root && !target.startsWith(root + path.sep)) throw new Error("Path outside source.");
+  if (!isInside(root, target)) throw new Error("Path outside source.");
   let current = source.kind === "file" ? path.dirname(root) : root;
   const parts = source.kind === "file" ? [path.basename(root)] : path.relative(root, target).split(path.sep).filter(Boolean);
   for (const part of parts) {

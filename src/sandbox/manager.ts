@@ -12,6 +12,7 @@ const { lstatSync, readlinkSync, realpathSync } = nativeFsSync;
 import type { EnforcementReport, ProcessCompletion, SandboxExecution, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { resolveRuntimeVisibility } from "./runtime.js";
+import { isInside, relativeInside } from "../util/pathContainment.js";
 
 export const DEFAULT_DENY_PATHS = [
   "~/.ssh", "~/.gnupg", "~/.config", "~/.local/share/keyrings", "~/.password-store",
@@ -152,7 +153,7 @@ export class SandboxManager {
 
   /** True inside a verified active plugin directory (read-only for tools and shells). */
   private inPluginRoot(target: string): boolean {
-    return this.pluginRoots?.some((root) => isWithin(root, target)) ?? false;
+    return this.pluginRoots?.some((root) => isInside(root, target)) ?? false;
   }
 
   /**
@@ -217,13 +218,13 @@ export class SandboxManager {
     if (this.mode === "off") return;
     if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
 
-    if (!isWithin(this.workspaceRoot, resolved)) {
+    if (!isInside(this.workspaceRoot, resolved)) {
       throw new Error(`Sandbox: path outside workspace (${this.mode}): ${resolved}`);
     }
     // A symlink inside the workspace may point anywhere; the write lands on
     // its real target, which must stay inside the real workspace.
     const workspace = realPathOrUndefined(this.workspaceRoot) ?? this.workspaceRoot;
-    if (!isWithin(workspace, real)) {
+    if (!isInside(workspace, real)) {
       throw new Error(`Sandbox: path resolves outside workspace (${this.mode}): ${resolved} -> ${real}`);
     }
   }
@@ -291,9 +292,8 @@ export class SandboxManager {
     const runtime = await resolveRuntimeVisibility(this.policy.runtimeExecutables, this.policy, env,
       workingDirectory, command, args);
     const projectPath = (value: string) => {
-      if (!path.isAbsolute(value)) return value;
-      const relative = path.relative(this.workspaceRoot, value);
-      return relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) ? value : path.join("/workspace", relative);
+      const relative = path.isAbsolute(value) ? relativeInside(this.workspaceRoot, value) : undefined;
+      return relative === undefined ? value : path.join("/workspace", relative);
     };
     const child = await this.provider.execute({
       command: projectPath(runtime.command ?? command), args: args.map(projectPath), cwd: workingDirectory,
@@ -397,10 +397,6 @@ function verifiedPluginRoots(roots: readonly string[], stateDirectory: string): 
     if (path.dirname(resolved) === path.join(stateDirectory, "plugins")) verified.add(resolved);
   }
   return [...verified];
-}
-
-function isWithin(root: string, target: string): boolean {
-  return target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 }
 
 function realPathOrUndefined(target: string): string | undefined {

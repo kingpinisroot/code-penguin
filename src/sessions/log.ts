@@ -67,11 +67,16 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code;
 
+/** A file that cannot be used as a session. `reason` is safe to show: unlike `message`, it never quotes the file. */
+export class SessionFileError extends Error {
+  constructor(message: string, readonly reason: string) { super(message); }
+}
+
 function parseLine(line: string, file: string, lineNo: number): unknown {
   try {
     return JSON.parse(line);
   } catch (err) {
-    throw new Error(`Malformed JSONL at ${file}:${lineNo}: ${(err as SyntaxError).message}`);
+    throw new SessionFileError(`Malformed JSONL at ${file}:${lineNo}: ${(err as SyntaxError).message}`, `invalid JSON on line ${lineNo}`);
   }
 }
 
@@ -215,12 +220,12 @@ async function readFirstLine(file: string): Promise<{ stored: Header; lineBytes:
   const handle = await fsPromises.open(file, "r");
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) throw new Error(`Not a session file: ${file}`);
+    if (!stat.isFile()) throw new SessionFileError(`Not a session file: ${file}`, "not a regular file");
     const chunks: Buffer[] = [];
     let length = 0;
     for (;;) {
       const chunk = Buffer.allocUnsafe(Math.min(HEADER_CHUNK_BYTES, MAX_HEADER_BYTES - length));
-      if (!chunk.length) throw new Error(`Session header is too long: ${file}`);
+      if (!chunk.length) throw new SessionFileError(`Session header is too long: ${file}`, "header is too long");
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, length);
       if (!bytesRead) break;
       const newline = chunk.subarray(0, bytesRead).indexOf(0x0a);
@@ -229,9 +234,9 @@ async function readFirstLine(file: string): Promise<{ stored: Header; lineBytes:
       if (newline >= 0) break;
     }
     const line = Buffer.concat(chunks).toString("utf8");
-    if (!line) throw new Error(`Empty session file: ${file}`);
+    if (!line) throw new SessionFileError(`Empty session file: ${file}`, "header is missing");
     const stored = parseLine(line, file, 1);
-    if (!isObject(stored)) throw new Error(`Invalid session meta at ${file}:1`);
+    if (!isObject(stored)) throw new SessionFileError(`Invalid session meta at ${file}:1`, "header is not a JSON object");
     return { stored, lineBytes: length, stat: { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs } };
   } finally {
     await handle.close().catch(() => undefined);

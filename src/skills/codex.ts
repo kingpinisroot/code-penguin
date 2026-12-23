@@ -5,6 +5,7 @@ import path from "node:path";
 import type { SkillConfig } from "../config/index.js";
 import { parseSkillMarkdown } from "../plugins/markdown.js";
 import { findSkillIcon } from "./icon.js";
+import { isInside } from "../util/pathContainment.js";
 
 /**
  * Where a discovered skill lives:
@@ -66,11 +67,6 @@ async function readManifest(file: string, limit: number) {
   } finally { await entry.close(); }
 }
 
-function inside(root: string, file: string) {
-  const relative = path.relative(root, file);
-  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
-}
-
 export async function discoverCodexSkills(options: DiscoveryOptions, nativeIds: readonly string[] = []): Promise<CodexSkill[]> {
   const env = options.env ?? process.env;
   const home = env.HOME || homedir();
@@ -96,7 +92,7 @@ export async function discoverCodexSkills(options: DiscoveryOptions, nativeIds: 
   const skills: CodexSkill[] = [];
   for (const { directory, root: repoRoot, trusted, location } of paths) {
     const canonical = await realpath(directory).catch(() => undefined);
-    if (!canonical || directories.has(canonical) || (repoRoot && !inside(repoRoot, canonical))) continue;
+    if (!canonical || directories.has(canonical) || (repoRoot && !isInside(repoRoot, canonical))) continue;
     directories.add(canonical);
     const entries = await readdir(canonical, { withFileTypes: true }).catch(() => []);
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -105,7 +101,7 @@ export async function discoverCodexSkills(options: DiscoveryOptions, nativeIds: 
       const taken = names.has(id);
       if (taken && !options.shadowed) continue;
       const folder = await realpath(path.join(canonical, id)).catch(() => undefined);
-      if (!folder || (repoRoot && !inside(repoRoot, folder))) continue;
+      if (!folder || (repoRoot && !isInside(repoRoot, folder))) continue;
       const sourcePath = path.join(folder, "SKILL.md");
       if (manifests.has(sourcePath) || options.isPathDenied?.(sourcePath)) continue;
       try {

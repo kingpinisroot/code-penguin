@@ -99,7 +99,8 @@ export async function runApplicationHost(options: {
         case "listSessions": {
           const projectId = typeof payload.projectId === "string" ? payload.projectId : undefined;
           const { projects } = await loadProjectRegistry(penguinHome);
-          data = await listSessions({ penguinHome, projectId, projects });
+          // The terminal UI starts this process with its own stderr, so a warning would draw over the screen.
+          data = await listSessions({ penguinHome, projectId, projects, warnCorrupt: false });
           break;
         }
         case "loadSession": {

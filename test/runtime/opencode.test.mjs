@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { opencodeConfigContent, opencodeProfile, opencodeRuntime, resetOpencodeModelCache, OPENCODE_SIGN_IN } from "../../src/runtime/opencode.ts";
 import { runtimeEnvironment, runtimeExecutable } from "../../src/runtime/rpc.ts";
 import { isExternalRuntime } from "../../src/runtime/agent.ts";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const peer = fileURLToPath(new URL("./acp-peer.mjs", import.meta.url));
 
@@ -88,7 +89,7 @@ async function fixture(t) {
   await mkdir(bin);
   for (const name of ["workspace", "provider-auth"]) await mkdir(join(root, name));
   await writeFile(log, "");
-  await writeFile(join(bin, "opencode"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "--log=${log}" "$@"\n`, { mode: 0o700 });
+  await writeFile(join(bin, "opencode"), nodeLauncher(peer, `--log=${log}`), { mode: 0o700 });
   const saved = Object.fromEntries(["PATH", "OPENCODE_FIXTURE", "OPENAI_API_KEY", "CLAUDE_CODE_FIXTURE", "ANTHROPIC_BASE_URL",
     "OPENCODE_CONFIG_CONTENT", "HOME"].map((name) => [name, process.env[name]]));
   Object.assign(process.env, { PATH: `${bin}:${saved.PATH}`, OPENCODE_FIXTURE: "1", OPENAI_API_KEY: "fixture-openai",

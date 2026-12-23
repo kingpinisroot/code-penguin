@@ -3,6 +3,7 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { ConfigError } from "./validate.js";
+import { isInside } from "../util/pathContainment.js";
 
 /* ------------------------------------------------------------------ */
 /* project trust                                                      */
@@ -117,7 +118,7 @@ async function isUnsafeTrustFolder(folder: string): Promise<boolean> {
   if (candidate === path.parse(candidate).root) return true;
   const homes = await folderSpellings(homedir());
   if (process.env.HOME && path.isAbsolute(process.env.HOME)) homes.push(...await folderSpellings(process.env.HOME));
-  if (homes.some((home) => folderContains(candidate, home))) return true;
+  if (homes.some((home) => isInside(candidate, home))) return true;
   const temps = (await Promise.all(systemTempFolders().map((folder) => folderSpellings(folder)))).flat();
   return temps.includes(candidate);
 }
@@ -148,11 +149,6 @@ export async function readTrustedProjects(penguinHome: string): Promise<TrustedF
   catch { return []; }
 }
 
-function folderContains(folder: string, target: string): boolean {
-  const relative = path.relative(folder, target);
-  return relative === "" || (relative.split(path.sep)[0] !== ".." && !path.isAbsolute(relative));
-}
-
 /**
  * Whether a workspace is trusted. `forced` (the launcher's trust option) and the
  * environment variable trust every workspace; otherwise the workspace's real
@@ -167,7 +163,7 @@ export async function projectTrust(penguinHome: string, workspace: string,
   const unsafe = await Promise.all(listed.map((item) => isUnsafeTrustFolder(item.path)));
   const folders = listed.filter((_, index) => !unsafe[index]);
   const exact = folders.find((item) => item.path === real);
-  const parent = exact ? undefined : folders.filter((item) => folderContains(item.path, real))
+  const parent = exact ? undefined : folders.filter((item) => isInside(item.path, real))
     .sort((a, b) => b.path.length - a.path.length)[0];
   const match = exact ?? parent;
   return {

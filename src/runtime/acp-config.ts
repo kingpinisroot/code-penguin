@@ -3,11 +3,11 @@ import { VERSION } from "../version.js";
 import type { RuntimeConfiguration, RuntimeModel, RuntimePolicy, RuntimeTurn } from "./agent.js";
 import { ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
 import { array, object, runtimeExecutable, runtimeRpc, string, type RuntimeEnvironment } from "./rpc.js";
+import { isInside } from "../util/pathContainment.js";
 
+/** Whether a path reported by a runtime is `root` or inside it. Anything but an absolute path is refused. */
 export function inside(root: string, file: string) {
-  if (!path.isAbsolute(file)) return false;
-  const relative = path.relative(path.resolve(root), path.resolve(file));
-  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+  return path.isAbsolute(file) && isInside(root, file);
 }
 
 /** The select option of one category in an ACP `configOptions` list. */

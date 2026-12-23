@@ -11,6 +11,7 @@ import { codexRequest } from "../../src/runtime/codex-interactions.ts";
 import { ORCHESTRATOR_TOOL_SPECS } from "../../src/runtime/orchestrator-tools.ts";
 import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
 import { promisify } from "node:util";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const execFileAsync = promisify(execFile);
 const codexAvailable = spawnSync("codex", ["--version"], { stdio: "ignore" }).status === 0;
@@ -29,7 +30,7 @@ test("the Codex adapter uses methods and fields present in the official App Serv
     // Check serialized adapter messages against generated vendor types, including
     // required nested fields. No authenticated vendor thread is opened.
     const peer = fileURLToPath(new URL("./peer.mjs", import.meta.url));
-    await writeFile(join(directory, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+    await writeFile(join(directory, "codex"), nodeLauncher(peer), { mode: 0o700 });
     const old = process.env.PATH;
     process.env.PATH = directory + ":" + old;
     t.after(() => { process.env.PATH = old; });
@@ -139,7 +140,7 @@ async function codexFixture(t) {
   const peer = fileURLToPath(new URL("./peer.mjs", import.meta.url));
   const bin = join(directory, "bin");
   await mkdir(bin);
-  await writeFile(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+  await writeFile(join(bin, "codex"), nodeLauncher(peer), { mode: 0o700 });
   const old = process.env.PATH;
   process.env.PATH = bin + ":" + old;
   t.after(() => { process.env.PATH = old; });

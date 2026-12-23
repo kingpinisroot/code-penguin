@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { compileGlob, matchesGlob, matchesAnyGlob } from "../../src/util/glob.ts";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const execFileAsync = promisify(execFile);
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -92,7 +93,7 @@ test("adversarial patterns and long paths finish quickly in a killable process",
   `;
   const { stdout } = await execFileAsync(process.execPath,
     ["--import", "tsx", "--input-type=module", "--eval", worker, globModule],
-    { timeout: 20_000, killSignal: "SIGKILL" });
+    { env: killableEnv(), timeout: 20_000, killSignal: "SIGKILL" });
   const { results, ms } = JSON.parse(stdout);
   assert.deepEqual(results, [false, false, false, false, false, false]);
   assert.ok(ms < 5_000, `adversarial globs took ${ms}ms`);

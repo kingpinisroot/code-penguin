@@ -20,6 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { LFS_FILTER } from "../sandbox/git-metadata.js";
 import { redactSecretsInString } from "../sessions/index.js";
+import { isInside } from "../util/pathContainment.js";
 import { gitDiff, normalizeRelativePath, workspaceRoot, WorkbenchError, type WorkbenchErrorCode, type WorkbenchScope } from "./workbench.js";
 
 export const GIT_WRITE_LIMITS = Object.freeze({
@@ -162,10 +163,6 @@ interface Repo {
   gitDir: string;
 }
 
-const inside = (parent: string, child: string) => {
-  const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-};
 const real = (file: string) => fs.realpath(file).catch(() => path.resolve(file));
 const redirected = () => new WorkbenchError(409, "unsafe_repository_config",
   "This workspace's Git folder points to another repository or working tree. Review .git and .git/config, or use a terminal.",
@@ -188,7 +185,7 @@ async function openRepo(scope: GitWriteScope, signal?: AbortSignal): Promise<Rep
   if (!path.isAbsolute(rawTop) || !path.isAbsolute(rawGitDir)) throw new WorkbenchError(500, "git_failed", "Git could not open this repository.");
   const [toplevel, gitDir] = await Promise.all([real(rawTop), real(rawGitDir)]);
   // core.worktree can move the working tree anywhere: it must contain the workspace.
-  if (!inside(toplevel, root)) throw redirected();
+  if (!isInside(toplevel, root)) throw redirected();
   // A .git file can name any Git folder. Accept the repository's own .git, a linked worktree whose
   // Git folder points back here, or a submodule whose Git folder names this working tree.
   if (gitDir !== await real(path.join(toplevel, ".git"))) {
@@ -241,7 +238,7 @@ async function assertSafeConfig(repo: Repo, signal?: AbortSignal): Promise<void>
       // A hooks folder inside the repository (husky) runs like .git/hooks; anything else is refused.
       // `~user/...` is refused outright: Git expands it to another user's home.
       const resolved = path.resolve(repo.toplevel, value.replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
-      if (!value || value.startsWith("~") && !/^~(?:\/|$)/.test(value) || !inside(repo.toplevel, resolved)) unsafe.add(key);
+      if (!value || value.startsWith("~") && !/^~(?:\/|$)/.test(value) || !isInside(repo.toplevel, resolved)) unsafe.add(key);
       continue;
     }
     if (key === "core.bare") {
@@ -534,8 +531,7 @@ export async function gitCommitPreview(scope: GitWriteScope, input: { paths?: un
   if (index.code !== 0) throw failure(500, "git_failed", "Git could not read the staged files.", index);
   const hidden = index.stdout.split("\0").filter(Boolean).filter((file) => {
     const absolute = path.join(repo.toplevel, file);
-    const relative = path.relative(repo.root, absolute);
-    return relative.startsWith("..") || path.isAbsolute(relative) || scope.isDenied(absolute);
+    return !isInside(repo.root, absolute) || scope.isDenied(absolute);
   });
   if (hidden.length) {
     throw new WorkbenchError(409, "hidden_staged_files",

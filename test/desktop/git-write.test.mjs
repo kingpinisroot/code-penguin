@@ -349,6 +349,16 @@ test("a commit preview refuses staged files the card could not show", async (t) 
   await assert.rejects(gitCommitPreview(sub, {}), code("hidden_staged_files"), "a.txt is staged outside sub/");
   sh(dir, "restore", "--staged", "a.txt");
   assert.deepEqual((await gitCommitPreview(sub, {})).files, [{ path: "inside.txt", status: "A" }]);
+
+  // Whole folder names decide: sub-evil/ is outside sub/, a name that only starts with two dots is inside.
+  await mkdir(join(dir, "sub", "..notes"));
+  await writeFile(join(dir, "sub", "..notes", "todo.txt"), "in\n");
+  sh(dir, "add", "sub/..notes/todo.txt");
+  assert.deepEqual((await gitCommitPreview(sub, {})).files.map((file) => file.path).sort(), ["..notes/todo.txt", "inside.txt"]);
+  await mkdir(join(dir, "sub-evil"));
+  await writeFile(join(dir, "sub-evil", "x.txt"), "out\n");
+  sh(dir, "add", "sub-evil/x.txt");
+  await assert.rejects(gitCommitPreview(sub, {}), code("hidden_staged_files"));
 });
 
 test("partial hunk staging refuses splits Git cannot represent and leaves mode changes out", async (t) => {

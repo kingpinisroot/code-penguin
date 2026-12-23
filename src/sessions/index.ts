@@ -247,11 +247,25 @@ export interface LoadSessionOptions {
   workspace?: string;
 }
 
+/** A `.jsonl` file in the sessions folder that cannot be listed. */
+export interface CorruptSessionFile {
+  /** File name without `.jsonl`. */
+  id: string;
+  /** Path of the file, exactly as it is on disk. */
+  file: string;
+  /** Fixed wording or an error code; never quotes the file. */
+  reason: string;
+}
+
 export interface ListSessionsOptions {
   penguinHome?: string;
   workspace?: string;
   projectId?: string;
   projects?: readonly { id: string; workspace: string | null }[];
+  /** Called on every listing for each file it had to leave out. The filters above cannot apply: its project is unknown. */
+  onCorrupt?: (entry: CorruptSessionFile) => void;
+  /** Also print a `console.warn` line, once per file and process. Default true. */
+  warnCorrupt?: boolean;
 }
 
 export interface DeleteSessionOptions {

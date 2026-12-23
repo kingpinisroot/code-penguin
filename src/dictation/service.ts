@@ -110,8 +110,12 @@ function validSettings(value: unknown, models: readonly SpeechModel[]): Dictatio
 
 /** The worker needs the graphics driver's variables, and no API key. */
 function workerEnv(): NodeJS.ProcessEnv {
-  const keep = /^(PATH|HOME|LANG|LC_.*|TMPDIR|DISPLAY|WAYLAND_DISPLAY|XDG_(RUNTIME|CACHE|DATA|CONFIG)_(DIR|HOME|DIRS)|LD_LIBRARY_PATH|VK_.*|MESA_.*|__NV_.*|__GLX_.*|DRI_PRIME|NODE_V8_COVERAGE)$/;
-  return { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => keep.test(name))), ELECTRON_RUN_AS_NODE: "1" };
+  const keep = /^(PATH|HOME|LANG|LC_.*|TMPDIR|DISPLAY|WAYLAND_DISPLAY|XDG_(RUNTIME|CACHE|DATA|CONFIG)_(DIR|HOME|DIRS)|LD_LIBRARY_PATH|VK_.*|MESA_.*|__NV_.*|__GLX_.*|DRI_PRIME)$/;
+  return {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => keep.test(name))), ELECTRON_RUN_AS_NODE: "1",
+    // The worker is stopped with SIGKILL, which can cut off a coverage file. Node passes this variable on unless it is set here.
+    NODE_V8_COVERAGE: undefined,
+  };
 }
 
 export class DictationService {

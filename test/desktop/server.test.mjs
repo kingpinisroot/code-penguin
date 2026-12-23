@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { testProvider } from "../fixtures/providerServer.mjs";
 import { startDesktop } from "../../dist/desktop/server.mjs";
+import { killableServerEnv, nodeLauncher } from "../fixtures/childProcess.mjs";
 
 test("desktop serves its assets and uses the harness for sessions, approvals and tools", { timeout: 15_000 }, async (t) => {
   const temp = await mkdtemp(join(tmpdir(), "penguin-desktop-test-"));
@@ -27,6 +28,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
         transport: "stdio",
         command: process.execPath,
         args: [fixture, "--resources"],
+        env: killableServerEnv,
       },
     },
   }));
@@ -848,8 +850,7 @@ async function desktopFixture(t, { config, peer, preferences } = {}) {
   });
   if (peer) {
     await writeFile(join(root, "peer.mjs"), peer);
-    await writeFile(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "peer.mjs")}" "--log=${join(root, "codex.log")}" "$@"\n`,
-      { mode: 0o700 });
+    await writeFile(join(bin, "codex"), nodeLauncher(join(root, "peer.mjs"), `--log=${join(root, "codex.log")}`), { mode: 0o700 });
   }
   // `mcp` entries are desktop-stored servers (their credentials live in the desktop store).
   const { mcp, ...saved } = await config(workspace);
@@ -1034,7 +1035,7 @@ await import("./mcp-fixture.mjs");
             const [result] = toolResults(messages);
             return result ? { content: `echo: ${result.content}` } : { call: ["mcp__fixture__echo", {}] };
           }) },
-          mcp: { fixture: { transport: "stdio", command: process.execPath,
+          mcp: { fixture: { transport: "stdio", command: process.execPath, env: killableServerEnv,
             args: [join(workspace, "mcp-wrapper.mjs"), "--echo-env=FIXTURE_TOKEN"], authEnv: "FIXTURE_TOKEN", authToken: "stored" } },
         };
       },

@@ -60,7 +60,7 @@ for (const [runtime, command, script] of [["codex", "codex", "./peer.mjs"], ["an
   test(`saved autonomy reaches ${runtime} on new and resumed turns without custom text`, async (t) => {
     const { root, bin, send, settings } = await desktop(t);
     const log = join(root, "stdin.log");
-    await writeFile(join(bin, command), `#!/bin/sh\ntee -a "${log}" | "${process.execPath}" "${peer(script)}" "$@"\n`, { mode: 0o700 });
+    await writeFile(join(bin, command), `#!/bin/sh\nunset NODE_V8_COVERAGE\ntee -a "${log}" | "${process.execPath}" "${peer(script)}" "$@"\n`, { mode: 0o700 });
     let session;
     for (const [autonomy, label, stale] of [[5, "Conservative", /95\/100/], [95, "Autonomous", /5\/100 \(Conservative\)/]]) {
       await writeFile(log, "");

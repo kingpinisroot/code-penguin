@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AnthropicProvider } from "../../src/llm/anthropic.ts";
 import { OpenAICompatibleProvider } from "../../src/llm/openaiCompatible.ts";
 import { MAX_DECODED_RESPONSE_BYTES } from "../../src/llm/openaiCompatible.ts";
+import { ProviderResponseError } from "../../src/llm/errors.ts";
 import {
   MAX_PROVIDER_STREAM_BYTES, MAX_SSE_EVENT_BYTES, readProviderEvents, requestDeadline, sanitizeToolName, ToolCallProgressTracker,
 } from "../../src/llm/stream.ts";
@@ -71,6 +72,17 @@ test("streamed tool calls without an index are kept, as Gemini sends them", asyn
     [part("readFile", '{"path":"b.txt"}', { index: 0, id: "two" })])).map(({ id, args }) => [id, args.path]), [["one", "a.txt"], ["two", "b.txt"]]);
 });
 
+test("a malformed tool-call list is skipped or fails cleanly, and never drops a call", async () => {
+  const call = part("readFile", '{"path":"a.txt"}', { index: 0, id: "one" });
+  const paths = async (...lists) => (await callsOf(...lists)).map(({ args }) => args.path);
+  for (const nothing of [null, "", "[]", []]) assert.deepEqual(await paths(nothing, [call], nothing), ["a.txt"], JSON.stringify(nothing));
+  assert.deepEqual(await paths([null, 7, "x", [], { index: 0, function: null }, { index: 0, function: "x" }, call]), ["a.txt"]);
+  for (const unreadable of [{}, { 0: call }, 7, true]) {
+    await assert.rejects(callsOf(unreadable), (error) => error instanceof ProviderResponseError && /invalid stream event/.test(error.message),
+      JSON.stringify(unreadable));
+  }
+});
+
 test("Gemini gets its thought signatures back for the current task only", async () => {
   const wire = async (model, baseUrl = GEMINI) => {
     let body;
@@ -124,6 +136,26 @@ test("Anthropic stream emits text and completes a delegated tool call", async ()
   assert.equal(result.usage.completionTokens, 3);
   assert.equal(result.model, "claude-streamed");
   assert.equal(result.contextWindow, 200_000);
+});
+
+test("Anthropic stream fields of the wrong type are ignored", async () => {
+  const provider = new AnthropicProvider({ baseUrl: "http://localhost", fetchImpl: async () => sse([
+    { type: "message_start", message: "x" },
+    { type: "message_start", message: { model: 7, context_window: "x", usage: null } },
+    { type: "content_block_start", index: 0, content_block: null },
+    { type: "content_block_start", index: -1, content_block: { type: "text", text: "no" } },
+    { type: "content_block_start", index: "0", content_block: { type: "text", text: "no" } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: null },
+    { type: "content_block_delta", index: 0, delta: "no" },
+    { type: "content_block_delta", index: "0", delta: { type: "text_delta", text: "no" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "yes" } },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: "x" },
+    { type: "message_stop" },
+  ]) });
+  const deltas = [];
+  const result = await provider.chat({ messages: [{ role: "user", content: "Hi" }], onDelta: (delta) => deltas.push(delta) });
+  assert.deepEqual([deltas, result.content, result.toolCalls ?? []], [["yes"], "yes", []]);
 });
 
 test("the request deadline uses a connect budget and an idle budget reset by activity", async () => {

@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { ToolApprovalRequest } from "../core/loop.js";
 import { PAYLOAD_TRUNCATED_MARKER, redactSecretsInString } from "../sessions/index.js";
+import { isInside, relativeInside } from "../util/pathContainment.js";
 
 /** Shell control, redirection, glob, brace, tilde and escape syntax: remembered only verbatim. */
 const SHELL_META = /[|&;<>`$\n\r\0~*?[\]{}()\\]/;
@@ -324,11 +325,7 @@ function realPathOf(target: string): string {
 
 /** Whether `target` lies outside `workspace`, lexically or once symlinks are resolved. */
 function outsideWorkspace(workspace: string, realWorkspace: string, target: string): boolean {
-  const escapes = (base: string, item: string) => {
-    const relative = path.relative(base, item);
-    return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
-  };
-  return escapes(workspace, target) || escapes(realWorkspace, realPathOf(target));
+  return !isInside(workspace, target) || !isInside(realWorkspace, realPathOf(target));
 }
 
 function sensitivePath(target: string): boolean {
@@ -512,12 +509,11 @@ export function approvalRisk(request: {
   const paths: string[] = [];
   for (const item of found) {
     const resolved = workspace ? path.resolve(workspace, item) : item;
-    const relative = workspace ? path.relative(workspace, resolved) : item;
+    const relative = workspace ? relativeInside(workspace, resolved) : undefined;
     const outside = isOutside(resolved);
-    const lexicalOutside = Boolean(workspace) && (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative));
-    const shown = redactSecretsInString(lexicalOutside || !workspace ? resolved : relative || ".");
+    const shown = redactSecretsInString(relative === undefined ? resolved : relative || ".");
     if (outside) raise("high", "outside-workspace");
-    if (isSensitive(lexicalOutside || !workspace ? resolved : relative) || isSensitive(resolved)) {
+    if (isSensitive(relative ?? resolved) || isSensitive(resolved)) {
       raise(action === "read" ? "medium" : "high", "sensitive-path");
     }
     if (!paths.includes(shown)) paths.push(shown);

@@ -10,6 +10,7 @@ import {
   activeBytes, appendLine, canAppend, commitLog, headerBytes, isMaintenanceEvent, MAX_EVENTS_PER_SESSION, MAX_HISTORY_SEGMENTS,
   MAX_SESSION_BYTES, openLog, readHeader, readLog, removeLog, retainLog, rewriteHeader, splitLines, type Header, type HeaderFile, type SessionLog,
 } from "./log.js";
+import { reportCorruptSession } from "./corrupt.js";
 import { responseVariants, selectedSessionEvents } from "./variants.js";
 import { redactEvent, redactPayloadDetailed, redactSecretsInString } from "./redaction.js";
 import { buildUsage, isPlainObject, runtimeLink, runtimeSegments, sessionPreview, sessionWorktree } from "./usage.js";
@@ -787,9 +788,9 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
         messageCount: Number((meta as Record<string, unknown>).messageCount ?? 0),
         attachmentCount,
       });
-    } catch {
-      // Ignore unreadable session files in listings.
-      continue;
+    } catch (error) {
+      // One damaged file must not hide the other sessions.
+      await reportCorruptSession(file, error, options);
     }
   }
 

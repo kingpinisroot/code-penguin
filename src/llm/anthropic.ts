@@ -27,7 +27,7 @@ import {
   readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
-import { readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
+import { isRecord, readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
 import { listModelMetadata } from "./models.js";
 import { assertProviderEndpoint, vendorKeyName } from "./endpoint.js";
 import { documentedReasoning, reasoningSetting } from "./reasoning.js";
@@ -199,7 +199,7 @@ export class AnthropicProvider implements LlmProvider {
       const args = new Map<number, string[]>();
       const texts = new Map<number, string[]>();
       const usage: Record<string, unknown> = {};
-      let finish: string | undefined;
+      let finish: unknown;
       let stopped = false;
       const reasoningChunks: string[] = [];
       // Cumulative snapshots are built only for the legacy onReasoning listener.
@@ -220,18 +220,20 @@ export class AnthropicProvider implements LlmProvider {
       let actualModel: string | undefined;
       let contextWindow: number | undefined;
       for await (const event of readProviderEvents(res, () => deadline.touch())) {
+        const index = blockIndex(event.index);
         if (event.type === "message_start") {
-          Object.assign(usage, event.message?.usage);
-          if (typeof event.message?.model === "string") actualModel = event.message.model;
-          contextWindow = numOrUndef(event.message?.context_window) ?? contextWindow;
+          const message = isRecord(event.message) ? event.message : undefined;
+          Object.assign(usage, message?.usage);
+          if (typeof message?.model === "string") actualModel = message.model;
+          contextWindow = numOrUndef(message?.context_window) ?? contextWindow;
         }
-        if (event.type === "content_block_start" && Number.isInteger(event.index) && event.index >= 0) {
+        if (event.type === "content_block_start" && index !== undefined) {
           const block = event.content_block;
           if (isRecord(block)) {
-            if (!contentMap.has(event.index) && contentMap.size >= MAX_STREAM_BLOCKS) {
+            if (!contentMap.has(index) && contentMap.size >= MAX_STREAM_BLOCKS) {
               throw new ProviderResponseError("Anthropic returned too many content blocks.");
             }
-            contentMap.set(event.index, block);
+            contentMap.set(index, block);
             if (block.type === "thinking" && typeof block.thinking === "string") {
               thought(block.thinking);
               delete block.thinking;
@@ -239,7 +241,7 @@ export class AnthropicProvider implements LlmProvider {
             if (block.type === "text") {
               const initial = typeof block.text === "string" ? block.text : "";
               countDecoded(initial);
-              texts.set(event.index, [initial]);
+              texts.set(index, [initial]);
               if (initial) req.onDelta?.(initial);
             }
             if (block.type === "tool_use") {
@@ -251,12 +253,12 @@ export class AnthropicProvider implements LlmProvider {
             }
           }
         }
-        if (event.type === "content_block_delta" && Number.isInteger(event.index) && contentMap.has(event.index)) {
-          const block = contentMap.get(event.index)!;
-          const delta = event.delta;
+        if (event.type === "content_block_delta" && index !== undefined && contentMap.has(index)) {
+          const block = contentMap.get(index)!;
+          const delta = isRecord(event.delta) ? event.delta : undefined;
           if (typeof delta?.text === "string") {
             countDecoded(delta.text);
-            const parts = texts.get(event.index);
+            const parts = texts.get(index);
             if (parts) parts.push(delta.text);
             else block.text = (typeof block.text === "string" ? block.text : "") + delta.text;
             req.onDelta?.(delta.text);
@@ -266,15 +268,15 @@ export class AnthropicProvider implements LlmProvider {
           }
           if (typeof delta?.partial_json === "string") {
             countDecoded(delta.partial_json);
-            const parts = args.get(event.index);
+            const parts = args.get(index);
             if (parts) parts.push(delta.partial_json);
-            else args.set(event.index, [delta.partial_json]);
+            else args.set(index, [delta.partial_json]);
             const name = block.name;
-            progress.track(event.index, typeof name === "string" ? name : undefined, delta.partial_json);
+            progress.track(index, typeof name === "string" ? name : undefined, delta.partial_json);
           }
         }
         if (event.type === "message_delta") {
-          finish = event.delta?.stop_reason;
+          finish = isRecord(event.delta) ? event.delta.stop_reason : undefined;
           Object.assign(usage, event.usage);
         }
         if (event.type === "message_stop") stopped = true;
@@ -479,8 +481,9 @@ function normalizeAnthropicResponse(
   };
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
+/** Position of a streamed content block, or undefined when the event names no usable one. */
+function blockIndex(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
 }
 
 function numOrUndef(v: unknown): number | undefined {

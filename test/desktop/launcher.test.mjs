@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 test("browser launch keeps the token out of argv and removes the private handoff after authentication", { timeout: 8000 }, async (t) => {
   const temp = await mkdtemp(join(tmpdir(), "penguin-browser-test-"));
@@ -37,7 +38,8 @@ const { fileURLToPath } = require("node:url");
 `, { mode: 0o700 });
   const child = spawn(process.execPath, [launcher, "--cwd", temp], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, PATH: `${temp}:${process.env.PATH}`, TMPDIR: temp,
+    // The launcher is stopped by a signal, and so is the browser it starts.
+    env: { ...killableEnv(), PATH: `${temp}:${process.env.PATH}`, TMPDIR: temp,
       PENGUIN_HOME: join(temp, "state"), PENGUIN_OBSERVED: observed },
   });
   const exited = once(child, "exit");

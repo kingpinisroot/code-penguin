@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { CLAUDE_LINE_LIMIT, ClaudeControlError, claudeTransport, lineSplitter } from "../../src/runtime/claude-protocol.ts";
+import { killableServerEnv } from "../fixtures/childProcess.mjs";
 
 const script = `import { createInterface } from "node:readline";
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
@@ -38,7 +39,8 @@ async function transport(t, options = {}) {
   await writeFile(join(root, "peer.mjs"), script);
   const saved = { OPENAI_API_KEY: process.env.OPENAI_API_KEY, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY };
   Object.assign(process.env, { OPENAI_API_KEY: "fixture-openai", ANTHROPIC_API_KEY: "fixture-anthropic" });
-  const connection = claudeTransport({ command: process.execPath, args: [join(root, "peer.mjs")], cwd: root, ...options });
+  const connection = claudeTransport({ command: process.execPath, args: [join(root, "peer.mjs")], cwd: root, ...options,
+    env: { ...killableServerEnv, ...options.env } });
   t.after(async () => {
     connection.stop();
     for (const [name, value] of Object.entries(saved)) {
