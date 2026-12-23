@@ -12,6 +12,7 @@ import { acpActivities, acpAuthError, acpCatalog, acpConfiguration, acpElicitati
 import { defineRuntime } from "../../src/runtime/agent.ts";
 import { RuntimeRpcError } from "../../src/runtime/rpc.ts";
 import { runtimeActivityDisplay } from "../../src/core/tool-display.ts";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const peer = fileURLToPath(new URL("./acp-peer.mjs", import.meta.url));
 const profile = (extra = {}) => ({
@@ -168,7 +169,7 @@ async function fixture(t) {
   await mkdir(bin);
   for (const name of ["workspace", "unsigned", "load-only", "no-http"]) await mkdir(join(root, name));
   await writeFile(log, "");
-  await writeFile(join(bin, "acp-fixture"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "--log=${log}" "$@"\n`, { mode: 0o700 });
+  await writeFile(join(bin, "acp-fixture"), nodeLauncher(peer, `--log=${log}`), { mode: 0o700 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
   t.after(async () => { process.env.PATH = oldPath; await rm(root, { force: true, recursive: true }); });

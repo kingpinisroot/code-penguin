@@ -10,6 +10,7 @@ import { defineRuntime, type RuntimeModel } from "./agent.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, runtimeRpc, string } from "./rpc.js";
 import { ORCHESTRATOR_HINT, ORCHESTRATOR_TOOL_SPECS } from "./orchestrator-tools.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
+import { isInside } from "../util/pathContainment.js";
 
 async function codexCommand() {
   const command = await runtimeExecutable("codex");
@@ -30,12 +31,6 @@ async function codexConnection(cwd: string, command?: string, env?: Record<strin
  */
 export const CODEX_PROFILES = { "read-only": "code-penguin-read-only", "workspace-write": "code-penguin-workspace" } as const;
 
-/** Whether `child` is `parent` or inside it. */
-function within(child: string, parent: string) {
-  const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
 export function codexPermissionProfile(policy: keyof typeof CODEX_PROFILES, options: { installRoot?: string; cwd?: string } = {}) {
   const { installRoot, cwd } = options;
   return {
@@ -45,7 +40,7 @@ export function codexPermissionProfile(policy: keyof typeof CODEX_PROFILES, opti
       ...(policy === "read-only" ? { ":workspace_roots": { ".": "read" } } : {
         ":tmpdir": "write",
         // On the same path deny wins over write: a workspace that is /tmp or contains it keeps /tmp.
-        ...(cwd && within("/tmp", cwd) ? {} : { ":slash_tmp": "deny" }),
+        ...(cwd && isInside(cwd, "/tmp") ? {} : { ":slash_tmp": "deny" }),
       }),
       // Codex re-runs its own executable inside the sandbox.
       ...(installRoot ? { [installRoot]: "read" } : {}),
@@ -88,7 +83,7 @@ export async function codexInstallRoot(executable: string, home = homedir()): Pr
   const root = path.basename(folder) === "bin" && path.basename(path.dirname(path.dirname(folder))) === "vendor" ? path.dirname(folder)
     : at >= 0 ? real.slice(0, at + marker.length - 1) : folder;
   const homes = [home, await realpath(home).catch(() => home)];
-  return homes.some((candidate) => within(candidate, root)) ? undefined : root;
+  return homes.some((candidate) => isInside(root, candidate)) ? undefined : root;
 }
 
 // Delegation reaches Codex as client-side dynamic tools, and permission profiles

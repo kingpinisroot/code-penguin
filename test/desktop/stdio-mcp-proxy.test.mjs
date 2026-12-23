@@ -10,6 +10,7 @@ import {
 } from "../../src/desktop/stdio-mcp-proxy.ts";
 import { McpProtocolError } from "../../src/mcp/client.ts";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
+import { killableServerEnv } from "../fixtures/childProcess.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, "..", "mcp", "fakeServer.mjs");
@@ -266,7 +267,7 @@ test("end to end: a real stdio server behind the proxy, with its credential reda
   const registration = registry.register({
     name: "fixture",
     server: { name: "fixture", transport: "stdio", command: process.execPath, args: [fixture, "--echo-env=FIXTURE_AUTH"],
-      authEnv: "FIXTURE_AUTH", env: { FIXTURE_AUTH: "fixture-secret-value" } },
+      authEnv: "FIXTURE_AUTH", env: { ...killableServerEnv, FIXTURE_AUTH: "fixture-secret-value" } },
     sandbox: new SandboxManager("off", []),
   });
   const tools = await rpc(registration, "tools/list");

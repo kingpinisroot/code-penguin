@@ -10,6 +10,7 @@ import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { nativeFs as fs } from "./native-fs.js";
+import { isInside as inside } from "../util/pathContainment.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -25,11 +26,6 @@ export const LINUX_ISOLATION = {
   seccomp: "amd64 filter for socket families, keyring, tracing, BPF, perf, io_uring and namespace entry",
   filesystem: "read-only system runtime, isolated home and temporary files, one workspace mount",
 };
-
-function inside(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
-  return relative !== ".." && !relative.startsWith("../") && !path.isAbsolute(relative);
-}
 
 function decodeMountPath(value: string): string {
   return value.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));

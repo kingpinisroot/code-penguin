@@ -6,6 +6,7 @@ import { lstatSync } from "node:fs";
 import path from "node:path";
 import { isChangeArtifact } from "../core/changes.js";
 import { resolveAllowedToolPath, readCapped, type PathDenyPredicate } from "../tools/fsutil.js";
+import { relativeInside } from "../util/pathContainment.js";
 import type { AgentRuntime, RuntimeEvent } from "../runtime/agent.js";
 import { ARTIFACT_LIMITS, titleFromContent, type Artifact, type ArtifactFormat, type ArtifactStore } from "./artifacts.js";
 
@@ -153,10 +154,9 @@ export class ArtifactCapture {
   }
 
   private touched(file: string, created: boolean) {
-    const relative = path.relative(this.options.workspace, path.resolve(this.options.workspace, file)).split(path.sep).join("/");
-    const parts = relative.split("/");
-    if (!relative || parts[0] === ".." || path.isAbsolute(relative) || !DOCUMENT_FILE.test(relative) ||
-        parts.some((part) => part.startsWith(".") || SKIPPED_DIRECTORIES.has(part))) return;
+    const relative = relativeInside(this.options.workspace, path.resolve(this.options.workspace, file))?.split(path.sep).join("/");
+    if (!relative || !DOCUMENT_FILE.test(relative) ||
+        relative.split("/").some((part) => part.startsWith(".") || SKIPPED_DIRECTORIES.has(part))) return;
     const known = this.files.get(relative);
     if (known) known.created ||= created;
     else if (this.files.size < 4 * CAPTURE_LIMITS.filesPerRun) this.files.set(relative, { created });

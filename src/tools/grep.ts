@@ -1,4 +1,5 @@
 import { readBoundedFile } from "../util/fsx.js";
+import { relativeInside } from "../util/pathContainment.js";
 import path from "node:path";
 import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
@@ -68,10 +69,9 @@ function ripgrepSearch(
 ): Promise<{ matches: GrepMatch[]; truncated: boolean } | null> {
   const sandboxed = sandbox.getMode() !== "off";
   const resultRoot = sandboxed ? "/workspace" : workspace;
-  const relativeRoot = path.relative(workspace, rootAbs);
-  const insideWorkspace = relativeRoot === "" || (!relativeRoot.startsWith("..") && !path.isAbsolute(relativeRoot));
+  const relativeRoot = relativeInside(workspace, rootAbs);
   // Read roots are mounted at their host path, while the project is /workspace.
-  const searchRoot = sandboxed && insideWorkspace ? path.join(resultRoot, relativeRoot) : rootAbs;
+  const searchRoot = sandboxed && relativeRoot !== undefined ? path.join(resultRoot, relativeRoot) : rootAbs;
   return new Promise((resolve, reject) => {
     const args = [
       "--json",
@@ -141,8 +141,8 @@ function ripgrepSearch(
           const lineNum = rec.data.line_number;
           const text = rec.data.lines?.text ?? "";
           if (filePath === undefined || lineNum === undefined) continue;
-          const relative = path.relative(resultRoot, filePath);
-          const absolute = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
+          const relative = relativeInside(resultRoot, filePath);
+          const absolute = relative !== undefined
             ? path.resolve(workspace, relative)
             : path.isAbsolute(filePath) ? filePath : path.resolve(workspace, filePath);
           if (isPathDenied?.(absolute)) continue;

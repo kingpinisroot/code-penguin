@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { RuntimeTurn } from "./agent.js";
 import { redactSecretsInString } from "../sessions/index.js";
+import { isInside } from "../util/pathContainment.js";
 import { callOrchestratorTool, failedDelegation, isDesktopTool, isRunTool } from "./orchestrator-tools.js";
 import { array, object, string, type RpcObject } from "./rpc.js";
 
@@ -62,8 +63,7 @@ async function scopedPermissions(turn: RuntimeTurn, params: RpcObject) {
   if (targets.length > 64) return;
   for (const file of targets) {
     if (!path.isAbsolute(file) || path.normalize(file) !== file) return;
-    const relative = path.relative(turn.cwd, file);
-    if (restricted && (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) || !await turn.canEdit(file))) return;
+    if (restricted && (!isInside(turn.cwd, file) || !await turn.canEdit(file))) return;
   }
   if (targets.length) permissions.fileSystem = {
     read: fs.read ?? null, write: fs.write ?? null, ...(entries.length ? { entries } : {}),
@@ -96,10 +96,7 @@ export async function codexRequest(turn: RuntimeTurn, method: string, params: Rp
       // Full Access chose no file boundary: accept without a second prompt.
       if (turn.policy === "full-access") return decision(true);
       for (const target of targets) {
-        const relative = path.relative(turn.cwd, path.resolve(turn.cwd, target));
-        if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) || !await turn.canEdit(target)) {
-          return decision(false);
-        }
+        if (!isInside(turn.cwd, path.resolve(turn.cwd, target)) || !await turn.canEdit(target)) return decision(false);
       }
       return decision(await approve("Codex file changes", { paths: targets }, "Codex requested approval for file changes."));
     }

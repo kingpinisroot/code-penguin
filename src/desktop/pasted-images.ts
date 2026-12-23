@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { relativeInside } from "../util/pathContainment.js";
 
 /**
  * Images pasted into the composer (clipboard screenshots). The Electron main
@@ -153,8 +154,8 @@ export async function savePastedImage(bytes: Uint8Array, options: { directory?: 
 export async function checkPastedImagePath(resolved: string, directory = pastedImageDirectory()): Promise<boolean> {
   const root = await realpath(directory).catch(() => undefined);
   if (!root) return false;
-  const relative = path.relative(root, resolved);
-  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+  const relative = relativeInside(root, resolved);
+  if (relative === undefined) return false;
   if (!STORED_NAME.test(relative)) throw new PastedImageError("invalid", "This pasted image is no longer available.");
   const info = await stat(resolved).catch(() => undefined);
   if (!info?.isFile() || info.size > PASTED_IMAGE_LIMITS.maxBytes) {

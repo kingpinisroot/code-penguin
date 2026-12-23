@@ -12,6 +12,7 @@ import {
 } from "../../src/sessions/index.ts";
 import { cachedLogBytes, MAX_EVENTS_PER_SESSION, MAX_SESSION_BYTES } from "../../src/sessions/log.ts";
 import { readThreadSummaries, revertThread, updateThreadMetadata } from "../../src/sessions/threads.ts";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const run = promisify(execFile);
 
@@ -243,7 +244,8 @@ test("writers in two processes see each other's appends", async (t) => {
   const worker = `const { loadSession, appendSessionEvent } = await import(${JSON.stringify(new URL("../../src/sessions/index.ts", import.meta.url).href)});
     const session = await loadSession({ id: process.argv[1], penguinHome: process.argv[2] });
     for (let i = 0; i < 10; i++) await appendSessionEvent(session, { type: "user", role: "user", content: "there " + i });`;
-  const other = run(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", worker, session.id, home], { timeout: 30_000 });
+  const other = run(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", worker, session.id, home],
+    { env: killableEnv(), timeout: 30_000 });
   let done = false;
   other.finally(() => { done = true; }).catch(() => undefined);
   let mine = 1;

@@ -16,6 +16,7 @@ import { ORCHESTRATOR_HINT } from "../../src/runtime/orchestrator-tools.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 
 import { browserPage, desktopApi, executable, stageCScreenshots, stageDInit, stageDScreenshots, threadBrowser, threadPage, waitFor } from "./workbench-test-helpers.mjs";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 test("Settings keeps behavior and read-only sandbox diagnostics without duplicated policy controls",
   { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
@@ -426,7 +427,7 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     await Promise.all([mkdir(home), mkdir(workspace)]);
     const peer = fileURLToPath(new URL("../runtime/peer.mjs", import.meta.url));
     for (const command of ["codex", "agy"]) {
-      await writeFile(join(root, command), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+      await writeFile(join(root, command), nodeLauncher(peer), { mode: 0o700 });
     }
     process.env.PATH = root + ":" + previous.PATH;
     process.env.PENGUIN_HOME = home;

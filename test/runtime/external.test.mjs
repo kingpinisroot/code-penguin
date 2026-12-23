@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { startDesktop } from "../../dist/desktop/server.mjs";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const peer = `import process from "node:process";
 import { appendFileSync } from "node:fs";
@@ -154,7 +155,7 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
     await rm(root, { force: true, recursive: true });
   });
   for (const command of ["codex", "agy"]) {
-    await writeFile(join(bin, command), `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, { mode: 0o700 });
+    await writeFile(join(bin, command), nodeLauncher(fixture), { mode: 0o700 });
   }
   const projects = [
     { id: "fixture", workspace, name: "Fixture", sources: [] },

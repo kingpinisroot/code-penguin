@@ -11,6 +11,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parseFrontmatter } from "../context/rules.js";
 import { compileGlob, matchesAnyGlob } from "../util/glob.js";
+import { relativeInside } from "../util/pathContainment.js";
 import { REVIEW_LIMITS } from "./findings.js";
 
 export const REVIEW_TOOLS = ["readFile", "glob", "grep", "listFiles"] as const;
@@ -78,8 +79,8 @@ async function readSafe(file: string, limit: number): Promise<{ text: string } |
 
 /** True when every component from `root` down to `directory` is a real directory (no symlinks). */
 async function realDirectoryChain(root: string, directory: string): Promise<boolean> {
-  const relative = path.relative(root, directory);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) return false;
+  const relative = relativeInside(root, directory);
+  if (relative === undefined) return false;
   let current = root;
   const rootInfo = await fs.lstat(root).catch(() => undefined);
   if (!rootInfo?.isDirectory()) return false;

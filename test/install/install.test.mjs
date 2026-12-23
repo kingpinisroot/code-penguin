@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = dirname(dirname(HERE));
@@ -24,7 +25,7 @@ function childEnv(overrides) {
   }
   delete env.PENGUIN_PREFIX;
   delete env.PENGUIN_SKIP_BUILD;
-  return { ...env, NO_UPDATE_NOTIFIER: "1", ...overrides };
+  return { ...killableEnv(env), NO_UPDATE_NOTIFIER: "1", ...overrides };
 }
 
 function run(command, args, env) {
@@ -40,6 +41,7 @@ function ensureBuild() {
   if (existsSync(join(ROOT, "dist", "penguin.mjs"))) return;
   const built = spawnSync(process.execPath, ["build.js"], {
     cwd: ROOT,
+    env: killableEnv(),
     encoding: "utf8",
     timeout: TIMEOUT - 5_000,
   });

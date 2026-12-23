@@ -77,8 +77,14 @@ export interface ProviderEventOptions {
   onDone?: () => void;
 }
 
+/** A JSON object, as opposed to an array, null or a primitive. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Yields each event as an untrusted JSON object: callers must check every field they read. */
 export async function* readProviderEvents(response: Response, onActivity?: () => void,
-  options?: ProviderEventOptions): AsyncGenerator<Record<string, any>> {
+  options?: ProviderEventOptions): AsyncGenerator<Record<string, unknown>> {
   const maxStreamBytes = options?.maxStreamBytes ?? MAX_PROVIDER_STREAM_BYTES;
   const maxEventBytes = options?.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
   if (!response.body) throw new ProviderResponseError("Provider returned an empty stream.");
@@ -165,13 +171,11 @@ export async function* readProviderEvents(response: Response, onActivity?: () =>
           options?.onDone?.();
           return;
         }
-        let parsed;
+        let parsed: unknown;
         try { parsed = JSON.parse(data); } catch {
           throw new ProviderResponseError("Provider sent an invalid stream event.");
         }
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new ProviderResponseError("Provider sent an invalid stream event.");
-        }
+        if (!isRecord(parsed)) throw new ProviderResponseError("Provider sent an invalid stream event.");
         if (parsed.error || parsed.type === "error") throw new ProviderResponseError("Provider reported a streaming error.");
         // Only real events count as activity. SSE comments/keepalives must not
         // keep a silent stream alive forever.

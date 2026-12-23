@@ -4,6 +4,7 @@ import fs from "fs/promises";
 import { writeAtomic, withParent } from "../tools/fsutil.js";
 import { FALLBACK_INSTRUCTION_FILES, MEMORY_DIRECTORY, MEMORY_FILES } from "./index.js";
 import { readBoundedFile } from "../util/fsx.js";
+import { relativeInside } from "../util/pathContainment.js";
 
 const MEMORY_NAMES = new Set<string>(MEMORY_FILES);
 const MAX_MEMORY_BYTES = 128 * 1024;
@@ -199,10 +200,8 @@ export class MemoryFileManager {
       throw new Error("Memory directory must stay inside the project workspace.");
     }
     const directory = path.resolve(workspace, relative);
-    const fromWorkspace = path.relative(workspace, directory);
-    if (!fromWorkspace || fromWorkspace === ".." || fromWorkspace.startsWith(`..${path.sep}`) || path.isAbsolute(fromWorkspace)) {
-      throw new Error("Memory directory must stay inside the project workspace.");
-    }
+    const fromWorkspace = relativeInside(workspace, directory);
+    if (!fromWorkspace) throw new Error("Memory directory must stay inside the project workspace.");
     const components = fromWorkspace.split(path.sep);
     let current = workspace;
     for (const component of components) {
@@ -253,8 +252,8 @@ async function parentFolders(workspace: string): Promise<string[]> {
 function nestedFolders(workspace: string, activePaths: readonly string[]): string[] {
   const folders = new Set<string>();
   for (const item of activePaths) {
-    const relative = path.relative(workspace, path.resolve(workspace, item));
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) continue;
+    const relative = relativeInside(workspace, path.resolve(workspace, item));
+    if (!relative) continue;
     const parts = path.dirname(relative).split(path.sep).filter((part) => part && part !== ".");
     for (let index = 1; index <= parts.length; index++) folders.add(path.join(workspace, ...parts.slice(0, index)));
   }

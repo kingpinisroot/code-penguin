@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -78,7 +79,7 @@ app.whenReady().then(run, (error) => { console.error(error); app.exit(1); });
 
   const { ELECTRON_RUN_AS_NODE: _ignored, ...environment } = process.env;
   const argv = command === binary ? [binary, main] : [xvfb, "-a", binary, main];
-  const child = spawn(argv[0], argv.slice(1), { env: environment, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(argv[0], argv.slice(1), { env: killableEnv(environment), stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk) => { stdout += chunk; });

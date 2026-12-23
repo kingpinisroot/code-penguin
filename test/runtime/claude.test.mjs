@@ -12,6 +12,7 @@ import { claudeStream, claudeTerminal, claudeToolDetails, CLAUDE_SIGN_IN } from 
 import { claudeCapabilities } from "../../src/runtime/capabilities.ts";
 import { isExternalRuntime } from "../../src/runtime/agent.ts";
 import { runtimeActivityDisplay } from "../../src/core/tool-display.ts";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const peer = fileURLToPath(new URL("./claude-peer.mjs", import.meta.url));
 const ID = "0b7c2a5e-5d0f-4c1e-9b3a-2f6d8e1a4c7b";
@@ -175,7 +176,7 @@ async function fixture(t) {
   const bin = join(root, "bin");
   await mkdir(bin);
   for (const name of ["workspace", "unsigned"]) await mkdir(join(root, name));
-  await writeFile(join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+  await writeFile(join(bin, "claude"), nodeLauncher(peer), { mode: 0o700 });
   const saved = Object.fromEntries(["PATH", "ANTHROPIC_BASE_URL", "OPENCODE_FIXTURE", "OPENAI_API_KEY"]
     .map((name) => [name, process.env[name]]));
   Object.assign(process.env, { PATH: `${bin}:${saved.PATH}`, ANTHROPIC_BASE_URL: "https://example.test", OPENCODE_FIXTURE: "1",

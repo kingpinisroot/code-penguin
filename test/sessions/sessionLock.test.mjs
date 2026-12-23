@@ -6,6 +6,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const execFileAsync = promisify(execFile);
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -24,7 +25,7 @@ test("concurrent Node processes append without losing session events", async () 
     const values = Array.from({ length: 8 }, (_, index) => "worker-" + index);
     await Promise.all(values.map((value) => execFileAsync(process.execPath, [
       "--import", "tsx", "--input-type=module", "--eval", worker, session.id, home, value,
-    ], { timeout: 10_000 })));
+    ], { env: killableEnv(), timeout: 10_000 })));
     const loaded = await loadSession({ id: session.id, penguinHome: home });
     assert.deepEqual(loaded.events.map((event) => event.content).sort(), values);
   } finally {

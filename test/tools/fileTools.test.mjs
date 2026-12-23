@@ -16,7 +16,7 @@ import { listFiles } from "../../src/tools/listFiles.ts";
 import { glob } from "../../src/tools/glob.ts";
 import { grep } from "../../src/tools/grep.ts";
 import { applyPatch } from "../../src/tools/applyPatch.ts";
-import { resolveToolPath, MAX_OUTPUT } from "../../src/tools/fsutil.ts";
+import { displayToolPath, resolveToolPath, MAX_OUTPUT } from "../../src/tools/fsutil.ts";
 
 let tmpDir;
 
@@ -378,6 +378,38 @@ test("grep reads outside the workspace with absolute result paths", async () => 
   } finally {
     await fsp.rm(outside, { recursive: true, force: true });
   }
+});
+
+test("a folder whose name starts with two dots is an ordinary workspace folder", async () => {
+  fs.mkdirSync(p("..notes"));
+  fs.writeFileSync(p("..notes/todo.txt"), "needle\n");
+  fs.writeFileSync(p("..notes/private.txt"), "needle CANARY\n");
+  const found = [{ path: "..notes/todo.txt", line: 1, content: "needle" }];
+
+  assert.equal(displayToolPath(tmpDir, p("..notes/todo.txt")), "..notes/todo.txt");
+  assert.deepEqual((await listFiles({ path: "..notes" }, tmpDir)).entries, ["..notes/private.txt", "..notes/todo.txt"]);
+  const off = new SandboxManager("off", [p("..notes/private.txt")], tmpDir);
+  assert.deepEqual((await grep({ pattern: "needle", path: "..notes" }, { workspace: tmpDir, sandbox: off })).matches, found);
+
+  // Inside the sandbox the project is /workspace: results are mapped back before the deny rules judge them.
+  const sandbox = new SandboxManager("workspace-write", [p("..notes/private.txt")], tmpDir);
+  let searched;
+  sandbox.execute = async (_command, args) => {
+    searched = args.at(-1);
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    setImmediate(() => {
+      child.stdout.end(["private.txt", "todo.txt"].map((name) => JSON.stringify({ type: "match",
+        data: { path: { text: `/workspace/..notes/${name}` }, line_number: 1, lines: { text: "needle\n" } } })).join("\n"));
+      child.stderr.end();
+      child.emit("close", 0);
+    });
+    return { child, enforcement: sandbox.enforcement(), completion: Promise.resolve({ status: "exited", code: 0, signal: null }) };
+  };
+  assert.deepEqual((await grep({ pattern: "needle", path: "..notes" }, { workspace: tmpDir, sandbox })).matches, found);
+  assert.equal(searched, "/workspace/..notes");
 });
 
 // ---------- applyPatch ----------

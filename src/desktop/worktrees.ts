@@ -12,6 +12,7 @@ import fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { SessionWorktree } from "../sessions/index.js";
+import { isInside, relativeInside } from "../util/pathContainment.js";
 import { gitOutput, openCheckedRepository, runGitWrite, type GitWriteScope } from "./git-write.js";
 import { WorkbenchError } from "./workbench.js";
 
@@ -22,11 +23,6 @@ const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const CHAT_ID = /^[a-z0-9][a-z0-9-]{0,127}$/;
 /** A base the user may name: a branch, tag or commit, never an option. */
 const BASE_NAME = /^(?!-)(?!.*(?:\.\.|@\{|\/\/))[A-Za-z0-9._\/-]{1,200}$/;
-
-const inside = (parent: string, child: string) => {
-  const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-};
 
 /** `$XDG_DATA_HOME/code-penguin/worktrees`, by default under `~/.local/share`. */
 export function worktreeRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -118,7 +114,7 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Se
     const prefix = path.relative(repo.toplevel, repo.root);
     const real = await fs.realpath(folder);
     const workspace = path.join(real, prefix);
-    if (!inside(real, workspace) || !(await fs.stat(workspace)).isDirectory()) {
+    if (!isInside(real, workspace) || !(await fs.stat(workspace)).isDirectory()) {
       throw new WorkbenchError(409, "worktree_failed", "The project folder does not exist on the start commit.");
     }
     return { path: workspace, branch, base, projectWorkspace: scope.workspace, createdAt: new Date().toISOString() };
@@ -187,7 +183,7 @@ export function activeWorktreePath(session: { id: string; worktree?: SessionWork
   if (!worktree || worktree.branch !== worktreeBranch(session.id)) return undefined;
   try {
     const real = realpathSync(worktreeFolder(projectId, session.id, env));
-    return inside(real, worktree.path) && statSync(worktree.path).isDirectory() ? worktree.path : undefined;
+    return isInside(real, worktree.path) && statSync(worktree.path).isDirectory() ? worktree.path : undefined;
   } catch {
     return undefined;
   }
@@ -199,8 +195,8 @@ export function worktreeOwner(target: string, env: NodeJS.ProcessEnv = process.e
   let realRoot = root;
   try { realRoot = realpathSync(root); } catch { /* not created yet */ }
   for (const base of new Set([root, realRoot])) {
-    const relative = path.relative(base, target);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) continue;
+    const relative = relativeInside(base, target);
+    if (!relative) continue;
     const [projectId = "", chatId = ""] = relative.split(path.sep);
     if (PROJECT_ID.test(projectId) && CHAT_ID.test(chatId)) return { projectId, chatId };
   }

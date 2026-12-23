@@ -5,6 +5,7 @@ import type { RuntimeLink, RuntimeMount, SandboxPolicy } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { mountsPluginRoot } from "./linux.js";
 import { nativeFs as fs } from "./native-fs.js";
+import { isInside as inside } from "../util/pathContainment.js";
 
 const MAX_PACKAGE_DEPENDENCIES = 256;
 const SYSTEM_ROOTS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/workspace"];
@@ -14,11 +15,6 @@ export interface RuntimeVisibility {
   links: RuntimeLink[];
   pathDirs: string[];
   command?: string;
-}
-
-function inside(root: string, value: string): boolean {
-  const relative = path.relative(root, value);
-  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 function visibleSystemPath(value: string): boolean {

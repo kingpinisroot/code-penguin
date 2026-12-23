@@ -9,6 +9,7 @@ import { test } from "node:test";
 
 import { antigravityModels, antigravityRuntime, resetAntigravityModelCache } from "../../src/runtime/antigravity.ts";
 import { codexRuntime } from "../../src/runtime/codex.ts";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const peer = `import process from "node:process";
 import { appendFileSync } from "node:fs";
@@ -44,7 +45,7 @@ async function setup(t) {
   for (const name of ["workspace", "unsigned", "broken", "other"]) await mkdir(join(root, name));
   await writeFile(join(root, "peer.mjs"), peer);
   await writeFile(log, "");
-  await writeFile(join(bin, "agy"), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "peer.mjs")}" "--log=${log}" "$@"\n`, { mode: 0o700 });
+  await writeFile(join(bin, "agy"), nodeLauncher(join(root, "peer.mjs"), `--log=${log}`), { mode: 0o700 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
   resetAntigravityModelCache();

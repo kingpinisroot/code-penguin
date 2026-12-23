@@ -10,6 +10,7 @@ import path from "node:path";
 import { resolveToolPath } from "../tools/fsutil.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import { unifiedDiff } from "../util/diff.js";
+import { relativeInside } from "../util/pathContainment.js";
 
 export const CHANGE_ARTIFACT_VERSION = 1;
 export const CHANGE_TOOLS: ReadonlySet<string> = new Set(["writeFile", "editFile", "applyPatch"]);
@@ -98,8 +99,8 @@ async function relativeTarget(workspace: string, input: string): Promise<{ absol
   try {
     const absolute = await resolveToolPath(workspace, input);
     const root = await fs.realpath(workspace).catch(() => path.resolve(workspace));
-    const relative = path.relative(root, absolute);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return undefined;
+    const relative = relativeInside(root, absolute);
+    if (!relative) return undefined;
     return { absolute, relative: relative.split(path.sep).join("/") };
   } catch {
     return undefined;

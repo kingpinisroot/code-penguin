@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { testProvider } from "../fixtures/providerServer.mjs";
 import { startDesktop } from "../../dist/desktop/server.mjs";
 import { appendSessionEvent, createSession, loadSession } from "../../src/sessions/index.ts";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 // Minimal Codex App Server: logs thread and turn requests, answers every turn.
 const peer = `import process from "node:process";
@@ -48,7 +49,7 @@ async function setup(t) {
   await Promise.all([mkdir(home), mkdir(workspace), mkdir(moved), mkdir(bin)]);
   await writeFile(join(root, "peer.mjs"), peer);
   await writeFile(log, "");
-  await writeFile(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "peer.mjs")}" "--log=${log}" "$@"\n`, { mode: 0o700 });
+  await writeFile(join(bin, "codex"), nodeLauncher(join(root, "peer.mjs"), `--log=${log}`), { mode: 0o700 });
   await writeFile(join(home, "penguin.json"), JSON.stringify({
     version: 1, model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) },
   }));

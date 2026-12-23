@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { startDesktop } from "../../dist/desktop/server.mjs";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "Test",
   GIT_AUTHOR_EMAIL: "test@example.invalid", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.invalid" };
@@ -615,7 +616,7 @@ test("a chat on an external runtime is reviewed by that runtime read-only", { ti
   const log = join(root, "codex.log");
   await mkdir(bin);
   await writeFile(join(root, "peer.mjs"), reviewCodexPeer);
-  await writeFile(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "peer.mjs")}" "--log=${log}" "$@"\n`, { mode: 0o700 });
+  await writeFile(join(bin, "codex"), nodeLauncher(join(root, "peer.mjs"), `--log=${log}`), { mode: 0o700 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
   t.after(() => { process.env.PATH = oldPath; });

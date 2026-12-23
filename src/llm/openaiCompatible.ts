@@ -26,7 +26,7 @@ import {
   readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
-import { readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
+import { isRecord, readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
 import { PROVIDER_RETRY, retryProviderRequest } from "./routing.js";
 import { isGeminiEndpoint, listModelMetadata, providerModelId } from "./models.js";
 import { assertProviderEndpoint } from "./endpoint.js";
@@ -198,8 +198,8 @@ export class OpenAICompatibleProvider implements LlmProvider {
         const reasoningChunks: string[] = [];
         // Cumulative snapshots are built only for the legacy onReasoning listener.
         let snapshot = "";
-        let usage;
-        let finish: string | undefined;
+        let usage: unknown;
+        let finish: unknown;
         let actualModel: string | undefined;
         let contextWindow: number | undefined;
         const MAX_STREAM_TOOL_CALLS = 1024;
@@ -217,8 +217,8 @@ export class OpenAICompatibleProvider implements LlmProvider {
           if (typeof event.model === "string") actualModel = event.model;
           contextWindow = numOrUndef(event.context_window) ?? contextWindow;
           usage = event.usage ?? usage;
-          const choice = event.choices?.[0];
-          const delta = choice?.delta;
+          const choice = Array.isArray(event.choices) ? asRecord(event.choices[0]) : undefined;
+          const delta = asRecord(choice?.delta);
           finish = choice?.finish_reason ?? finish;
           const thought = reasoningText(delta);
           if (thought) {
@@ -234,7 +234,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
             req.onDelta?.(text);
           }
           signature ??= thoughtSignature(delta);
-          for (const part of delta?.tool_calls ?? []) {
+          for (const part of toolCallParts(delta?.tool_calls)) {
             const slot = toolCallSlot(part, calls, slots);
             if (slot === undefined) continue;
             if (!calls.has(slot) && calls.size >= MAX_STREAM_TOOL_CALLS) {
@@ -250,11 +250,12 @@ export class OpenAICompatibleProvider implements LlmProvider {
               countDecoded(part.id);
               call.id = part.id;
             }
-            if (typeof part.function?.name === "string" && part.function.name) {
-              countDecoded(part.function.name);
-              call.name += part.function.name;
+            const fn = asRecord(part.function);
+            if (typeof fn?.name === "string" && fn.name) {
+              countDecoded(fn.name);
+              call.name += fn.name;
             }
-            const chunk = typeof part.function?.arguments === "string" ? part.function.arguments : "";
+            const chunk = typeof fn?.arguments === "string" ? fn.arguments : "";
             if (chunk) {
               countDecoded(chunk);
               call.args.push(chunk);
@@ -519,14 +520,25 @@ function isOfficialOpenAiEndpoint(id: string, baseUrl: string): boolean {
 interface StreamedToolCall { id: string; name: string; args: string[]; signature?: string }
 
 /**
+ * Tool-call parts of a streamed delta. A missing list, a string and entries that are not objects carry no call and
+ * are skipped. Anything else fails the turn: dropping it could hide a call the model asked for.
+ */
+function toolCallParts(value: unknown): Array<Record<string, unknown>> {
+  if (value === undefined || value === null || typeof value === "string") return [];
+  if (!Array.isArray(value)) throw new ProviderResponseError("Provider sent an invalid stream event.");
+  return value.filter(isRecord);
+}
+
+/**
  * Which call a streamed part belongs to. OpenAI numbers them with `index`.
  * Gemini leaves `index` out, and some gateways send 0 for every call: there a
  * named part with a new ID starts the next call and other parts continue the last.
  */
-function toolCallSlot(part: { index?: unknown; id?: unknown; function?: { name?: unknown } }, calls: Map<number, StreamedToolCall>,
+function toolCallSlot(part: Record<string, unknown>, calls: Map<number, StreamedToolCall>,
   slots: Map<number, number>): number | undefined {
   const last = calls.size ? Math.max(...calls.keys()) : -1;
-  const named = typeof part.function?.name === "string" && part.function.name !== "";
+  const name = asRecord(part.function)?.name;
+  const named = typeof name === "string" && name !== "";
   if (part.index === undefined || part.index === null) {
     const same = typeof part.id === "string" && part.id ? [...calls].filter(([, call]) => call.id === part.id).at(-1)?.[0] : undefined;
     // A repeated ID on a new name after complete arguments is another call, not a continuation.

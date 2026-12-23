@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 import { testProvider } from "../fixtures/providerServer.mjs";
 import { startDesktop } from "../../dist/desktop/server.mjs";
 
@@ -39,7 +40,7 @@ test("Desktop and the TUI child exclude each other's runs until the session leas
   });
 
   const child = spawn(process.execPath, [fileURLToPath(new URL("../../bin/penguin.js", import.meta.url)), "tui-backend"], {
-    cwd: workspace, stdio: ["pipe", "pipe", "inherit"],
+    cwd: workspace, env: killableEnv(), stdio: ["pipe", "pipe", "inherit"],
   });
   const childDone = once(child, "exit");
   t.after(async () => { child.kill(); await childDone; });

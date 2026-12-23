@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { descriptorPath } from "../util/fsx.js";
+import { isInside, relativeInside } from "../util/pathContainment.js";
 
 /**
  * Shared safe-path + I/O helpers for the built-in file tools.
@@ -88,8 +89,7 @@ export async function resolveToolPath(
   }
   const wsReal = await realpathOrSelf(workspace);
   const resolved = path.resolve(wsReal, inputPath);
-  const rel = path.relative(wsReal, resolved);
-  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+  if (!isInside(wsReal, resolved)) {
     throw new PathSafetyError(`Path outside workspace: ${inputPath} (resolved ${resolved}, workspace ${wsReal})`);
   }
   await assertNoSymlinkEscape(wsReal, resolved, inputPath);
@@ -117,17 +117,10 @@ export async function resolveReadableToolPath(
   return resolved;
 }
 
-export function isInsideWorkspace(workspace: string, absolute: string): boolean {
-  const relative = path.relative(path.resolve(workspace), absolute);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
 /** Render a path relative to the workspace when inside it, absolute otherwise. */
 export function displayToolPath(workspace: string, absolute: string): string {
-  const relative = path.relative(path.resolve(workspace), absolute);
-  return relative && !relative.startsWith("..") && !path.isAbsolute(relative)
-    ? relative.split(path.sep).join("/")
-    : absolute;
+  const relative = relativeInside(workspace, absolute);
+  return relative ? relative.split(path.sep).join("/") : absolute;
 }
 
 /**

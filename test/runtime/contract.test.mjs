@@ -10,6 +10,7 @@ import { runtimes } from "../../src/runtime/registry.ts";
 import { codexRequest } from "../../src/runtime/codex-interactions.ts";
 import { runRuntimeChat } from "../../src/desktop/runtime-chat.ts";
 import { loadSession } from "../../src/sessions/index.ts";
+import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 test("every adapter shares the turn contract", { timeout: 30000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "penguin-contract-"));
@@ -22,7 +23,7 @@ test("every adapter shares the turn contract", { timeout: 30000 }, async (t) => 
   const claudePeer = fileURLToPath(new URL("./claude-peer.mjs", import.meta.url));
   // Every external CLI is a fixture: the real installations are never started.
   for (const exe of ["codex", "agy", "opencode", "claude"]) {
-    await writeFile(join(root, exe), `#!/bin/sh\nexec "${process.execPath}" "${exe === "claude" ? claudePeer : peer}" "$@"\n`, { mode: 0o700 });
+    await writeFile(join(root, exe), nodeLauncher(exe === "claude" ? claudePeer : peer), { mode: 0o700 });
   }
   process.env.PATH = root + ":" + old;
   const provider = createServer(async (req, res) => {

@@ -17,12 +17,14 @@ import {
   McpProtocolError,
   qualifyMcpTool,
 } from "../../src/mcp/client.ts";
+import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, "fakeServer.mjs");
 const hostSandbox = () => new SandboxManager("off", []);
-const createHostClient = (definition, options = {}) => createMcpClient(definition, { ...options, sandbox: hostSandbox() });
-const connectHost = (manager, servers, options = {}) => manager.connectAll(servers, { ...options, sandbox: hostSandbox() });
+const hostOptions = (options) => ({ ...options, env: killableEnv(options.env), sandbox: hostSandbox() });
+const createHostClient = (definition, options = {}) => createMcpClient(definition, hostOptions(options));
+const connectHost = (manager, servers, options = {}) => manager.connectAll(servers, hostOptions(options));
 
 function server(name = "fake", extraArgs = []) {
   return {
