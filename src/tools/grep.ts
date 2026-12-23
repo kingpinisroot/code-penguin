@@ -170,12 +170,32 @@ async function fallbackSearch(
 ): Promise<GrepMatch[]> {
   const re = new RegExp(regex ? pattern : escapeRegExp(pattern));
   const matches: GrepMatch[] = [];
+  const searchFile = async (abs: string): Promise<void> => {
+    const file = await readBoundedFile(abs, { strictPath: true, maxBytes: 2 * 1024 * 1024 }).catch(() => undefined);
+    if (!file) return;
+    const buf = file.data;
+    if (buf.includes(0)) return;
+    const text = buf.toString("utf8");
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        matches.push({
+          path: displayToolPath(workspace, abs),
+          line: i + 1,
+          content: lines[i],
+        });
+        if (matches.length >= cap) return;
+      }
+    }
+  };
   const walk = async (abs: string): Promise<void> => {
     if (matches.length >= cap) return;
     let dirents;
     try {
       dirents = await fsp.readdir(abs, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      // The search target itself can be a file.
+      if (abs === rootAbs && (error as NodeJS.ErrnoException).code === "ENOTDIR") await searchFile(abs);
       return;
     }
     for (const d of dirents) {
@@ -189,22 +209,7 @@ async function fallbackSearch(
         continue;
       }
       if (!d.isFile() || d.isSymbolicLink()) continue;
-      const file = await readBoundedFile(childAbs, { strictPath: true, maxBytes: 2 * 1024 * 1024 }).catch(() => undefined);
-      if (!file) continue;
-      const buf = file.data;
-      if (buf.includes(0)) continue;
-      const text = buf.toString("utf8");
-      const lines = text.split("\n");
-      for (let i = 0; i < lines.length; i++) {
-        if (re.test(lines[i])) {
-          matches.push({
-            path: displayToolPath(workspace, childAbs),
-            line: i + 1,
-            content: lines[i],
-          });
-          if (matches.length >= cap) return;
-        }
-      }
+      await searchFile(childAbs);
     }
   };
   await walk(rootAbs);

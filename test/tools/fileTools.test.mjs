@@ -345,6 +345,13 @@ test("grep falls back when the sandbox has no ripgrep", async () => {
   assert.deepEqual(await grep({ pattern: "needle" }, { workspace: tmpDir, sandbox }), FALLBACK_RESULT);
 });
 
+test("the grep fallback searches a single file", async () => {
+  fs.writeFileSync(p("note.txt"), "hay\nneedle\n");
+  fs.writeFileSync(p("other.txt"), "needle\n");
+  const sandbox = failingBwrap("bwrap: execvp rg: No such file or directory\n");
+  assert.deepEqual(await grep({ pattern: "needle", path: "note.txt" }, { workspace: tmpDir, sandbox }), FALLBACK_RESULT);
+});
+
 test("grep falls back when the sandbox backend is unavailable", async () => {
   fs.writeFileSync(p("note.txt"), "hay\nneedle\n");
   fs.writeFileSync(p("denied.txt"), "needle\n");
