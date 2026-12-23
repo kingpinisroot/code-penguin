@@ -189,10 +189,11 @@ test("a linked worktree outside the repository can commit in the sandbox with th
   const logs = await run(context, `rm -rf ${gitDir}/logs/* && ln -s /tmp ${gitDir}/logs/HEAD && echo planted`);
   assert.equal(logs.stdout.trim(), "planted", "reflogs are a scratch folder inside the sandbox");
   assert.ok((await readFile(join(gitDir, "logs", "HEAD"), "utf8")).length > 0, "the real reflog is untouched");
-  const planted = await run(context, `ln -s /tmp ${gitDir}/objects/ab && echo planted`);
+  // Use a non-hex name so a random commit hash can never pre-create this fanout folder.
+  const planted = await run(context, `ln -sT /tmp ${gitDir}/objects/zz && echo planted`);
   assert.equal(planted.exitCode, 0, "a link can be written once ...");
-  await assert.rejects(run(context, "echo next"), /is a link and cannot be protected: .*objects\/ab/, "... and stops the next command");
-  await rm(join(gitDir, "objects", "ab"));
+  await assert.rejects(run(context, "echo next"), /is a link and cannot be protected: .*objects\/zz/, "... and stops the next command");
+  await rm(join(gitDir, "objects", "zz"));
 
   const seen = await run(context, `cat ${gitDir}/config`);
   assert.doesNotMatch(seen.stdout, /sshcommand|ghp_fake/i, "the shared config is sanitized");

@@ -76,7 +76,7 @@ export async function downloadSpeechFile(source: SpeechFile, options: DownloadOp
         response.headers.get("content-range")?.startsWith(`bytes ${received}-`) === true;
       if (received && !resumed) { received = 0; hash = createHash("sha256"); }
       file = await open(part, resumed ? "a" : "w", 0o600);
-      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      for await (const chunk of response.body) {
         alive();
         received += chunk.byteLength;
         if (received > source.size) throw new DictationError("checksum_mismatch", "The downloaded model is larger than expected. It was deleted.");
