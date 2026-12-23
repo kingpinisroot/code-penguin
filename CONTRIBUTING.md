@@ -78,7 +78,7 @@ New application modules must be `.ts` or `.tsx`. Do not add `.js` or `.jsx` appl
 JavaScript is still intended for:
 
 - build scripts and tooling (`build.js`, `scripts/`)
-- unbundled Electron entry points and preload scripts (`electron.mjs`, `electron/*.mjs`, `preload.cjs`), with their IPC contracts typed in TypeScript
+- unbundled Electron entry points (`electron.mjs`, `electron/*.mjs`), with their IPC contracts typed in TypeScript; the preload is TypeScript (`src/electron/preload.ts`, built to `dist/electron/preload.cjs`)
 - CLI launchers (`bin/`), test files (`test/**/*.test.mjs`) and the static landing page (`site/`)
 - generated third-party files and explicitly documented runtime exceptions
 

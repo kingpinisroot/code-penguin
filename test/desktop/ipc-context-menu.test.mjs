@@ -128,7 +128,7 @@ test("the preload copies only known fields and can unsubscribe", async () => {
       removeListener: (_channel, listener) => listeners.delete(listener),
     },
   };
-  vm.runInNewContext(await readFile(new URL("../../preload.cjs", import.meta.url), "utf8"), { require: () => electron });
+  vm.runInNewContext(await readFile(new URL("../../dist/electron/preload.cjs", import.meta.url), "utf8"), { require: () => electron });
   const actions = [{ role: "copy", click: 1 }, { type: "separator", id: "x" }, { id: "a", label: "Open", disabled: 1, submenu: [] },
     { id: 3, label: "No" }, { id: "b" }, null, ...Array.from({ length: 20 }, () => ({ role: "cut" }))];
   bridge.showContextMenu({ x: 1, y: 2, actions, window: "other" });

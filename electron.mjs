@@ -83,7 +83,7 @@ else {
       penguinHome, autostartFile, startAtLoginAvailable, setStartAtLogin, isTrayVisible: () => trayVisible,
     });
     const icon = fileURLToPath(new URL("./dist/desktop/256.png", import.meta.url));
-    const preload = fileURLToPath(new URL("./preload.cjs", import.meta.url));
+    const preload = fileURLToPath(new URL("./dist/electron/preload.cjs", import.meta.url));
     let localOrigin;
     window = createMainWindow({ icon, preload, getLocalOrigin: () => localOrigin, trayShown: () => background.trayShown() });
 

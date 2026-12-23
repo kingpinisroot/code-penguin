@@ -1,5 +1,6 @@
-// The renderer's view of preload.cjs. Every Electron IPC contract the renderer
-// uses is typed here. Browser method semantics are in WORKBENCH_CONTRACT.md.
+// The bridge that src/electron/preload.ts (built to dist/electron/preload.cjs)
+// exposes to the renderer. Every Electron IPC contract the renderer uses is
+// typed here. Browser method semantics are in WORKBENCH_CONTRACT.md.
 import type { BrowserPoolState } from "../browser/pool.js";
 import type { BrowserBounds } from "./browser-policy.js";
 import type { FileActionResult } from "./file-actions.js";

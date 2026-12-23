@@ -166,6 +166,16 @@ const rendererOptions = {
   format: "esm",
   bundle: true,
 };
+// Electron's main window loads this. A sandboxed preload must be one CommonJS file.
+const preloadOptions = {
+  entryPoints: ["src/electron/preload.ts"],
+  outfile: "dist/electron/preload.cjs",
+  platform: "node",
+  target: "chrome130",
+  format: "cjs",
+  bundle: true,
+  external: ["electron"],
+};
 
 await mkdir("dist/desktop", { recursive: true });
 for (const font of ["geist", "geist-mono"]) {
@@ -203,9 +213,13 @@ if (process.argv.includes("--watch")) {
   await (await esbuild.context(desktopOptions)).watch();
   await (await esbuild.context(rendererOptions)).watch();
   await (await esbuild.context(dictationOptions)).watch();
+  await (await esbuild.context(preloadOptions)).watch();
   console.log("penguin: watching for changes...");
 } else {
   const result = await esbuild.build(options);
   await emit(result);
-  await Promise.all([esbuild.build(desktopOptions), esbuild.build(rendererOptions), esbuild.build(dictationOptions)]);
+  await Promise.all([
+    esbuild.build(desktopOptions), esbuild.build(rendererOptions),
+    esbuild.build(dictationOptions), esbuild.build(preloadOptions),
+  ]);
 }

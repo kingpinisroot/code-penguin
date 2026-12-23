@@ -1,4 +1,4 @@
-// IPC handlers of the Electron main process (see electron.mjs and preload.cjs):
+// IPC handlers of the Electron main process (see electron.mjs and src/electron/preload.ts):
 // file actions, clipboard, project and source pickers, and the context menu.
 // The workbench browser registers its own channels in browser-view.mjs.
 import { clipboard, dialog, ipcMain, Menu, shell } from "electron";
