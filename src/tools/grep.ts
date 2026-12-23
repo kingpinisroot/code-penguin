@@ -47,6 +47,8 @@ export const grepSpec: ToolSpec = {
 
 const GREP_TIMEOUT_MS = 10_000;
 const MAX_GREP_STDOUT_CHARS = 4 * 1024 * 1024;
+/** Bubblewrap started, but the sandbox has no ripgrep. Other `bwrap:` errors are setup failures. */
+const RIPGREP_MISSING = /^bwrap:\s+execvp\s+rg:\s+No such file or directory\b/i;
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -115,7 +117,8 @@ function ripgrepSearch(
           return;
         }
         if (sandboxed && stderr.trim().startsWith("bwrap:")) {
-          reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
+          if (RIPGREP_MISSING.test(stderr.trim())) resolve(null);
+          else reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
           return;
         }
         if (!outputTruncated && code !== 0 && code !== 1) {
@@ -150,7 +153,8 @@ function ripgrepSearch(
       });
     }).catch((error) => {
       if (signal?.aborted) reject(new DOMException("The operation was aborted", "AbortError"));
-      else if (error instanceof SandboxFailure && error.kind === "runtime-unavailable") resolve(null);
+      // The fallback starts no process and checks paths itself, so it needs no sandbox backend.
+      else if (error instanceof SandboxFailure && (error.kind === "runtime-unavailable" || error.kind === "backend-unavailable")) resolve(null);
       else reject(error);
     });
   });

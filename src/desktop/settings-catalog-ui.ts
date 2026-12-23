@@ -17,7 +17,7 @@ interface CatalogEntry {
   action: "configure" | "install";
   requiresNetwork: boolean;
   theme?: ThemeDefinition;
-  model?: { modelId?: string };
+  configuration?: { providerName?: string; baseUrl?: string; modelId?: string };
 }
 
 interface CatalogData {
@@ -153,7 +153,7 @@ export function mountCatalog({ modelFamilyLogo, hosts, el, button, icon, statePa
     const tile = el("span", entry.icon || entry.name.slice(0, 2).toUpperCase(), "catalog-monogram");
     tile.ariaHidden = "true";
     tile.dataset.kind = entry.kind;
-    if (entry.kind === "model") tile.replaceChildren(icon(modelFamilyLogo(entry.model?.modelId || entry.id, entry.name)));
+    if (entry.kind === "model") tile.replaceChildren(icon(modelFamilyLogo(entry.configuration?.modelId || entry.id, entry.name)));
     if (entry.theme) {
       tile.style.setProperty("--tile", entry.theme.seeds.background);
       tile.style.setProperty("--tile-ink", entry.theme.seeds.accent);

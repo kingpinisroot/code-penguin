@@ -161,13 +161,8 @@ interface ProviderProfile {
   modelPreferences?: Record<string, DesktopModelPreference>;
 }
 
-/**
- * What the provider reports about reasoning. The backend keeps `contextWindow` one level up, on `discovered`,
- * so the hint that reads it here never appears.
- */
-interface AdvertisedReasoning extends ModelReasoningOptions {
-  contextWindow?: number;
-}
+/** What the provider reports about reasoning. The detected context window is one level up, on `discovered`. */
+type AdvertisedReasoning = ModelReasoningOptions;
 
 interface Runtime {
   id: string;
@@ -626,13 +621,14 @@ export function mountMcpProviders(deps: McpProvidersDeps) {
       id.textContent = modelInput.value;
       const saved = modelPreference(profile, modelInput.value);
       const advertised: AdvertisedReasoning | undefined = saved?.discovered?.reasoning;
+      const detectedContextWindow = saved?.discovered?.contextWindow;
       nameInput.value = saved?.name ?? "";
       nameInput.placeholder = saved?.discovered?.name || formatModelName(modelInput.value);
       // The DOM turns numbers into text.
       contextInput.value = (saved?.contextWindow ?? "") as string;
       maxTokens.lastElementChild.value = (saved?.maxTokens ?? "") as string;
-      contextInput.placeholder = advertised?.contextWindow
-        ? `Detected: ${formatTokens.format(advertised.contextWindow)}`
+      contextInput.placeholder = detectedContextWindow
+        ? `Detected: ${formatTokens.format(detectedContextWindow)}`
         : "Not detected; enter a limit";
       controlInput.value = saved?.reasoning?.control === "thinking.type" && profile.protocol !== "anthropic"
         ? "thinking" : saved?.reasoning ? "manual" : "automatic";
