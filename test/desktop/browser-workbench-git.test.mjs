@@ -1067,9 +1067,9 @@ test("browser tabs belong to their project, return with it and close when idle, 
   await evaluate('pool.slots[1].runId = null; emitState()');
   if (await evaluate('q("#workbench").hidden')) await evaluate('q("#activity-toggle").click(); q("#tab-browser").click()');
   await until('document.querySelectorAll(".browser-slot-close").length === 2');
-  for (const width of [1280, 1000, 390]) {
+  for (const [width, mode] of [[1280, "dock"], [1000, "drawer"], [390, "sheet"]]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 760, deviceScaleFactor: 1, mobile: false });
-    await until(`innerWidth === ${width}`);
+    await until(`innerWidth === ${width} && q("#workbench").dataset.mode === "${mode}"`);
     if (await evaluate('q("#workbench").hidden')) await evaluate('q("#activity-toggle").click(); q("#tab-browser").click()');
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".browser-slot-item")].flatMap(item => {
       item.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
@@ -1080,7 +1080,7 @@ test("browser tabs belong to their project, return with it and close when idle, 
     })`), [], `${width}px window`);
   }
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 760, deviceScaleFactor: 1, mobile: false });
-  await until("innerWidth === 1280");
+  await until('innerWidth === 1280 && q("#workbench").dataset.mode === "dock" && !!q("#workbench").style.width');
   assert.ok(await evaluate('q("#browser-slots").scrollWidth <= q("#browser-slots").clientWidth + 1'), "two long titles fit side by side");
 
   await evaluate('calls.length = 0; q("[data-slot-id=\\"run:a2\\"] .browser-slot-close").click()');
@@ -2409,7 +2409,7 @@ test("Stage C Git panel stages and unstages a real hunk", threadBrowser, async t
   await evaluate('q(".wb-patch button").click()');
   await until('q(".wb-git-file .wb-git-index")?.textContent === "Unstage"');
   assert.equal(git("show", ":README.md"), "# Penguin\n\nSetup");
-  await evaluate('q(".wb-git-file .wb-row").click()');
+  await until('(() => { const row = q(".wb-git-file .wb-row"); if (!row) return false; row.click(); return true; })()');
   await until('q(".wb-patch button")?.textContent === "Unstage hunk"');
   await evaluate('q(".wb-patch button").click()');
   await until('q(".wb-git-file .wb-git-index")?.textContent === "Stage"');

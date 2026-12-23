@@ -628,7 +628,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
     control.title = control.ariaLabel = command.label;
     control.onclick = () => {
       if (key === "Tools" && tools.classList.contains("browser-running") && (panel.hidden || destination !== key)) return host.reveal();
-      setOpen(panel.hidden || key !== destination, { name: last[key] ?? defaults()[key], explicit: !panel.hidden });
+      setOpen(Boolean(panel.hidden) || key !== destination, { name: last[key] ?? defaults()[key], explicit: !panel.hidden });
     };
   }
   $("workbench-collapse").onclick = $("workbench-close").onclick = () => setOpen(false);
@@ -872,7 +872,7 @@ export function mountWorkbench({ $, modal, syncModalBackground, el, button, stat
       list.hidden = !show;
       expand.ariaExpanded = String(show);
     }
-    expand.onclick = () => showList(list.hidden);
+    expand.onclick = () => showList(Boolean(list.hidden));
     function close(force: unknown = false) {
       if (force !== true && editor && !editor.canLeave()) return;
       current = undefined;

@@ -319,7 +319,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     if (node.dataset.subsection === anchor) {
       anchors.querySelector('[data-anchor="' + CSS.escape(anchor!) + '"]')?.setAttribute("aria-current", "location");
       const heading = node.querySelector<HTMLElement>("h2, summary") ?? node;
-      if (!heading.matches("summary")) heading.tabIndex = -1;
+      if (heading.localName !== "summary") heading.tabIndex = -1;
       heading.focus({ preventScroll: true });
       node.scrollIntoView({ block: "start" });
     } else focusControl(controlOf(node));
