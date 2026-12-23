@@ -1,15 +1,18 @@
-import { app, dialog, shell } from "electron";
+// Entry point of the Electron main process, bundled to dist/electron/main.mjs.
+// build.js keeps ../desktop/server.js and ../cli.js out of that bundle: at run
+// time they are the built server and CLI, shared with every other user of them.
+import { app, dialog, shell, type BrowserWindow } from "electron";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { startDesktop } from "./dist/desktop/server.mjs";
-import { penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
-import { createAutostartController, createBackground } from "./electron/background.mjs";
-import { createWorkbenchBrowser } from "./electron/browser-view.mjs";
-import { createSenderCheck, registerIpcHandlers } from "./electron/ipc.mjs";
-import { createPreferencesStore } from "./electron/keyring.mjs";
-import { createMainWindow } from "./electron/window.mjs";
+import { startDesktop, type DesktopServer } from "../desktop/server.js";
+import { penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "../cli.js";
+import { createAutostartController, createBackground, type QuitState } from "./background.js";
+import { createWorkbenchBrowser } from "./browser-view.js";
+import { createSenderCheck, registerIpcHandlers } from "./ipc.js";
+import { createPreferencesStore } from "./keyring.js";
+import { createMainWindow } from "./window.js";
 
 app.setName("Code Penguin");
 app.setDesktopName("code-penguin.desktop");
@@ -25,26 +28,26 @@ if (process.platform === "linux" && process.env.WAYLAND_DISPLAY) {
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  let window;
+  let window: BrowserWindow | undefined;
   // A second launch also brings back a window hidden to the tray.
   app.on("second-instance", () => { if (window?.isMinimized()) window.restore(); window?.show(); window?.focus(); });
   app.on("window-all-closed", () => app.quit());
 
   async function main() {
     await app.whenReady();
-    let desktop;
+    let desktop: DesktopServer | undefined;
     // Quitting stops every run first: abort, wait (bounded) for each run's
     // cleanup to end its host commands and MCP servers, then quit for real.
     // Without this, detached process groups and stdio MCP children outlive the app.
-    let quitState = "running";
+    let quitState: QuitState = "running";
     // Set once the window exists (see below); before-quit refreshes its tray to disable run actions.
-    let background;
+    let background: ReturnType<typeof createBackground> | undefined;
     // An unsaved file in the editor: ask before closing or quitting loses it. A page that does not answer never blocks.
     let quitAsking = false;
     let discardConfirmed = false;
     const mayDiscardEdits = async () => {
       if (!window || window.isDestroyed() || window.webContents.isCrashed()) return true;
-      const file = await Promise.race([
+      const file: unknown = await Promise.race([
         window.webContents.executeJavaScript("window.penguinUnsavedFile?.() ?? null").catch(() => null),
         new Promise((resolve) => setTimeout(resolve, 1_500, null)),
       ]);
@@ -82,28 +85,31 @@ else {
     const { getPrefs, persist, refreshProjectPrefs, projectIdForWorkspace, projectsConfigured, preferences } = await createPreferencesStore({
       penguinHome, autostartFile, startAtLoginAvailable, setStartAtLogin, isTrayVisible: () => trayVisible,
     });
-    const icon = fileURLToPath(new URL("./dist/desktop/256.png", import.meta.url));
-    const preload = fileURLToPath(new URL("./dist/electron/preload.cjs", import.meta.url));
-    let localOrigin;
-    window = createMainWindow({ icon, preload, getLocalOrigin: () => localOrigin, trayShown: () => background.trayShown() });
+    // Relative to the built dist/electron/main.mjs.
+    const icon = fileURLToPath(new URL("../desktop/256.png", import.meta.url));
+    const preload = fileURLToPath(new URL("./preload.cjs", import.meta.url));
+    let localOrigin: string | undefined;
+    const mainWindow = createMainWindow({ icon, preload, getLocalOrigin: () => localOrigin,
+      trayShown: () => background?.trayShown() ?? Promise.resolve(false) });
+    window = mainWindow;
 
     background = createBackground({
-      window, icon, getDesktop: () => desktop, getPrefs, getQuitState: () => quitState,
+      window: mainWindow, icon, getDesktop: () => desktop, getPrefs, getQuitState: () => quitState,
       isDiscardConfirmed: () => discardConfirmed, mayDiscardEdits, setTrayVisible: (shown) => { trayVisible = shown; },
     });
 
-    let workbenchBrowser;
+    let workbenchBrowser: Awaited<ReturnType<typeof createWorkbenchBrowser>> | undefined;
     // Opened when no project was chosen. It stays a usable project; the server
     // reports `firstRun` in /api/bootstrap so the UI can offer setup instead.
     const scratch = join(homedir(), ".local", "share", "code-penguin", "workspaces", "scratch");
-    const open = async (workspace, register = false) => {
+    const open = async (workspace: string, register = false) => {
       refreshProjectPrefs();
       const previous = desktop;
       desktop = await startDesktop({
         cwd: workspace,
         scratchWorkspace: scratch,
         preferences,
-        notify: (note) => background.notifyRun(note),
+        notify: (note) => background?.notifyRun(note),
         // Native runs drive the workbench browser through this pool, one slot per concurrent run.
         browser: () => workbenchBrowser?.pool,
         async openWorkspaceFolder(directory) {
@@ -134,7 +140,7 @@ else {
       try { await persist({ ...getPrefs(), workspace, projects: shared.registry.projects, activeProjectId: shared.registry.activeProjectId }); }
       catch (error) { desktop.server.close(); desktop = previous; throw error; }
       localOrigin = new URL(desktop.url).origin;
-      await window.loadURL(desktop.url);
+      await mainWindow.loadURL(desktop.url);
       previous?.server.closeAllConnections();
       previous?.server.close();
     };
@@ -150,13 +156,13 @@ else {
       else await open(workspace, flag >= 0);
     }
     catch (error) {
-      if (error.code !== "ENOENT" || !workspace) throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !workspace) throw error;
       await openScratch();
     }
-    const fromWindow = createSenderCheck({ window, getLocalOrigin: () => localOrigin });
+    const fromWindow = createSenderCheck({ window: mainWindow, getLocalOrigin: () => localOrigin });
     workbenchBrowser = await createWorkbenchBrowser({
       previewOrigin: () => desktop?.workbench.previewOrigin(),
-      window, isTrusted: fromWindow,
+      window: mainWindow, isTrusted: fromWindow,
       // The embedded browser must never load the desktop's own API server.
       blockedOrigins: () => {
         if (!localOrigin) return [];
@@ -164,10 +170,10 @@ else {
         return [localOrigin, `http://localhost:${port}`, `http://[::1]:${port}`];
       },
     });
-    registerIpcHandlers({ window, fromWindow, getDesktop: () => desktop, getPrefs, open });
+    registerIpcHandlers({ window: mainWindow, fromWindow, getDesktop: () => desktop, getPrefs, open });
   }
 
-  main().catch((error) => {
+  main().catch((error: Error) => {
     dialog.showErrorBox("Code Penguin could not start", error.message);
     app.quit();
   });

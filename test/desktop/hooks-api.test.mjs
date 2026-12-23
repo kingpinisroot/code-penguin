@@ -15,7 +15,7 @@ const put = async (file, value) => {
 const reply = (value) => `printf '%s' '${JSON.stringify(value)}'`;
 const context = (text) => reply({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } });
 
-/** Two projects, an OpenAI-compatible provider that records requests, and preferences stored the way electron.mjs does. */
+/** Two projects, an OpenAI-compatible provider that records requests, and preferences stored the way src/electron/keyring.ts does. */
 async function fixture(t, { config = {}, project = {}, hooks } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-hooks-api-")));
   const [home, one, two] = ["home", "one", "two"].map((name) => join(root, name));

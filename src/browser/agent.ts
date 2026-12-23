@@ -1,6 +1,6 @@
 // Agent control of the workbench's embedded browser. This module holds the
 // tool specs, argument validation, action policy, the fixed page scripts and
-// the controller. It has no Electron imports: electron/browser-view.mjs supplies a
+// the controller. It has no Electron imports: src/electron/browser-view.ts supplies a
 // BrowserPage driver. Contract: src/desktop/BROWSER_AGENT_CONTRACT.md.
 import { isAllowedBrowserUrl } from "../desktop/browser-policy.js";
 import {

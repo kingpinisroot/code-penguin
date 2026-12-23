@@ -4,13 +4,11 @@ import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "ele
 import type { BrowserPoolState } from "../browser/pool.js";
 import type { BrowserBounds } from "../desktop/browser-policy.js";
 import type {
-  BrowserNavigationContext, ContextMenuOptions, FocusRunTarget, PenguinDesktopBridge, WorkspaceFileRequest,
+  BrowserNavigationContext, ContextMenuOptions, FocusRunTarget, PenguinDesktopBridge, Untrusted, UntrustedMenuAction,
+  WorkspaceFileRequest,
 } from "../desktop/ipc-types.js";
 
-// The bridge's types do not hold at run time: page scripts can pass any value.
-// Fields stay unknown until a check below narrows them.
-type Untrusted<T> = { readonly [Key in keyof T]?: unknown } | null | undefined;
-type UntrustedMenuAction = Untrusted<{ type: unknown; role: unknown; id: unknown; label: unknown; disabled: unknown }>;
+// The bridge's types do not hold at run time: page scripts can pass any value (see Untrusted).
 
 // Only the four numeric fields cross to the main process. Pass a plain object:
 // a DOMRect reaches this isolated world without its fields.
@@ -27,7 +25,7 @@ const fileRequest = (request: Untrusted<WorkspaceFileRequest>) => ({
   // A worktree chat's files live in its worktree; the server resolves the folder from the chat ID.
   ...(typeof request?.session === "string" && /^[a-z0-9][a-z0-9-]{0,127}$/i.test(request.session) ? { session: request.session } : {}),
 });
-// Only the documented fields of a menu row cross. electron/context-menu.mjs validates them again.
+// Only the documented fields of a menu row cross. context-menu.ts in the main process validates them again.
 const menuAction = (action: UntrustedMenuAction) => action?.type === "separator" ? { type: "separator" }
   : typeof action?.role === "string" ? { role: action.role }
   : plainId(action?.id) && typeof action?.label === "string"

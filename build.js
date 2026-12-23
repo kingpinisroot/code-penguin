@@ -166,6 +166,34 @@ const rendererOptions = {
   format: "esm",
   bundle: true,
 };
+// The Electron main process loads the server and CLI bundles built above, so it
+// shares their module state instead of carrying a second copy. Their paths are
+// relative to its own output, dist/electron/main.mjs.
+const builtModules = new Map([
+  [resolve("src/desktop/server.ts"), "../desktop/server.mjs"],
+  [resolve("src/cli.ts"), "../penguin.mjs"],
+]);
+const builtModulesPlugin = {
+  name: "built-modules",
+  setup(build) {
+    build.onResolve({ filter: /^\.\.\// }, ({ path, resolveDir }) => {
+      const built = builtModules.get(resolve(resolveDir, path.replace(/\.js$/, ".ts")));
+      if (built) return { path: built, external: true };
+      return { errors: [{ text: `"${path}" would be copied into the Electron main bundle. Import the value from ../desktop/server.js or ../cli.js, or use import type.` }] };
+    });
+  },
+};
+const electronMainOptions = {
+  entryPoints: ["src/electron/main.ts"],
+  outfile: "dist/electron/main.mjs",
+  platform: "node",
+  target: "node20",
+  format: "esm",
+  bundle: true,
+  sourcemap: true,
+  external: ["electron"],
+  plugins: [builtModulesPlugin],
+};
 // Electron's main window loads this. A sandboxed preload must be one CommonJS file.
 const preloadOptions = {
   entryPoints: ["src/electron/preload.ts"],
@@ -213,6 +241,7 @@ if (process.argv.includes("--watch")) {
   await (await esbuild.context(desktopOptions)).watch();
   await (await esbuild.context(rendererOptions)).watch();
   await (await esbuild.context(dictationOptions)).watch();
+  await (await esbuild.context(electronMainOptions)).watch();
   await (await esbuild.context(preloadOptions)).watch();
   console.log("penguin: watching for changes...");
 } else {
@@ -220,6 +249,6 @@ if (process.argv.includes("--watch")) {
   await emit(result);
   await Promise.all([
     esbuild.build(desktopOptions), esbuild.build(rendererOptions),
-    esbuild.build(dictationOptions), esbuild.build(preloadOptions),
+    esbuild.build(dictationOptions), esbuild.build(electronMainOptions), esbuild.build(preloadOptions),
   ]);
 }

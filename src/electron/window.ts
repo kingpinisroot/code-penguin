@@ -1,12 +1,20 @@
-// The main window of the Electron app (see electron.mjs): a sandboxed renderer
+// The main window of the Electron app (see main.ts): a sandboxed renderer
 // that cannot navigate away, open windows or use any permission except the
 // microphone on the app's own page.
-import { BrowserWindow, shell } from "electron";
+import { BrowserWindow, shell, type MediaAccessPermissionRequest } from "electron";
 import { existsSync } from "node:fs";
-import { allowsMicrophone } from "../dist/desktop/server.mjs";
+import { allowsMicrophone } from "../desktop/server.js";
 
-/** `getLocalOrigin` returns the origin of the current desktop server, which changes with the workspace. */
-export function createMainWindow({ icon, preload, getLocalOrigin, trayShown }) {
+export interface MainWindowOptions {
+  icon: string;
+  preload: string;
+  /** The origin of the current desktop server, which changes with the workspace; undefined until it runs. */
+  getLocalOrigin(): string | undefined;
+  /** Whether the tray icon is on screen (see background.ts). */
+  trayShown(): Promise<boolean>;
+}
+
+export function createMainWindow({ icon, preload, getLocalOrigin, trayShown }: MainWindowOptions): BrowserWindow {
   const window = new BrowserWindow({
     width: 1360, height: 900, minWidth: 520, minHeight: 540,
     show: false, backgroundColor: "#141d27", title: "Code Penguin",
@@ -28,7 +36,8 @@ export function createMainWindow({ icon, preload, getLocalOrigin, trayShown }) {
   });
   // The app's own page may use the microphone for voice input. Everything
   // else, the camera included, stays refused.
-  window.webContents.session.setPermissionRequestHandler((contents, permission, done, details) =>
+  // `details` carries the media fields only for "media", the one permission allowsMicrophone() can grant.
+  window.webContents.session.setPermissionRequestHandler((contents, permission, done, details: MediaAccessPermissionRequest) =>
     done(allowsMicrophone({ permission, own: contents === window.webContents, origin: getLocalOrigin(),
       url: details.securityOrigin || details.requestingUrl, isMainFrame: details.isMainFrame, mediaTypes: details.mediaTypes })));
   window.webContents.session.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>

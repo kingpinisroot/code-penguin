@@ -5,7 +5,7 @@
 - `src/core/` runs the agent loop. `src/runtime/` integrates Penguin, Codex, Claude Code, OpenCode and Antigravity. `src/llm/` handles model providers.
 - `src/tools/`, `src/permissions/` and `src/sandbox/` govern tool execution. Preserve permission checks, sandbox boundaries and project configuration validation.
 - `src/plugins/`, `src/skills/`, `src/mcp/` and `src/hooks/` implement extensions and integrations.
-- `src/desktop/` contains the desktop UI and server. Check the relevant `*_CONTRACT.md` before changing shared behavior. Electron starts in `electron.mjs`.
+- `src/desktop/` contains the desktop UI and server. Check the relevant `*_CONTRACT.md` before changing shared behavior. Electron starts in `src/electron/main.ts`, bundled to `dist/electron/main.mjs`.
 - Tests mirror the source tree under `test/`. CLI launchers live in `bin/`, defaults in `configs/` and packaging scripts in `scripts/`. Edit sources and rebuild generated files in `dist/`.
 
 ## Working documents
@@ -68,7 +68,6 @@ Rules:
 
 Exceptions:
 - Build scripts and tooling where JavaScript is intentionally required (`build.js`, `scripts/`).
-- Unbundled Electron entrypoints loaded directly by Electron (`electron.mjs`, `electron/*.mjs`), whose IPC contracts must still be centrally typed in TypeScript. The preload is not an exception: `src/electron/preload.ts` is bundled to `dist/electron/preload.cjs`.
 - CLI launcher shims (`bin/`), `node:test` test files and helpers (`test/**/*.mjs`), and the zero-build static landing page (`site/`).
 - Third-party generated files.
 - Explicitly documented runtime-specific exceptions.
