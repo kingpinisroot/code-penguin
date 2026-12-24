@@ -1,3 +1,4 @@
+import { shortcut } from "./commands.js";
 import type { ApiRequest } from "./api-client.js";
 import type { ApprovalRisk } from "./approval-cache.js";
 import type { ButtonFn, DomQuery, ElFn, IconFn, NoticeFn, RequestFailure } from "./renderer-types.js";
@@ -242,6 +243,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
   let inboxGeneration = 0;
   let inboxAllowAfter = 0;
   let chatDecisionAfter = 0;
+  let chatAllowAfter = 0;
   const inbox = $<HTMLDialogElement>("approval-inbox");
 
   function updateApprovalMeta(panel: HTMLElement, data: ApprovalRequest) {
@@ -380,6 +382,22 @@ export function mountApprovals(deps: ApprovalsDeps) {
   function approvalPanels(view: ApprovalOwner, id: string) {
     return [runs.get(view.id!)?.approvals.get(id)?.panel,
       $("approval-list").querySelector<HTMLFormElement>('[data-request-id="' + CSS.escape(id) + '"]')].filter(Boolean) as HTMLFormElement[];
+  }
+
+  /**
+   * Moves the focus to a waiting request of the open chat: the one with this ID, otherwise the oldest.
+   * It always lands on Deny. Every card has that button and it comes first, so Enter never allows
+   * anything here. Allow also stays off for a moment, for keys that were meant for the composer.
+   */
+  function focusApproval(id?: string): boolean {
+    const waiting = runs.get(deps.currentView?.id ?? "")?.approvals ?? new Map<string, { panel: HTMLElement }>();
+    const deny = [...waiting].filter(([key]) => id === undefined || key === id)
+      .map(([, { panel }]) => panel.querySelector<HTMLElement>('[data-action="deny"]:enabled')).find(Boolean);
+    if (!deny) return false;
+    chatAllowAfter = performance.now() + 500;
+    deny.focus({ preventScroll: true });
+    deny.closest("form")!.scrollIntoView({ block: "nearest" });
+    return true;
   }
 
   function approve(data: ApprovalRequest, view: ApprovalOwner, expired: (id: string) => void, inInbox = false): HTMLFormElement {
@@ -535,7 +553,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     failure.setAttribute("role", "alert");
     async function decide(allow: boolean, rememberChoice = remember, focusedShortcut = false) {
       if (!inInbox && performance.now() < chatDecisionAfter) return;
-      if (inInbox && allow && !focusedShortcut && performance.now() < inboxAllowAfter) return;
+      if (allow && !focusedShortcut && performance.now() < (inInbox ? inboxAllowAfter : chatAllowAfter)) return;
       if (deciding.has(data.id) || panel.hidden || allow && (!valid || !panel.reportValidity())) return;
       const payload: ApprovalDecision = { id: data.id, runId: view.id!, allow, remember: allow && Boolean(rememberChoice) };
       if (allow && (input || elicitation && !urlMode)) {
@@ -622,13 +640,14 @@ export function mountApprovals(deps: ApprovalsDeps) {
       void focusRun(target, true);
     }, "quiet-button"));
     if (deciding.has(data.id)) for (const control of controls.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = true;
-    panel.append(failure, controls, el("small", "With a decision button focused · " + ["D · " + deny.textContent, once && "A · " + once.textContent,
-      always && "Shift+A · " + always.textContent].filter(Boolean).join("   /   "), "muted"), links);
+    panel.append(failure, controls, el("small", (inInbox ? "" : "From the composer · " + shortcut("cycle") + "   /   ") +
+      "With a decision button focused · " + ["D · " + deny.textContent, once && "A · " + once.textContent,
+        always && "Shift+A · " + always.textContent].filter(Boolean).join("   /   "), "muted"), links);
     return panel;
   }
 
   return {
-    setSecretVisibility, clearPollError, pollError, inbox, refreshInbox, removeInboxItem, approve,
+    setSecretVisibility, clearPollError, pollError, inbox, refreshInbox, removeInboxItem, focusApproval, approve,
     get inboxItems() { return inboxItems; },
     set chatDecisionAfter(value: number) { chatDecisionAfter = value; },
   };

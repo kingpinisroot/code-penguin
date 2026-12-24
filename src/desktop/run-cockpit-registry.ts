@@ -80,12 +80,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
       deps.workbench.activity.dismissOverlay();
       deps.workbench.dismissOverlay();
       updateTimers();
-      const deny = target.approvalId && deps.currentView.id === id &&
-        deps.currentView.approvals.get(target.approvalId)?.panel.querySelector<HTMLElement>('[data-action="deny"]:enabled');
-      if (deny) {
-        deny.focus({ preventScroll: true });
-        deny.closest("form")!.scrollIntoView({ block: "nearest" });
-      } else focusComposer();
+      if (!target.approvalId || !deps.approvalsUi.focusApproval(target.approvalId)) focusComposer();
     } catch (error) { notice((error as RunApiError).message); }
   }
 

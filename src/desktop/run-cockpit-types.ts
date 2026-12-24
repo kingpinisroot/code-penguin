@@ -560,7 +560,7 @@ export interface RunCockpitDeps extends SharedDeps {
   };
 
   // Approvals (approvals-ui.ts)
-  readonly approvalsUi: { inboxItems: InboxItem[] };
+  readonly approvalsUi: { inboxItems: InboxItem[]; focusApproval(id?: string): boolean };
   readonly inbox: HTMLDialogElement;
   readonly refreshInbox: () => Promise<void>;
   readonly removeInboxItem: (id: string) => void;

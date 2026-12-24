@@ -150,6 +150,10 @@ a presentation heuristic built from the redacted arguments, never an input to
 the permission engine. `POST /api/approval` accepts `instruction` with a denial;
 the note becomes steering guidance for the same run (see docs/RUNTIMES.md).
 
+A new request never takes the focus. While one waits in the open chat, the
+permission shortcut (Shift+Tab by default) moves the focus from the composer to
+its Deny button, never to Allow. Allow stays off for half a second after that.
+
 Run summaries (`GET /api/runs`, `GET /api/runs/:id`) carry `telemetry` once a
 model response reported usage: token counters summed from the run's
 `model_usage` events, the latest context occupancy, and a cost only when
