@@ -225,6 +225,7 @@ export function mountAppModels(deps: ModelsDeps) {
       if (refreshModes && !quick.hidden) choices(quick, effort.data!.modes.map((mode): ChoiceOption => [mode, effortLabel(mode)]), picker.value);
     }
     $("effort-choices")?.setAttribute("aria-busy", String(effort.saving || (!effort.data && !effort.error)));
+    deps.mcp.atelier.syncChat();
   }
 
   function renderReasoning() {

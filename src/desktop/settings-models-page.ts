@@ -82,7 +82,7 @@ export function mountModelPage(deps: ModelAtelierDeps, {
     const current = state.boot && chat();
     host.hidden = !current;
     if (!current) return;
-    const { title, model, provider, data, busy, mode } = current;
+    const { title, model, provider, data, mode } = current;
     const item = find(provider, model);
     const copy = el("div");
     const scope = el("span", "This chat", "scope");
@@ -98,8 +98,7 @@ export function mountModelPage(deps: ModelAtelierDeps, {
       for (const control of chips.children as HTMLCollectionOf<HTMLButtonElement>) {
         control.dataset.focusKey = "chat-" + control.dataset.mode;
         delete control.dataset.edit;
-        control.disabled = busy;
-        describeDisabled(control, "Wait for this chat’s response to finish.");
+        control.dataset.chatEdit = "";
         if (control.dataset.mode === "default") {
           const inherited = data!.modelDefault && data!.modelDefault !== "default" ? effortLabel(data!.modelDefault) : "Auto";
           control.textContent = "Model default · " + inherited;
@@ -112,12 +111,22 @@ export function mountModelPage(deps: ModelAtelierDeps, {
     const standard = find(selected().provider, selected().model);
     if (other && standard) {
       const reset = keyed(button("Use default model", () => current.setModel(standard.profile.id, standard.id)), "chat-reset");
-      reset.disabled = busy;
-      describeDisabled(reset, "Wait for this chat’s response to finish.");
+      reset.dataset.chatEdit = "";
       actions.append(reset);
     }
     actions.append(keyed(button("Open in composer", current.open), "chat-open"));
     host.replaceChildren(...parts, actions);
+    syncChat();
+  }
+  /** Locks or frees the strip's controls in place, because the chat becomes busy and idle without a redraw. */
+  function syncChat() {
+    const controls = $("model-chat-strip").querySelectorAll<HTMLButtonElement>("[data-chat-edit]");
+    if (!controls.length) return;
+    const busy = Boolean(chat()?.busy);
+    for (const control of controls) {
+      control.disabled = busy;
+      describeDisabled(control, "Wait for this chat’s response to finish.");
+    }
   }
 
   // ---- Fallback order ------------------------------------------------------------------
@@ -270,7 +279,7 @@ export function mountModelPage(deps: ModelAtelierDeps, {
   };
 
   return {
-    render, inspect,
+    render, inspect, syncChat,
     renderChat: () => keepFocus(renderChat),
     /** Draw the row a link points to: tables on demand, cards beyond the first page, models behind a filter. */
     reveal(anchor: string) {

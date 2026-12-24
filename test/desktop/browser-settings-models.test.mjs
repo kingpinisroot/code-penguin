@@ -655,6 +655,27 @@ test("provider rows show only known reasoning options and thinking switches save
   assert.ok(await evaluate('mode().value === "thinking" && q(".model-effort-levels").hidden && !q("#dialog-form [name=level]")'));
 });
 
+test("the effort buttons for this chat in model settings work again after each change", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "openai", baseUrl: "https://example.com/v1", models: ["graded"],
+    modelPreferences: { graded: { name: "Graded", discovered: { reasoning: { control: "reasoning_effort", levels: ["low", "medium", "high"] } } } } };
+  const { evaluate, until } = await threadPage(t, create => create("Effort"), {
+    get: () => ({ providers: [profile], defaults: { provider: "profile-test", model: "graded" } }), keyStorage: () => false, key: async () => undefined,
+  });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Effort" && !q("#reasoning-mode").disabled');
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=models]").click()');
+  const chip = mode => `q("#model-chat-strip [data-mode=${mode}]")`;
+  await until(`${chip("high")} && !${chip("high")}.disabled`);
+  for (const mode of ["high", "low", "default"]) {
+    await evaluate(`${chip(mode)}.click()`);
+    await until(`q("#reasoning-mode").value === "${mode}" && !q("#reasoning-mode").disabled && ${chip(mode)}?.ariaPressed === "true"`);
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll("#model-chat-strip .mode-chip")].map(item => [item.dataset.mode, item.disabled])`),
+      [["default", false], ["low", false], ["medium", false], ["high", false]], `after choosing ${mode}`);
+  }
+  assert.equal(await evaluate(`${chip("default")}.title`), "Use the global setting of this model");
+  assert.equal(await evaluate(`${chip("high")}.hasAttribute("aria-description")`), false);
+});
+
 test("per-model output token limits can be saved, switched and cleared", threadBrowser, async t => {
   const profile = { id: "profile-test", label: "Fixture", adapter: "anthropic",
     baseUrl: "https://example.com/v1", models: ["first", "second"] };
