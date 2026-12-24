@@ -173,11 +173,22 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     return view;
   }
 
+  async function askOutcome(view: CockpitView) {
+    try {
+      const { run } = await request<{ run: Partial<EndedRun> }>("/api/runs/" + encodeURIComponent(view.id!), "GET", undefined, false, AbortSignal.timeout(8000));
+      return run.outcome;
+    } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
+  }
+
   async function finishRestored(view: CockpitView) {
-    // This window lost the run and remembers it as failed. What counts is how it really ended.
+    // This window lost the run and remembers it as failed, but what counts is how it really ended.
+    // Ask while the chat still counts as running: no new turn starts and no failure is discarded meanwhile.
     const remembered = view.sessionId ? deps.outcomes.get(view.sessionId) : undefined;
     const failed = remembered !== undefined && remembered.status !== "Completed";
+    let outcome = view.outcome;
+    if (failed && !outcome && !view.stopping && view.sessionId !== state.stopDeleting) outcome = await askOutcome(view);
     if (runs.get(view.id!) !== view) return;
+    if (failed && outcome?.code === 0 && !outcome.stopped) deps.outcomes.delete(view.sessionId!);
     runs.delete(view.id!);
     clearRetry(view);
     view.running = view.reconnecting = false;
@@ -223,19 +234,12 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
       }
     }
     const waiting = deps.followUps.peekFollowUp(view.sessionId);
-    if (view.id !== id || (!waiting && !failed)) return;
+    if (view.id !== id || !waiting) return;
     // A registry poll can observe completion before the stream delivers its
     // final event. Only launch queued work after a confirmed successful run.
-    let outcome = view.outcome;
-    if (!outcome && !stopped && !deleting && (failed || view === deps.currentView)) {
-      try {
-        const result = await request<{ run: Partial<EndedRun> }>("/api/runs/" + encodeURIComponent(id!), "GET", undefined, false, AbortSignal.timeout(8000));
-        outcome = result.run.outcome;
-      } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
-    }
-    // A turn that started meanwhile has its own outcome.
-    if (failed && outcome?.code === 0 && !outcome.stopped && deps.outcomes.get(view.sessionId!) === remembered) deps.outcomes.delete(view.sessionId!);
-    if (view.id !== id || !waiting) return;
+    outcome ??= view.outcome;
+    if (!outcome && !stopped && !deleting && view === deps.currentView) outcome = await askOutcome(view);
+    if (view.id !== id) return;
     const selected = view === deps.currentView && state.session?.id === view.sessionId;
     if (selected && !deleting && outcome?.code === 0 && !outcome.stopped && !outcome.paused) {
       runFollowUp(view);

@@ -157,7 +157,7 @@ test("deleting a chat with a failure clears the title bar", threadBrowser, async
 });
 
 test("a run this window lost is judged by how it really ended", threadBrowser, async t => {
-  const { evaluate, until, show, look } = await open(t, { Done: "completed", Other: "completed" });
+  const { evaluate, until, show, failSend, turn, look } = await open(t, { Done: "completed", Other: "completed" });
   await show("Done");
   const lose = async (outcome, hold = false) => {
     await evaluate(`window.lost = { active: true, hold: ${hold}, outcome: ${JSON.stringify(outcome)}, run: { id: "lost", kind: "chat", runtime: "penguin",
@@ -174,12 +174,22 @@ test("a run this window lost is judged by how it really ended", threadBrowser, a
     assert.equal((await look("Done")).row, "");
   }
 
-  // A message that fails while the window still asks about the lost run keeps its own mark.
+  // Until the window knows how the run ended, the chat counts as running. Nothing can bring the old mark back later.
+  await evaluate("window.lost = undefined");
+  await turn("Stop me", { code: 1, stopped: true });
+  assert.equal((await look("Done")).row, "error");
   await lose({ code: 0, stopped: false }, true);
-  await until('lost.release && !q("#runtime").disabled');
-  await evaluate(`q("#prompt").value = "Fails meanwhile"; q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()`);
-  await until('[...document.querySelectorAll(".send-failure")].some(node => node.textContent.includes("Fails meanwhile")) && !q("#runtime").disabled');
-  await evaluate('chat("Done").old = true; lost.release()');
-  await until('!chat("Done").old');
-  assert.deepEqual(await look("Done"), { row: "error", beacon: "error", status: "Run interrupted", alert: true });
+  await until("lost.release");
+  await evaluate('act("Connection drops", "Discard")');
+  assert.equal(await evaluate('Boolean(q(".send-failure")) && q("#runtime").disabled && chat("Done").dataset.status === "running"'), true);
+  await evaluate("lost.release()");
+  await until('chat("Done").dataset.status !== "running" && !q("#runtime").disabled');
+  assert.equal((await look("Done")).row, "");
+  await evaluate("window.lost = undefined");
+  await failSend("Fails later");
+  assert.equal((await look("Done")).row, "error");
+  for (const text of ["Fails later", "Connection drops"]) {
+    await evaluate(`act("${text}", "Discard")`);
+    assert.deepEqual(await look("Done"), { row: "", beacon: "idle", status: "Completed", alert: false });
+  }
 });
