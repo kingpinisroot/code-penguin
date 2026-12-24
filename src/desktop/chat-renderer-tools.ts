@@ -392,6 +392,8 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
         const output = tool.row.querySelector(".tool-output")!;
         if (item.activities.length === 1) output.append(...saved);
         else output.append(button("View saved run output", () => {
+          const history = log.closest<HTMLDetailsElement>(".tool-group");
+          if (history) history.open = true;
           log.open = true;
           (log.firstElementChild as HTMLElement).focus();
         }, "quiet-button"));
@@ -399,11 +401,8 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
       group = appendActivity(block, tool.row, el, icon);
       includePlugin(turn, { id, display }, group);
     }
-    if (item.content && item.activities.length > 1) {
-      group!.append(log);
-      // A history of helper rows only is hidden while it is empty. Now it holds the saved output.
-      group!.classList.remove("helpers-only");
-    }
+    // Helper rows stand below their tool history. One without other tools is hidden, so the output goes below the helpers.
+    if (item.content && item.activities.length > 1) (group!.classList.contains("helpers-only") ? block : group!).append(log);
     return group;
   }
 
