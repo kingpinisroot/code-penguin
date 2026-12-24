@@ -70,7 +70,7 @@ See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundar
 ### Composer attachments
 
 Every attachment reaches a run as an absolute path that `normalizeSources` in
-`src/desktop/server.ts` resolves (real path, regular file or folder, at most 16
+`src/desktop/projects-api-projects.ts` resolves (real path, regular file or folder, at most 16
 per message). The renderer never sends file bytes with a message.
 
 - **Dropped files and folders.** `penguinDesktop.getPathForFile(file)` and

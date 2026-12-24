@@ -559,8 +559,8 @@ Penguin's own agent gets `git_commit { message, paths? }`, `git_push {}` and `gi
 
 ## Worktree chats
 
-A chat can work in its own Git worktree (opt-in when it is created). Code: `src/desktop/worktrees.ts`, `chatContext` and
-`workbenchContext` in `server.ts`, `SessionWorktree` in `src/sessions/index.ts`.
+A chat can work in its own Git worktree (opt-in when it is created). Code: `src/desktop/worktrees.ts`, `chatContext` in
+`server-request.ts`, `workbenchContext` in `server-workbench.ts`, `SessionWorktree` in `src/sessions/index.ts`.
 
 - **Location and branch.** `$XDG_DATA_HOME/code-penguin/worktrees/<projectId>/<chatId>` (default `~/.local/share`), branch
   `penguin/<chatId>`. Both derive from IDs; no route accepts a path. At most 8 worktree chats per project; folders of deleted chats stay on disk and do not count. A project in a
