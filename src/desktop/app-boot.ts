@@ -3,7 +3,7 @@ import type { AppContext } from "./app-types.js";
 import type { ResolvedCapability } from "../runtime/capabilities.js";
 import type { IntegrationStatus } from "./integrations.js";
 import type { mountMcpProviders } from "./mcp-providers-ui.js";
-import type { BootPayload, NextRunResult, RuntimeDescriptor, ShortcutBindings, ViewName } from "./renderer-types.js";
+import type { ApiError, BootPayload, NextRunResult, RuntimeDescriptor, ShortcutBindings, ViewName } from "./renderer-types.js";
 
 // The saved state of the server: how it is loaded, saved and drawn, the access of each runtime to
 // the integrations, and the start of the app.
@@ -291,14 +291,15 @@ export function mountAppBoot(deps: BootDeps) {
 
   // ---- Start ----------------------------------------------------------------------
 
-  function renderBootFailure(error: Error) {
+  function renderBootFailure(error: ApiError) {
     const host = $("boot-state");
     if (!host) return;
-    $("workspace-name").textContent = "Connection failed";
+    const settings = error?.code === "config_invalid";
+    $("workspace-name").textContent = settings ? "Settings error" : "Connection failed";
     $("composer").hidden = true;
     deps.renderer.setEmpty(false);
     host.hidden = false;
-    host.replaceChildren(statePanel("error", "Could not connect to the local server",
+    host.replaceChildren(statePanel("error", settings ? "Could not load your settings" : "Could not connect to the local server",
       error?.message || "Check that Code Penguin is still running, then try again.",
       "Retry", () => location.reload()));
   }

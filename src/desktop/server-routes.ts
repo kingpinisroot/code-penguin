@@ -8,7 +8,7 @@ import { stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApplicationProviders } from "../application/providers.js";
 import { sessionRunOwner } from "../application/sessionRunLease.js";
-import { updateProjectHooks } from "../config/index.js";
+import { ConfigError, updateProjectHooks } from "../config/index.js";
 import { configuredTarget } from "../llm/registry.js";
 import { installPluginFromSource } from "../plugins/installer.js";
 import { carryHookChoices } from "../runtime/capabilities.js";
@@ -409,9 +409,11 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
   return (request: IncomingMessage, response: ServerResponse): void => {
     // Settings changes can remove or repoint a streamed project.
     if (request.method !== "GET") response.once("finish", revalidateStreams);
-    void serve(request, response).catch((error: unknown) => {
+    void serve(request, response).catch((failure: unknown) => {
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) { response.end(); return; }
+      // A settings file the user has to repair is not a server fault; the page names it (renderBootFailure).
+      const error = failure instanceof ConfigError ? new RequestError(409, failure.message, "config_invalid") : failure;
       json(response, {
         error: error instanceof Error ? error.message : String(error),
         ...(error instanceof RequestError && error.code ? { code: error.code } : {}),

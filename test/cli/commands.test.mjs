@@ -282,6 +282,20 @@ test("checkpoint create and rewind restore a workspace file", async (t) => {
   assert.equal(await readFile(join(root, "data.txt"), "utf8"), "version-one\n");
 });
 
+test("a run and a settings change stop when penguin.json cannot be read", async (t) => {
+  const root = await workspace(t, true);
+  const file = join(process.env.PENGUIN_HOME, "penguin.json");
+  await mkdir(file, { recursive: true });
+  for (const args of [["run", "--provider", "openai-compatible", "say hello"], ["config", "set", "maxTurns", "5"], ["config", "show"]]) {
+    const result = await invoke([...args, "--cwd", root]);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.ok(result.stderr.startsWith(`penguin: Cannot read the settings file ${file}: it is a folder.`), result.stderr);
+  }
+  // Where the file is can still be asked.
+  assert.match((await invoke(["config", "path", "--cwd", root])).stdout, /penguin\.json/);
+});
+
 test("manual and run checkpoints both apply configured deny paths", async (t) => {
   const root = await workspace(t, true);
   await mkdir(process.env.PENGUIN_HOME);

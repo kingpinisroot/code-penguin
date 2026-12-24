@@ -1298,6 +1298,11 @@ test("shared state panels cover chat, workbench files, plugins, MCP and skills e
         sessionStorage.removeItem("uxFailBoot");
         return Promise.reject(new TypeError("Fixture boot failure"));
       }
+      if (sessionStorage.getItem("uxFailBoot") === "settings" && pathname === "/api/bootstrap") {
+        sessionStorage.removeItem("uxFailBoot");
+        return Promise.resolve(new Response(JSON.stringify({ error: "Cannot read the settings file /fixture/penguin.json.",
+          code: "config_invalid" }), { status: 409, headers: { "Content-Type": "application/json" } }));
+      }
       const queue = window.__uxRoutes[pathname];
       if (Array.isArray(queue) && queue.length) {
         const entry = queue.shift();
@@ -1418,6 +1423,15 @@ test("shared state panels cover chat, workbench files, plugins, MCP and skills e
     { state: "error", role: "alert", busy: null, title: "Could not connect to the local server",
       text: "Fixture boot failure", action: "Retry" });
   assert.equal(await evaluate('q("#empty").hidden'), true);
+
+  // A settings file the server cannot read is named instead of blaming the connection.
+  await evaluate('sessionStorage.setItem("uxFailBoot", "settings")');
+  await send("Page.reload");
+  await until('q("#boot-state") && !q("#boot-state").hidden && __statePanel("#boot-state .state-panel")?.title === "Could not load your settings"');
+  assert.deepEqual(await evaluate('__statePanel("#boot-state .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load your settings",
+      text: "Cannot read the settings file /fixture/penguin.json.", action: "Retry" });
+  assert.equal(await evaluate('q("#workspace-name").textContent'), "Settings error");
 });
 
 test("Catalog tabs, search, installed state, theme install, model setup and MCP and skill feedback", threadBrowser, async t => {

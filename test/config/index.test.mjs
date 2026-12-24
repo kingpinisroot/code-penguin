@@ -10,6 +10,7 @@ import {
   getConfigValue,
   setConfigValue,
   saveProjectConfig,
+  readUserSettings,
   saveUserConfig,
   DEFAULT_CONFIG,
   ConfigError,
@@ -285,6 +286,42 @@ test("loadConfig reports malformed JSON with file path", async () => {
     loadConfig({ penguinHome: home }),
     (err) => err instanceof ConfigError && String(err).includes("penguin.json"),
   );
+});
+
+test("only a missing user settings file is skipped; one that cannot be read stops with its path", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  const file = path.join(home, "penguin.json");
+  const refused = async (reason) => {
+    for (const read of [() => loadConfig({ penguinHome: home, env: {} }), () => readUserSettings(home)]) {
+      await assert.rejects(read(), (error) => {
+        assert.ok(error instanceof ConfigError, String(error));
+        assert.ok(error.message.includes(file), error.message);
+        assert.match(error.message, reason);
+        assert.match(error.message, /Make the file readable or move it away/);
+        return true;
+      });
+    }
+  };
+  assert.deepEqual((await loadConfig({ penguinHome: home, env: {} })).permissions, DEFAULT_CONFIG.permissions);
+  assert.deepEqual(await readUserSettings(home), { version: 1 });
+
+  await fs.mkdir(file);
+  await refused(/it is a folder/);
+  await fs.rmdir(file);
+
+  if (process.platform === "win32") return;
+  await fs.symlink(path.join(home, "gone.json"), file);
+  await refused(/links to a file that does not exist/);
+  await fs.rm(file);
+
+  // Root reads every file, so the permission case only exists for other users.
+  if (process.getuid() === 0) return;
+  await fs.writeFile(file, JSON.stringify({ version: 1, permissions: { rules: [{ tool: "bash", pattern: "^git push", action: "deny" }] } }));
+  await fs.chmod(file, 0o000);
+  await refused(/permission denied/);
+  await fs.chmod(file, 0o600);
+  assert.equal((await loadConfig({ penguinHome: home, env: {} })).permissions.rules.length, 1);
 });
 
 test("loadConfig does not store secret values (apiKeyEnv only)", async () => {

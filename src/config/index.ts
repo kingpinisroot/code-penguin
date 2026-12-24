@@ -94,6 +94,25 @@ export async function readProjectSettings(workspace: string): Promise<string | u
   return fsPromises.readFile(target, "utf8");
 }
 
+/**
+ * The user's settings file as text; undefined only when there is none. Any other
+ * failure stops the caller: going on would silently drop the user's own rules.
+ */
+async function readUserConfigFile(file: string): Promise<string | undefined> {
+  try { return await fsPromises.readFile(file, "utf8"); }
+  catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    const link = code === "ENOENT" && (await fsPromises.lstat(file).catch(() => undefined))?.isSymbolicLink();
+    if (code === "ENOENT" && !link) return undefined;
+    const reason = link ? "it links to a file that does not exist"
+      : code === "EACCES" || code === "EPERM" ? "permission denied"
+      : code === "EISDIR" ? "it is a folder"
+      : message;
+    throw new ConfigError(`Cannot read the settings file ${file}: ${reason}. It can contain permission rules, so ` +
+      "Code Penguin does not continue without it. Make the file readable or move it away, then try again.", file);
+  }
+}
+
 export async function loadConfig(options: LoadConfigOptions = {}): Promise<PenguinConfig> {
   const {
     workspace,
@@ -116,7 +135,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
 
   // 1. defaults (already in merged)
   // 2. user config
-  const userRaw = await fsPromises.readFile(userConfigFile, "utf8").catch(() => undefined);
+  const userRaw = await readUserConfigFile(userConfigFile);
   if (userRaw !== undefined) {
     const userParsed = parseJsonFileForValidation(userConfigFile, userRaw);
     validateSecretNotStored(userParsed, userConfigFile);
@@ -224,9 +243,7 @@ export function setConfigValue(
 
 export async function readUserSettings(penguinHome: string): Promise<PenguinConfig> {
   const file = path.join(penguinHome, PENGUIN_CONFIG_FILE_NAME);
-  const input = await fsPromises.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-  });
+  const input = await readUserConfigFile(file);
   return input === undefined ? { version: DEFAULT_CONFIG.version } : migrateStoredConfig(parseJsonFileForValidation(file, input)) as PenguinConfig;
 }
 
