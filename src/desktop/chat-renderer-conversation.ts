@@ -143,7 +143,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     const last = session?.events?.slice(segmentStart()).findLast(event => event.runtimeState);
     if (last?.stopReason === "paused") view.paused = { turns: last.turns, skippedToolCalls: 0 };
     view.loopGuard = last?.stopReason === "loop-guard";
-    if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, activeRuntime());
+    if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, session?.runtime ?? "penguin");
   }
 
   /** Render an idle chat with the end of its last turn: as this window remembers it, otherwise as the chat saved it. */

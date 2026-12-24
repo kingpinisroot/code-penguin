@@ -19,6 +19,7 @@ import type { createChatMarkdown } from "./chat-markdown.js";
 import type { ChatTurn, ConversationTurns } from "./chat-turns.js";
 import type {
   ButtonFn, ChoiceOption, ContextDraft, DraftState, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, PermissionPreset, ProjectRecord,
+  RuntimeId,
 } from "./renderer-types.js";
 import type { ActivityModel as ConversationActivity, CockpitLimit, CockpitView, RunOutcomeRecord } from "./run-cockpit-ui.js";
 
@@ -115,6 +116,7 @@ export interface DividerSettings {
 
 export interface ChatSession {
   id: string;
+  runtime?: RuntimeId;
   branchType?: "fork" | "edit" | "regenerate";
   events: ChatEvent[];
   timeline?: TimelineItem[];

@@ -36,11 +36,18 @@ export const backoffRetry = (data: RecoveryEvent): RetryNotice => ({ retry: data
 export const isBackoff = (data: RecoveryEvent) => data.kind === "provider_backoff" && (Number.isFinite(data.nextRetryAt) || Number.isFinite(data.delayMs));
 
 export function resultLimit(result: RunResultEvent, runtime: RuntimeId): CockpitLimit | null {
-  if (result.limit) return result.limit;
-  if (result.stopReason === "truncated") return { kind: "output", source: "provider", continuable: true };
+  if (result.limit) return { ...result.limit, runtime };
+  if (result.stopReason === "truncated") return { kind: "output", source: "provider", continuable: true, runtime };
   if (result.stopReason === "max-turns") return { kind: "turns", source: runtime === "penguin" ? "application" : "provider",
-    continuable: true, ...result.turnLimit };
+    continuable: true, runtime, ...result.turnLimit };
   return null;
+}
+
+export function limitText(limit: CockpitLimit, runtimeNames: Record<string, string>): string {
+  if (limit.kind === "context") return "This conversation is too long for the model’s context window. Reduce the context before retrying.";
+  if (limit.kind === "output") return "The provider truncated the response at its output limit.";
+  if (limit.source === "provider") return (runtimeNames[limit.runtime ?? ""] ?? "The agent") + " reached its own turn limit.";
+  return "Reached the Penguin turn limit" + (limit.maxTurns ? " (" + limit.maxTurns + " turns)" : "") + ". Adjust it in Settings.";
 }
 
 export type RunStatusUi = ReturnType<typeof mountRunStatus>;
@@ -307,11 +314,7 @@ export function mountRunStatus(deps: RunCockpitDeps, runCommand: (text: string) 
     if (running && deps.currentView.gap) box.append(el("span", "Some live updates were missed. The saved chat will refresh when this run ends."));
     if (info) box.append(el("span", info));
     if (limit) {
-      const text = limit.kind === "context" ? "This conversation is too long for the model’s context window. Reduce the context before retrying."
-        : limit.kind === "output" ? "The provider truncated the response at its output limit."
-        : limit.source === "provider" ? "Antigravity reached its own turn limit."
-        : "Reached the Penguin turn limit" + (limit.maxTurns ? " (" + limit.maxTurns + " turns)" : "") + ". Adjust it in Settings.";
-      box.append(el("span", text));
+      box.append(el("span", limitText(limit, deps.runtimeNames)));
       if (limit.skippedToolCalls) box.append(el("span", limit.skippedToolCalls === 1 ? "1 proposed action was not run."
         : limit.skippedToolCalls + " proposed actions were not run."));
       if (!running) {

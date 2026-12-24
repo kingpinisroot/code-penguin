@@ -39,6 +39,8 @@ export interface CockpitLimit {
   kind: "turns" | "output" | "context";
   source: "application" | "provider";
   continuable: boolean;
+  /** The runtime of the run that hit it. The chat may have another one selected by now. */
+  runtime?: RuntimeId;
   maxTurns?: number;
   skippedToolCalls?: number;
 }

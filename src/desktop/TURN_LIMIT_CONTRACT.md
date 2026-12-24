@@ -2,14 +2,16 @@
 
 ## Where "The run reached its model turn limit" comes from
 
-The renderer shows this notice for `result.stopReason === "max-turns"`. Two sources produce that stop reason:
+The renderer shows this notice for `result.stopReason === "max-turns"`. These sources produce that stop reason:
 
 | Source | Limit | Kind |
 | --- | --- | --- |
 | Penguin (native runtime) | Optional `maxTurns` model requests per run: `--max-turns`, `penguin.json` `maxTurns`, or desktop `defaults.maxTurns`. **Unlimited by default**; an explicit limit is 1–500. | **Opt-in application safety bound** in `src/core/loop.ts`. Its only job is to stop runaway tool loops. |
 | Antigravity runtime | ACP stop reason `max_turn_requests` | **Vendor (provider) limit**. Penguin cannot change it. |
+| Claude Code runtime | Result `error_max_turns` | **Vendor (provider) limit**. Penguin cannot change it. |
 
-Neither source is a model context limit. A context overflow is a provider
+The notice names the runtime whose run hit the limit, not the one selected now.
+None of these is a model context limit. A context overflow is a provider
 rejection of the request. It appears as a failed run with `limit.kind: "context"`
 (see below).
 
@@ -63,7 +65,7 @@ Configure it with:
 | `limit` | When | Continue? |
 | --- | --- | --- |
 | `{ kind: "turns", source: "application", continuable: true, turns, maxTurns, segmentTurns, autoContinued, autoContinueLimit, skippedToolCalls }` | Penguin's safety bound | Yes: `/continue` |
-| `{ kind: "turns", source: "provider", continuable: true }` | Antigravity `max_turn_requests` | Yes: `/continue` sends a follow-up |
+| `{ kind: "turns", source: "provider", continuable: true }` | Antigravity `max_turn_requests`, Claude Code `error_max_turns` | Yes: `/continue` sends a follow-up |
 | `{ kind: "output", source: "provider", continuable: true }` | Output truncated (`stopReason: "truncated"`) | Yes: `/continue` |
 | `{ kind: "context", source: "provider", continuable: false }` | The provider rejected the request as too large for its context window (`stopReason: "failed"`, followed by `error`) | No. Compact (`/compact`), fork, or start a new chat first |
 

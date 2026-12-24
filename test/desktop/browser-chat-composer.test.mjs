@@ -1704,7 +1704,7 @@ test("typed limits, automatic continuation, failure recovery and capacity errors
   await evaluate('endLimit({kind:"turns",source:"application",maxTurns:100,skippedToolCalls:2,continuable:true})');
   await until('q("#run-note button") && !q("#runtime").disabled');
   assert.match(await evaluate('q("#run-note").innerText'), /100 turns[\s\S]*2 proposed actions were not run/);
-  for (const [kind, label] of [["turns","Antigravity"],["output","truncated"],["context","context window"]]) {
+  for (const [kind, label] of [["turns","Penguin reached its own turn limit"],["output","truncated"],["context","context window"]]) {
     await evaluate('q("#run-note button").click()');
     await until('!q("#stop").hidden');
     assert.equal(await evaluate('bodies.at(-1).prompt'), "/continue");

@@ -335,7 +335,7 @@ Each chat looks up its run by `sessionId`.
 
 - Replace the fixed notice with one driven by `result.limit` (the last `result` event):
   - `kind: "turns", source: "application"`: "Reached the turn limit ({maxTurns} turns). Continue?" with a Continue button that sends `/continue`. If `skippedToolCalls > 0`, add "{n} proposed actions were not run."
-  - `kind: "turns", source: "provider"`: "Antigravity reached its own turn limit." with Continue.
+  - `kind: "turns", source: "provider"`: "{runtime name} reached its own turn limit." with Continue.
   - `kind: "output"`: the existing truncation notice with Continue.
   - `kind: "context"`: "This conversation is too long for the model's context window." Show `/compact`, Fork and New chat actions, and no Continue.
 - `turn_limit` events with `action: "continued"` can show a quiet status: "Continued automatically ({autoContinued}/{autoContinueLimit})".
