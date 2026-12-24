@@ -219,7 +219,7 @@ export class AnthropicProvider implements LlmProvider {
       const progress = new ToolCallProgressTracker({ onStatus: req.onStatus, attempt, maxAttempts });
       let actualModel: string | undefined;
       let contextWindow: number | undefined;
-      for await (const event of readProviderEvents(res, () => deadline.touch())) {
+      for await (const event of readProviderEvents(res, () => deadline.touch(), { secret: this.apiKey })) {
         const index = blockIndex(event.index);
         if (event.type === "message_start") {
           const message = isRecord(event.message) ? event.message : undefined;

@@ -1,4 +1,4 @@
-import { isAbortError, ProviderNetworkError, ProviderResponseError } from "./errors.js";
+import { isAbortError, ProviderNetworkError, ProviderResponseError, sanitizeSnippet } from "./errors.js";
 import type { ProviderStatus } from "./provider.js";
 import { redactSecretsInString } from "../sessions/index.js";
 
@@ -71,6 +71,8 @@ export const MAX_PROVIDER_STREAM_BYTES = 128 * 1024 * 1024;
 export const MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024;
 
 export interface ProviderEventOptions {
+  /** Remove a key echoed in an error before exposing the message. */
+  secret?: string;
   maxStreamBytes?: number;
   maxEventBytes?: number;
   /** Called when the stream ends with the `[DONE]` sentinel. */
@@ -80,6 +82,21 @@ export interface ProviderEventOptions {
 /** A JSON object, as opposed to an array, null or a primitive. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function streamError(event: Record<string, unknown>, secret?: string): ProviderResponseError {
+  const error = isRecord(event.error) ? event.error : event;
+  const code = error.code ?? event.code;
+  const kind = error.type === "error" || !error.type ? code : error.type;
+  const message = error.message ?? event.message ?? event.error;
+  const rawStatus = error.status ?? error.status_code ?? event.status ?? event.status_code ?? code;
+  const status = (typeof rawStatus === "number" || typeof rawStatus === "string") && /^[45]\d{2}$/.test(String(rawStatus)) ? Number(rawStatus) : undefined;
+  const retryable = status !== undefined ? status === 408 || status === 429 || status >= 500
+    : [kind, code].some(value => typeof value === "string" &&
+      ["overloaded_error", "rate_limit_error", "rate_limit_exceeded", "server_error", "api_error"].includes(value));
+  const detail = [kind, message].filter(value => typeof value === "string").join(": ");
+  const safe = sanitizeSnippet(redactSecretsInString(detail), secret);
+  return new ProviderResponseError(safe ? `Provider stream error: ${safe}` : "Provider reported a streaming error.", status, retryable);
 }
 
 /** Yields each event as an untrusted JSON object: callers must check every field they read. */
@@ -149,6 +166,7 @@ export async function* readProviderEvents(response: Response, onActivity?: () =>
         if (size > maxStreamBytes) throw new ProviderResponseError("Provider stream exceeds limit.");
         events = consumeText(decoder.decode(value, { stream: true }));
       }
+      let unterminated: string | undefined;
       if (done) {
         const flushed = decoder.decode();
         if (flushed) events.push(...consumeText(flushed));
@@ -160,7 +178,7 @@ export async function* readProviderEvents(response: Response, onActivity?: () =>
           pendingChunks.length = 0;
           pendingBodyBytes = 0;
           tail = "";
-          if (finalEvent.trim()) events.push(finalEvent);
+          if (finalEvent.trim()) { unterminated = finalEvent; events.push(finalEvent); }
         }
       }
       for (const event of events) {
@@ -173,10 +191,10 @@ export async function* readProviderEvents(response: Response, onActivity?: () =>
         }
         let parsed: unknown;
         try { parsed = JSON.parse(data); } catch {
-          throw new ProviderResponseError("Provider sent an invalid stream event.");
+          throw new ProviderResponseError("Provider sent an invalid stream event.", undefined, event === unterminated);
         }
         if (!isRecord(parsed)) throw new ProviderResponseError("Provider sent an invalid stream event.");
-        if (parsed.error || parsed.type === "error") throw new ProviderResponseError("Provider reported a streaming error.");
+        if (parsed.error || parsed.type === "error") throw streamError(parsed, options?.secret);
         // Only real events count as activity. SSE comments/keepalives must not
         // keep a silent stream alive forever.
         onActivity?.();

@@ -213,7 +213,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
           decodedBytes += Buffer.byteLength(text, "utf8");
           if (decodedBytes > MAX_DECODED_RESPONSE_BYTES) throw new ProviderResponseError("Provider response exceeds the decoded size limit.");
         };
-        for await (const event of readProviderEvents(res, () => deadline.touch(), { onDone: () => { sawDone = true; } })) {
+        for await (const event of readProviderEvents(res, () => deadline.touch(), { secret: this.apiKey, onDone: () => { sawDone = true; } })) {
           if (typeof event.model === "string") actualModel = event.model;
           contextWindow = numOrUndef(event.context_window) ?? contextWindow;
           usage = event.usage ?? usage;
