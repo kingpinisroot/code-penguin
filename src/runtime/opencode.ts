@@ -79,11 +79,13 @@ export const opencodeProfile: AcpProfile = {
   env(policy, options) {
     const penguinShell = Boolean(options?.penguinShell);
     const content = opencodeConfigContent(policy, process.env.OPENCODE_CONFIG_CONTENT, penguinShell);
-    if (!content) return options?.trusted === true ? undefined : { OPENCODE_DISABLE_PROJECT_CONFIG: "true" };
+    // Current OpenCode prefers CONFIG_PROJECT_DISABLE over the legacy spelling.
+    const disableProject = { OPENCODE_CONFIG_PROJECT_DISABLE: "true", OPENCODE_DISABLE_PROJECT_CONFIG: "true" };
+    if (!content) return options?.trusted === true ? undefined : disableProject;
     return {
       OPENCODE_CONFIG_CONTENT: content,
       OPENCODE_PERMISSION: JSON.stringify(opencodePermission(penguinShell)),
-      OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+      ...disableProject,
       OPENCODE_CONFIG: undefined,
       OPENCODE_CONFIG_DIR: undefined,
     };
