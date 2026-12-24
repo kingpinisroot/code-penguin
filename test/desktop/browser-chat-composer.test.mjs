@@ -424,10 +424,10 @@ test("tool argument progress is literal text in the run status and pending respo
     emit("tool_start", {turnId:"s:0",id:"read",name:"readFile",args:{path:"app.js"}})`);
   await until('q("[data-call-id=read]") && !q(".thinking-label")');
   await evaluate('emit("message", {role:"tool",toolCallId:"read",content:"…[tool output truncated to fit the session event limit]"})');
-  await until('q(".turn-notice[data-state=truncated]")');
+  await until('q("[data-call-id=read] .tool-output .storage-note")');
   await evaluate('emit("message", {role:"assistant",responseId:"r2",content:"…[tool arguments truncated to fit the session event limit]"})');
   await until('!q(".pending-stage")');
-  assert.equal(await evaluate('document.querySelectorAll(".turn-notice[data-state=truncated]").length'), 1);
+  assert.equal(await evaluate('document.querySelectorAll(".turn-notice[data-state=truncated]").length'), 0);
   await evaluate("finish()");
 });
 

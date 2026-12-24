@@ -1,0 +1,50 @@
+// What a saved chat says about text that was shortened to fit: a warning for a shortened answer, a quiet line inside
+// the details for tool output and reasoning. Set PENGUIN_TEST_BROWSER to a Chromium-compatible browser.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { appendSessionEvent } from "../../src/sessions/index.ts";
+import { threadBrowser, threadPage } from "./workbench-test-helpers.mjs";
+
+const long = "Line of text. ".repeat(7000);
+const read = id => ({ id, display: { version: 1, title: "Read " + id, category: "read", status: "completed" } });
+
+test("only a shortened answer warns, shortened details say so when opened", threadBrowser, async t => {
+  const chats = {
+    "One tool": [{ type: "assistant", role: "assistant", content: "Short answer", runtimeInterrupted: false },
+      { type: "tool", role: "tool", content: long, name: "Claude Code", runtimeInterrupted: false, activities: [read("a")] }],
+    "Two tools": [{ type: "assistant", role: "assistant", content: "Short answer", runtimeInterrupted: false },
+      { type: "tool", role: "tool", content: long, name: "Claude Code", runtimeInterrupted: false, activities: [read("a"), read("b")] }],
+    "Native tool": [{ type: "assistant", role: "assistant", content: "", tool_calls: [{ id: "c", name: "readFile", args: { path: "a.html" } }] },
+      { type: "tool", role: "tool", tool_call_id: "c", name: "readFile", content: long },
+      { type: "assistant", role: "assistant", content: "Short answer" }],
+    Thinking: [{ type: "assistant", role: "assistant", content: "Short answer", reasoning: long }],
+    "Long answer": [{ type: "assistant", role: "assistant", content: long }],
+    Short: [{ type: "assistant", role: "assistant", content: "Short answer", reasoning: "Brief" }],
+  };
+  const { evaluate, until } = await threadPage(t, async create => {
+    for (const [title, events] of Object.entries(chats)) {
+      const session = await create(title);
+      await appendSessionEvent(session, { type: "user", role: "user", content: "Question for " + title });
+      for (const event of events) await appendSessionEvent(session, event);
+      await appendSessionEvent(session, { type: "meta", runtimeState: "completed" });
+    }
+  });
+  const look = async title => {
+    await evaluate(`[...document.querySelectorAll(".session-row")].find(row => row.textContent.includes("${title}")).querySelector(".session").click()`);
+    await until(`q("#messages").textContent.includes("Question for ${title}") && !q("#runtime").disabled`);
+    return evaluate(`(() => {
+      const notes = [...document.querySelectorAll("#messages .storage-note")];
+      const closed = notes.filter(node => node.checkVisibility()).length;
+      document.querySelectorAll("#messages details").forEach(node => { node.open = true; });
+      return { warnings: [...document.querySelectorAll("#messages .turn-notice")].map(node => node.textContent), closed,
+        notes: notes.map(node => node.checkVisibility() && node.parentElement.classList[0] + ": " + node.textContent) };
+    })()`);
+  };
+  const note = "Shortened in the saved chat · up to 64 KB per step";
+  assert.deepEqual(await look("One tool"), { warnings: [], closed: 0, notes: ["tool-output: " + note] });
+  assert.deepEqual(await look("Two tools"), { warnings: [], closed: 0, notes: ["tool-log: " + note] });
+  assert.deepEqual(await look("Native tool"), { warnings: [], closed: 0, notes: ["tool-output: " + note] });
+  assert.deepEqual(await look("Thinking"), { warnings: [], closed: 0, notes: ["reasoning: " + note] });
+  assert.deepEqual(await look("Long answer"), { warnings: ["The saved answer is shortened. A chat keeps up to 64 KB per step."], closed: 0, notes: [] });
+  assert.deepEqual(await look("Short"), { warnings: [], closed: 0, notes: [] });
+});

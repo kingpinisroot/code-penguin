@@ -197,7 +197,6 @@ export function mountAppChat(deps: AppChatDeps) {
       get reasoningState() { return renderer.reasoningState as CockpitDeps["reasoningState"]; },
       get runtimeActivity() { return renderer.runtimeActivity; },
       get activityKey() { return renderer.activityKey as CockpitDeps["activityKey"]; },
-      get storageNotice() { return renderer.storageNotice; },
       get placeResponse() { return renderer.placeResponse; },
       get restoreReasoning() { return renderer.restoreReasoning; },
       get recoveryNotice() { return renderer.recoveryNotice; },

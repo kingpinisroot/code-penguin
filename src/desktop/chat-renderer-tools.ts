@@ -24,7 +24,7 @@ type WorkerState = [label: string, icon: string];
 export type ToolRows = ReturnType<typeof mountToolRows>;
 
 export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCode }: ChatContent,
-  { includePlugin, storageNotice }: Messages) {
+  { includePlugin, storageNote }: Messages) {
   const {
     el, button, icon, pretty, marked, hljs, codeOnly, displayText, activeRuntime, runtimeNames, runtimeLogo, modelFamilyLogo, stopHelper,
     toolOutcome, screenshotInfo, activityIcons, ansiOutput, appendActivity, elapsedTime, formatDuration, helperDetail, placeDocument,
@@ -254,6 +254,8 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
         const result = output.querySelector(".tool-result");
         if (result) (result.closest(".shard") ?? result).replaceWith(toolResult(pretty(content)));
         else output.append(el("h3", failed ? "Error" : "Result"), toolResult(pretty(content)));
+        output.querySelector(".storage-note")?.remove();
+        output.append(...storageNote(content));
       }
       refreshActivity(row, el, icon);
     }
@@ -301,6 +303,7 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
       if (display.durationMs != null) output.append(el("small", formatDuration(display.durationMs)));
       if (screenshot) showCapture(content, display.outcome);
       if (!output.childElementCount) output.append(el("small", display.title + " · " + text));
+      output.append(...storageNote(content));
     }
     function showCapture(content: unknown, outcome?: string) {
       const note = screenshotInfo(content, outcome);
@@ -363,8 +366,6 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
     if (!item.display) tool.row.dataset.recorded = "";
     if (item.display) tool.update(item.display, item.content);
     else tool.set(item.runtimeInterrupted ? "Interrupted" : "Recorded", item.content);
-    const warning = storageNotice(item);
-    if (warning) tool.row.firstElementChild!.append(warning);
     return tool.row;
   }
 
@@ -373,7 +374,8 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
     // Share one log across the rows, without guessing which lines belong to whom.
     const log = el("details", undefined, "tool-log");
     const pre = ansiOutput(item.content ?? "", el);
-    log.append(el("summary", "Saved run output"), codeWindow(pre.textContent, "log", false, pre));
+    const saved = [codeWindow(pre.textContent, "log", false, pre), ...storageNote(item.content)];
+    log.append(el("summary", "Saved run output"), ...saved);
     let group: HTMLDetailsElement | undefined;
     const helpers = new Set<string>();
     for (const { id, display } of item.activities) {
@@ -387,7 +389,7 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
       if (activityStatus(display) === "running") tool.set("Interrupted");
       if (item.content) {
         const output = tool.row.querySelector(".tool-output")!;
-        if (item.activities.length === 1) output.append(log.lastElementChild!);
+        if (item.activities.length === 1) output.append(...saved);
         else output.append(button("View saved run output", () => {
           log.open = true;
           (log.firstElementChild as HTMLElement).focus();
@@ -397,8 +399,6 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
       includePlugin(turn, { id, display }, group);
     }
     if (item.content && item.activities.length > 1) group!.append(log);
-    const warning = storageNotice(item);
-    if (warning) block.append(warning);
     return group;
   }
 
