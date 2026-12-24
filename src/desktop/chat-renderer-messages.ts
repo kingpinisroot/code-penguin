@@ -190,21 +190,30 @@ export function mountMessages(deps: ChatRendererDeps, { markdown, renderChatCont
     return details;
   }
 
+  // Asking a closed block for its scroll position lays out its hidden text, each time again.
+  // With many blocks that froze the window at the end of every turn, so only shown blocks are asked.
   function reasoningState(details?: HTMLDetailsElement | null): ReasoningState | null | undefined {
-    return details && {
-      open: details.open, visible: details.open && details.closest<HTMLDetailsElement>(".tool-group")?.open, top: details.lastElementChild!.scrollTop,
+    if (!details) return details;
+    const group = details.closest<HTMLDetailsElement>(".tool-group");
+    return {
+      open: details.open, visible: details.open && group?.open,
+      top: details.open && group?.open !== false ? details.lastElementChild!.scrollTop : 0,
       focused: details.firstElementChild === document.activeElement,
     };
   }
 
+  function openReasoning(details?: HTMLDetailsElement | null, state?: ReasoningState | null) {
+    if (!details || !state) return;
+    if (details.open !== state.open) details.open = state.open;
+    const group = details.closest<HTMLDetailsElement>(".tool-group");
+    if (state.visible && group && !group.open) group.open = true;
+  }
+
   function restoreReasoning(details?: HTMLDetailsElement | null, state?: ReasoningState | null) {
-    if (details && state) {
-      details.open = state.open;
-      const group = details.closest<HTMLDetailsElement>(".tool-group");
-      if (state.visible && group) group.open = true;
-      details.lastElementChild!.scrollTop = state.top;
-      if (state.focused) (details.firstElementChild as HTMLElement).focus({ preventScroll: true });
-    }
+    if (!details || !state) return;
+    openReasoning(details, state);
+    if (state.top) details.lastElementChild!.scrollTop = state.top;
+    if (state.focused) (details.firstElementChild as HTMLElement).focus({ preventScroll: true });
   }
 
   // Reasoning joins the activity above its response, so steps that only think and
@@ -337,7 +346,7 @@ export function mountMessages(deps: ChatRendererDeps, { markdown, renderChatCont
   }
 
   return {
-    assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningBlock, reasoningState, restoreReasoning,
+    assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningBlock, reasoningState, openReasoning, restoreReasoning,
     placeResponse, storageNote, messageBodies, messageNode,
   };
 }

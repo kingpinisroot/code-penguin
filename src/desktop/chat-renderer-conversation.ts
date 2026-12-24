@@ -22,7 +22,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     snapshotPrompt, discardUnusedPastes, restorePrompt, focusComposer, clearRecall,
   } = deps;
   const {
-    assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningState, restoreReasoning, placeResponse,
+    assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningState, openReasoning, restoreReasoning, placeResponse,
     messageBodies, messageNode,
   } = messages;
   const { toolActivity, finishTool, activityKey, runtimeActivity, appendSavedActivities } = tools;
@@ -416,9 +416,10 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       : terminal === "running" ? "Interrupted" : formatModelName(terminal);
     setEmpty(!$("messages").childElementCount);
     turnRail.sync();
-    for (const details of $("messages").querySelectorAll<HTMLDetailsElement>("[data-response-key]")) {
-      restoreReasoning(details, open.get(details.dataset.responseKey));
-    }
+    // Open all blocks before scrolling the first one: opening after a scroll would lay the chat out again.
+    const blocks = $("messages").querySelectorAll<HTMLDetailsElement>("[data-response-key]");
+    for (const details of blocks) openReasoning(details, open.get(details.dataset.responseKey));
+    for (const details of blocks) restoreReasoning(details, open.get(details.dataset.responseKey));
     for (const node of $("messages").querySelectorAll<HTMLElement>("[data-reasoning-key]")) {
       restoreRawCards(node, rawMessages.get(node.dataset.reasoningKey));
     }
