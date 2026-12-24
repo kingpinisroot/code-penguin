@@ -123,7 +123,7 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
       settings, workspace, penguinHome, activeWorkspace, activeProject, prefs,
       get deleting() { return state.deleting; },
       set deleting(value) { state.deleting = value; },
-      operationGuard, sessionGuard, nextRun, sessionById, requireProject, chatContext, chatConfig, commandsFor, desktopChatSettings,
+      operationGuard, sessionGuard, nextRun, sessionById, requireProject, chatContext, chatConfig, trustFor, commandsFor, desktopChatSettings,
     };
     if (PROVIDER_ROUTES.test(pathname) &&
         await handleProviderRoute(request, response, new URL(request.url ?? "/", `http://${host}`), providerRoutes)) return;

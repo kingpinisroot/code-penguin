@@ -59,6 +59,7 @@ export interface ProviderRouteContext {
     project: { workspace: string | null }; projectId: string; runWorkspace: string; runPrefs: DesktopPreferences; savedPrefs: DesktopPreferences;
   };
   chatConfig(runWorkspace: string, runPrefs: DesktopPreferences): Promise<PenguinConfig>;
+  trustFor(workspace: string): Promise<boolean>;
   commandsFor(runWorkspace: string, runPrefs: DesktopPreferences, projectId?: string): Promise<ChatCommand[]>;
   desktopChatSettings(events: Session["events"], prefs: DesktopPreferences): ChatSettings;
 }
@@ -317,7 +318,7 @@ export async function handleProviderRoute(request: IncomingMessage, response: Se
 
 export async function handleRuntimeModelsRoute(request: IncomingMessage, response: ServerResponse, url: URL,
   ctx: ProviderRouteContext): Promise<boolean> {
-  const { sessionById, chatContext, chatConfig } = ctx;
+  const { sessionById, chatContext, chatConfig, trustFor } = ctx;
   const { pathname, searchParams } = url;
   const modelsRoute = pathname.match(/^\/api\/runtimes\/([a-z-]+)\/models$/);
   if (request.method === "GET" && modelsRoute) {
@@ -331,6 +332,7 @@ export async function handleRuntimeModelsRoute(request: IncomingMessage, respons
       ? { ...savedPrefs, defaults: runPrefs.defaults } : runPrefs;
     if (runtime.features.requiresWorkspace && !project.workspace) throw new RequestError(400, "Choose a workspace folder first.");
     const models = await withDeadline(runtime.models(runWorkspace, {
+      trusted: await trustFor(runWorkspace),
       configuration: session && chatSettings(session.events).runtimeConfiguration,
       providers: async () => {
         const config = await chatConfig(runWorkspace, runPrefs);

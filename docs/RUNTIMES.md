@@ -38,6 +38,17 @@ The ACP runtimes (Antigravity, OpenCode) share one client (`src/runtime/acp.ts`)
 
 Claude Code sessions are created with `--session-id <uuid>` and reopened with `--resume <uuid>`. Penguin never uses a bare `--resume` or `--continue`. Penguin saves the session when the CLI’s `system/init` frame confirms that ID and a workspace matching the chat. Stop denies outstanding permission prompts, sends an `interrupt` control request, and falls back to `SIGINT`, then closes the process. Streamed partial messages are deduplicated against full `assistant` frames by message and block. Subagent frames (`parent_tool_use_id`) appear as nested activities only. Frames may be up to 16 MiB. After a model switch, the runtime supplies the new model’s supported reasoning choices. The context gauge displays reported context usage when the runtime publishes both counts and labels native local estimates accordingly.
 
+## Project trust
+
+An external CLI reads project files of its own, and some of them start commands. In a project you do not trust, Penguin makes the CLI leave them out, under every permission preset including Full Access.
+
+| Runtime | In an untrusted project |
+| --- | --- |
+| Claude Code | Runs with `--setting-sources user`, for the model list as well as for every turn. The project’s hooks, settings, MCP servers (`.mcp.json`), skills and `CLAUDE.md` are not loaded, nor are MCP servers you added to Claude Code for that project only. Your own user settings and MCP servers still are. |
+| Antigravity | No difference: its CLI has no switch for this and decides itself what it loads from the project. |
+
+In a trusted project, each CLI loads what it would load in a terminal. A chat in its own worktree follows the trust of its project. A change applies from the next model list and the next run. A Claude Code version that does not know `--setting-sources` refuses to start in an untrusted project; update it.
+
 ## Fast mode and Ultracode
 
 The model picker offers these switches for models that support them. Both are off by default, are saved with the chat, and apply from the next message. Handoffs, reviews and delegated tasks do not inherit them.

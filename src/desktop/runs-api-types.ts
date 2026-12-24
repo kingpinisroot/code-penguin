@@ -138,6 +138,8 @@ export interface RunPlan {
   project: DesktopProject;
   projectId: string;
   runWorkspace: string;
+  /** The user trusts `runWorkspace`, read once for the whole run: a change applies from the next run. */
+  trusted: boolean;
   runPrefs: DesktopPreferences;
   savedPrefs: DesktopPreferences;
   config: PenguinConfig;

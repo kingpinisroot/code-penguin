@@ -72,6 +72,8 @@ export async function runRuntimeChat(options: {
   messageAttachments: SourceReference[];
   interact(request: RuntimeInteraction): Promise<InteractionResponse>;
   runtime: AgentRuntime; policy: RuntimePolicy; signal: AbortSignal; workspace: string; penguinHome: string;
+  /** The user trusts `workspace` (RuntimeTurn.trusted). */
+  trusted: boolean;
   session?: Session; projectId: string; prompt: string; attachments: SourceReference[]; selection?: RuntimeSelection;
   permissionPreset?: PermissionPreset;
   mcpServers?: RuntimeMcpHttpServer[]; secrets?: string[];
@@ -432,7 +434,7 @@ export async function runRuntimeChat(options: {
       vendorTurnId = id;
       if (session) await appendSessionEvent(session, { type: "meta", runtimeState: "running", vendorTurnId });
     },
-    cwd: options.workspace, threadId: local ? session?.id : handoff ? undefined : previous?.threadId,
+    cwd: options.workspace, trusted: options.trusted, threadId: local ? session?.id : handoff ? undefined : previous?.threadId,
     ...(handoff && !local ? { requireResume: true } : {}), policy: options.policy, signal: options.signal,
     prompt, attachments: sentAttachments, selection: options.selection, mcpServers: options.mcpServers, canEdit: options.canEdit,
     onSteer: (handler) => options.registerSteer?.(handler),

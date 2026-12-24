@@ -148,7 +148,7 @@ async function readMessage(response: ServerResponse, ctx: RunRouteContext, reque
  */
 export async function planRun(request: IncomingMessage, response: ServerResponse, url: URL,
   ctx: RunRouteContext): Promise<RunPlan | undefined> {
-  const { settings, penguinHome, pluginRegistry, sessionById, chatContext, chatConfig, runFlags, memoryForProject, inventoryFor } = ctx;
+  const { settings, penguinHome, pluginRegistry, sessionById, chatContext, chatConfig, runFlags, memoryForProject, inventoryFor, trustFor } = ctx;
   const { pathname } = url;
   const regenerateRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/regenerate$/i);
   const isChatRun = pathname === "/api/run" || Boolean(regenerateRoute);
@@ -284,7 +284,7 @@ export async function planRun(request: IncomingMessage, response: ServerResponse
   return {
     pathname, isChatRun, clientRequestId: input.clientRequestId, message, attachments,
     requestedSession, savedChat, savedRuntime, runtime, handoffFrom, handoffSettings, regenerateAt,
-    project, projectId, runWorkspace, runPrefs, savedPrefs, config, runSettings, plugins, runMemory, capabilitiesOf, capabilityIds,
-    turn, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined, agents, tool, mcpProbe,
+    project, projectId, runWorkspace, trusted: await trustFor(runWorkspace), runPrefs, savedPrefs, config, runSettings, plugins, runMemory,
+    capabilitiesOf, capabilityIds, turn, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined, agents, tool, mcpProbe,
   };
 }

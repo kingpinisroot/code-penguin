@@ -10,7 +10,7 @@ export const penguinRuntime = defineRuntime({
   // Guidance is queued by the desktop server and delivered by the agent loop
   // at the next model-turn boundary (src/core/guidance.ts).
   mcp: "local", steering: true, steeringMode: "queued", capabilities: nativeCapabilities,
-  async models(_cwd, context) { return context?.providers() ?? []; },
+  async models(_cwd, context) { return context?.providers?.() ?? []; },
   async run(turn) {
     const native = turn.native;
     const notice = (name: string, data: unknown) => turn.onEvent({ type: "notice", name, data });

@@ -518,7 +518,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
         : { shared: [], secrets: [] };
       const handoff = buildHandoff(session.events, mcp.secrets);
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)]);
-      const opened = await openHandoff(runtime, session.id, runWorkspace, handoff, plan.runtimeSelection,
+      const opened = await openHandoff(runtime, session.id, runWorkspace, await trustFor(runWorkspace), handoff, plan.runtimeSelection,
         mcp.shared, mcp.secrets, signal);
       signal.throwIfAborted();
       await appendRuntimeSegment(session, { runtime: runtime.id, label: runtime.label, threadId: opened.threadId },

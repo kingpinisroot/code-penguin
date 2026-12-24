@@ -71,6 +71,8 @@ export interface OrchestratorOptions {
   parent: { runtime: RuntimeId; provider?: string; model?: string; effort?: string };
   policy: RuntimePolicy;
   workspace: string;
+  /** The user trusts `workspace` (RuntimeTurn.trusted): the lead run's value, for every delegate and model list. */
+  trusted: boolean;
   /** The lead run's stop signal. */
   signal: AbortSignal;
   sessionId(): string | undefined;
@@ -87,7 +89,7 @@ export interface OrchestratorOptions {
   /** External runtimes that may be delegated to. */
   runtimes: Partial<Record<ExternalRuntimeId, AgentRuntime>>;
   installed?(runtime: AgentRuntime): Promise<boolean>;
-  /** Model catalog of an external runtime (defaults to runtime.models(workspace)). */
+  /** Model catalog of an external runtime (defaults to runtime.models(workspace, { trusted })). */
   catalog?(runtime: AgentRuntime): Promise<RuntimeModel[]>;
   /**
    * User MCP servers enabled for a shared-https runtime, with their secrets for

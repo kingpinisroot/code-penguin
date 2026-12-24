@@ -142,6 +142,11 @@ export interface RuntimeOrchestrator {
 
 export interface RuntimeTurn {
   cwd: string;
+  /**
+   * The user trusts this project in Penguin (projectTrust in src/config/trust.ts). Adapters only read it: without
+   * `true`, the CLI must not start commands the project brings along (hooks, MCP servers, plugins), under any policy.
+   */
+  trusted?: boolean;
   threadId?: string;
   previousTurnId?: string;
   /** A handoff must be able to reopen this thread on the next turn. */
@@ -177,6 +182,14 @@ export interface RuntimeTurn {
   onSteer(handler: ((text: string) => Promise<boolean>) | undefined): void;
 }
 
+/** What a model list depends on besides the folder. */
+export interface RuntimeModelContext {
+  /** See RuntimeTurn.trusted: listing models can start a project's commands too. */
+  trusted?: boolean;
+  configuration?: RuntimeConfiguration;
+  providers?(): Promise<RuntimeModel[]>;
+}
+
 export interface RuntimeDescriptor {
   id: RuntimeId;
   label: string;
@@ -203,14 +216,16 @@ export interface RuntimeDescriptor {
     commands: boolean;
     regenerate: boolean;
   };
-  models(cwd: string, context?: {
-    configuration?: RuntimeConfiguration;
-    providers(): Promise<RuntimeModel[]>;
-  }): Promise<RuntimeModel[]>;
+  models(cwd: string, context?: RuntimeModelContext): Promise<RuntimeModel[]>;
 }
 
+/**
+ * A runtime as the application calls it. Every caller has to state the project's trust, so a forgotten one does not
+ * compile; an adapter that still receives none treats the project as untrusted.
+ */
 export interface AgentRuntime extends RuntimeDescriptor {
-  run(turn: RuntimeTurn): Promise<RuntimeTerminal>;
+  models(cwd: string, context: RuntimeModelContext & { trusted: boolean }): Promise<RuntimeModel[]>;
+  run(turn: RuntimeTurn & { trusted: boolean }): Promise<RuntimeTerminal>;
 }
 
 export function defineRuntime(adapter: RuntimeDescriptor & {

@@ -261,7 +261,9 @@ damaged file trusts nothing. `PENGUIN_TRUST_PROJECT=1` and the launcher's
 `trustProject` option still trust every workspace and cannot be revoked from
 the app. Granting trust over HTTP needs `confirm: true`; the root and home
 folders cannot be trusted. Runs read trust when they start, so a change applies
-from each conversation's next run.
+from each conversation's next run. External runtimes get the same decision as
+`trusted` with every turn and model list (`src/runtime/agent.ts`); an adapter
+that receives none treats the project as untrusted.
 
 ## Turn checkpoints
 

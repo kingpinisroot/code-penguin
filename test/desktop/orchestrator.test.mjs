@@ -255,6 +255,21 @@ test("a Claude Code or OpenCode delegate gets Penguin's shell on a token of its 
   assert.equal(codex.turns[0].orchestratorMcp, undefined);
 });
 
+test("delegates and their model lists get the lead run's project trust", async (t) => {
+  for (const trusted of [true, false]) {
+    const claude = fakeRuntime("claude", "Claude Code");
+    const listed = [];
+    const { models } = claude.runtime;
+    claude.runtime.models = async (cwd, context) => { listed.push([cwd, context]); return models(); };
+    const { orchestrator } = orchestratorFor(t, { trusted, runtimes: { claude: claude.runtime } });
+    await orchestrator.capabilities({});
+    const result = await orchestrator.delegate({ task: "Find it", target: { runtime: "claude" } });
+    assert.equal(result.status, "completed", result.error);
+    assert.deepEqual(listed, [["/work", { trusted }]]);
+    assert.deepEqual(claude.turns.map((turn) => turn.trusted), [trusted]);
+  }
+});
+
 test("delegation is one level deep", async (t) => {
   let nested;
   const helper = fakeSubagents(async () => {
