@@ -10,6 +10,7 @@ import {
   activeBytes, appendLine, canAppend, commitLog, headerBytes, isMaintenanceEvent, MAX_EVENTS_PER_SESSION, MAX_HISTORY_SEGMENTS,
   MAX_SESSION_BYTES, openLog, readHeader, readLog, removeLog, retainLog, rewriteHeader, splitLines, type Header, type HeaderFile, type SessionLog,
 } from "./log.js";
+import { removeAttachmentCopies } from "./attachment-copies.js";
 import { reportCorruptSession } from "./corrupt.js";
 import { responseVariants, selectedSessionEvents } from "./variants.js";
 import { redactEvent, redactPayloadDetailed, redactSecretsInString } from "./redaction.js";
@@ -57,7 +58,7 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function safeId(): string {
+export function newSessionId(): string {
   const stamp = Date.now().toString(36);
   const rand = crypto.randomBytes(6).toString("hex");
   return `${stamp}-${rand}`;
@@ -295,7 +296,8 @@ function exclusively<T>(file: string, action: () => Promise<T>): Promise<T> {
 export async function createSession(options: CreateSessionOptions): Promise<Session> {
   const { workspace, model, penguinHome, title, projectId, parentSessionId, branchType, branchFromEventIndex, attachments = [] } = options;
   const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
-  const id = safeId();
+  const id = options.id ?? newSessionId();
+  validateSessionId(id);
   const createdAt = nowIso();
   const metaEvent: SessionEvent = {
     type: "meta",
@@ -813,6 +815,7 @@ export async function deleteSession(options: DeleteSessionOptions): Promise<void
   if (path.dirname(resolved) !== root || path.extname(resolved) !== ".jsonl") {
     throw new Error(`Refusing to delete session path outside ${root}`);
   }
+  const header = await readSessionHeader(resolved).then((found) => found.header, () => undefined);
   try {
     await withFileLock(resolved + ".lock", () => removeLog(resolved));
   } catch (err) {
@@ -831,4 +834,8 @@ export async function deleteSession(options: DeleteSessionOptions): Promise<void
   await fsPromises.rm(path.join(home, SUBAGENT_TRANSCRIPTS_DIR_NAME, id), { recursive: true, force: true }).catch(() => undefined);
   // And the file snapshots of its turns. Leftovers are removed by the next checkpoint cleanup.
   await fsPromises.rm(path.join(home, TURN_CHECKPOINTS_DIR_NAME, id), { recursive: true, force: true }).catch(() => undefined);
+  // And the copies of its attachments: in its folder and, when that is a worktree, in the project it started in.
+  for (const workspace of new Set([header?.workspace, sessionWorktree(header?.worktree)?.projectWorkspace])) {
+    if (typeof workspace === "string") await removeAttachmentCopies(workspace, id).catch(() => undefined);
+  }
 }

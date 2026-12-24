@@ -44,6 +44,7 @@ export {
   boundedString,
   boundedToolCalls,
   createSession,
+  newSessionId,
   createSessionBranch,
   DEFAULT_SESSIONS_DIR_NAME,
   deleteSession,
@@ -215,6 +216,8 @@ export interface SessionMessage {
 }
 
 export interface CreateSessionOptions {
+  /** A new ID from `newSessionId`, when something is stored for the session before it exists. */
+  id?: string;
   workspace: string;
   model: string;
   penguinHome?: string;
