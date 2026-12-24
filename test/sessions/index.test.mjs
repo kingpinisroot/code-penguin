@@ -831,3 +831,12 @@ test("a worktree record survives a reload, shows in listings, moves the chat and
     await fs.rm(home, { recursive: true, force: true });
   }
 });
+
+test("provider tokens in prose and incomplete reasoning are redacted", () => {
+  for (const prefix of ["xai-", "gsk_", "hf_"]) {
+    const sample = prefix + "a".repeat(32);
+    assert.equal(redactSecretsInString("before " + sample + " after"), "before [redacted] after");
+    assert.equal(redactStreamingReasoning("before " + sample.slice(0, 10)), "before [redacted]");
+  }
+  assert.equal(redactSecretsInString("use hf_hub_download here"), "use hf_hub_download here");
+});
