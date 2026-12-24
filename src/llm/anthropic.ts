@@ -139,6 +139,8 @@ export class AnthropicProvider implements LlmProvider {
       max_tokens: validateMaxTokens(req.maxTokens) ?? this.maxTokens,
       messages,
     };
+    // Compatible gateways may reject automatic caching. Only opt in on Anthropic's own endpoint.
+    if (new URL(this.messagesUrl).origin === "https://api.anthropic.com") body.cache_control = { type: "ephemeral" };
     if (system) body.system = system;
     const reasoning = reasoningSetting(this.id, model, req.reasoning,
       req.reasoningOptions ?? documentedReasoning(this.baseUrl, model), req.requireReasoningEffort);

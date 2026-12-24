@@ -79,3 +79,8 @@ test("every runtime gets the web research rule: a named tool first, then search 
   // Vendor runtimes: with the preferences sent each turn, never with the integrated browser.
   assert.ok(externalAgentPreferences(DEFAULT_AGENT).endsWith(withoutBrowser));
 });
+
+test("the system prompt stays stable when a chat gains history", () => {
+  assert.equal(promptMessages(buildPromptLayers(base)).content,
+    promptMessages(buildPromptLayers({ ...base, history: true })).content);
+});

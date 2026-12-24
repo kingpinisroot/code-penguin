@@ -938,6 +938,7 @@ test("DeepSeek's /anthropic endpoint uses the Messages API and replays thinking;
     return requests;
   };
   const [chat, models] = await run("https://api.deepseek.com/anthropic");
+  assert.equal(chat.body.cache_control, undefined);
   assert.equal(chat.url, "https://api.deepseek.com/anthropic/v1/messages");
   assert.equal(chat.headers["x-api-key"], "fixture-key");
   assert.deepEqual(chat.body.output_config, { effort: "high" });
@@ -946,6 +947,7 @@ test("DeepSeek's /anthropic endpoint uses the Messages API and replays thinking;
   assert.deepEqual([models.url, models.headers.Authorization], ["https://api.deepseek.com/models", "Bearer fixture-key"]);
 
   const [anthropic, anthropicModels] = await run("https://api.anthropic.com");
+  assert.deepEqual(anthropic.body.cache_control, { type: "ephemeral" });
   assert.deepEqual(anthropic.body.messages[1].content.map(({ type }) => type), ["tool_use"]);
   assert.deepEqual([anthropicModels.url, anthropicModels.headers["x-api-key"]], ["https://api.anthropic.com/v1/models", "fixture-key"]);
 });

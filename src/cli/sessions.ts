@@ -16,9 +16,8 @@ import { askLine } from "./runtime.js";
 /* -------------------------------------------------------------------------- */
 
 /**
- * Convert persisted messages into provider-safe history. Tool call IDs were
- * not part of the original session schema, so deterministic synthetic IDs are
- * assigned in call order. An interrupted tool batch keeps its assistant call
+ * Convert persisted messages into provider-safe history. Keep portable tool call IDs stable.
+ * Older sessions without IDs and repeated IDs get deterministic substitutes. An interrupted tool batch keeps its assistant call
  * and receives an explicit "interrupted" result for every missing call: the
  * model must know that a side effect may already have happened instead of
  * silently replaying it.
@@ -32,6 +31,14 @@ export function sessionHistory(messages: ReadonlyArray<{
   reasoning?: string;
 }>): ChatMessage[] {
   const result: ChatMessage[] = [];
+  const usedIds = new Set<string>();
+  const historyId = (id: string | undefined, index: number): string => {
+    const fallback = `history-${result.length}-${index}`;
+    let value = id && /^[A-Za-z0-9_-]{1,64}$/.test(id) && !usedIds.has(id) ? id : fallback;
+    for (let suffix = 1; usedIds.has(value); suffix++) value = `${fallback}-${suffix}`;
+    usedIds.add(value);
+    return value;
+  };
   let pending: Array<{ sourceId?: string; id: string }> = [];
   let groupStart = -1;
 
@@ -57,7 +64,7 @@ export function sessionHistory(messages: ReadonlyArray<{
     if (message.role === "assistant") {
       closeIncomplete();
       const calls = (message.tool_calls ?? []).map((call, index) => ({
-        id: `history-${result.length}-${index}`,
+        id: historyId(call.id, index),
         name: call.name,
         args: call.args ?? {},
       }));
