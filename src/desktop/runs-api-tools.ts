@@ -10,7 +10,7 @@ import type { McpServerDef } from "../mcp/index.js";
 import { PermissionEngine } from "../permissions/engine.js";
 import type { PermissionRule } from "../permissions/index.js";
 import { activePluginComponents } from "../plugins/index.js";
-import { EXTERNAL_RUNTIME_IDS, type AgentRuntime, type RuntimeMcpHttpServer, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
+import { EXTERNAL_RUNTIME_IDS, type AgentRuntime, type RuntimeMcpHttpServer, type RuntimeOrchestratorMcp, type RuntimeTurn } from "../runtime/agent.js";
 import { hookId } from "../runtime/capabilities.js";
 import { isReservedOrchestratorName, PENGUIN_SHELL_RUNTIMES, SHELL_TOOL_SPEC } from "../runtime/orchestrator-tools.js";
 import { defaultRuntime, runtimes } from "../runtime/registry.js";
@@ -177,7 +177,7 @@ type RunShell = ReturnType<typeof createRunShell>;
  * one level deep. Delegates inherit this run's policy and approvals.
  */
 function createDelegation(run: ActiveRun, { nativeSecurity, proxyStdioMcp }: RunMcp, { penguinShellFor, shellPermissions }: RunShell,
-  { interact, approve }: RunApprovals, canEdit: (file: string) => Promise<boolean>): RunOrchestrator {
+  { interact, approve }: RunApprovals, canEdit: RuntimeTurn["canEdit"]): RunOrchestrator {
   const { ctx, plan, slot, send } = run;
   const { settings, host, penguinHome, subagentTranscripts, orchestrators, runtimeMcp } = ctx;
   const { runtime, savedChat, regenerateAt, project, runWorkspace, trusted, runPrefs, config, runSettings, plugins, capabilitiesOf,
@@ -330,7 +330,7 @@ export function createRunTools(run: ActiveRun) {
   let revokeOrchestrator: (() => void) | undefined;
   return {
     /** Sets up delegation and the desktop tools: `hostTools` for Penguin, `orchestratorMcp` for vendors that reach tools over MCP. */
-    async open(approvals: RunApprovals, { chatSecrets, forms }: RunSecrets, canEdit: (file: string) => Promise<boolean>): Promise<{
+    async open(approvals: RunApprovals, { chatSecrets, forms }: RunSecrets, canEdit: RuntimeTurn["canEdit"]): Promise<{
       hostTools?: HostToolProvider; orchestratorMcp?: RuntimeOrchestratorMcp }> {
       const shell = createRunShell(run, chatSecrets);
       if (isChatRun) {

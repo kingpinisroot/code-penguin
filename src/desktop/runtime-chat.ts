@@ -7,7 +7,7 @@ import { ATTACHMENT_COPIES_DIR, copyOutsideAttachments, removeAttachmentCopies }
 import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
 import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimeOrchestratorMcp,
-  RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
+  RuntimePolicy, RuntimeSelection, RuntimeTurn } from "../runtime/agent.js";
 import type { RunOrchestrator } from "./orchestrator.js";
 import { externalAgentPreferences } from "../runtime/prompt.js";
 import type { AgentSettings } from "../runtime/settings.js";
@@ -89,7 +89,7 @@ export async function runRuntimeChat(options: {
    */
   subagentTranscripts?: Pick<SubagentTranscriptStore, "save">;
   responseId(turn: number): string; claimSession(id: string): Promise<void>;
-  canEdit(file: string): Promise<boolean>;
+  canEdit: RuntimeTurn["canEdit"];
   send(type: string, data: unknown): void; approve(request: ToolApprovalRequest): Promise<boolean>;
   /** Receives the runtime's steer handler, or undefined when it closes. */
   registerSteer?(steer: ((text: string) => Promise<boolean>) | undefined): void;

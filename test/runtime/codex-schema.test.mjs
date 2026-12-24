@@ -411,6 +411,10 @@ test("the Codex install stays readable inside the profile, but never the home fo
   assert.equal(await codexInstallRoot(join(root, "missing"), home), undefined);
   assert.deepEqual(codexPermissionProfile("workspace-write", { installRoot: packageRoot }).filesystem[packageRoot], "read");
 
+  const guarded = { readOnly: ["/work/.husky"] };
+  assert.equal(codexPermissionProfile("workspace-write", guarded).filesystem["/work/.husky"], "read");
+  assert.equal(codexPermissionProfile("read-only", guarded).filesystem["/work/.husky"], undefined, "read-only already covers it");
+
   // The native executable of an npm install, wherever npm or pnpm put the platform package: its vendor/<target> folder.
   const target = join(root, "store", "@openai", "codex-linux-x64", "vendor", "x86_64-unknown-linux-musl");
   await mkdir(join(target, "bin"), { recursive: true });

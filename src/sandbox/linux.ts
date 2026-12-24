@@ -11,6 +11,7 @@ import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, Sandb
 import { SandboxFailure } from "./contract.js";
 import { nativeFs as fs } from "./native-fs.js";
 import { isInside as inside } from "../util/pathContainment.js";
+import { gitExecution, hookScriptsFolder } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -233,8 +234,10 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   const writableGit = options.mode === "workspace-write";
   const hardlinks = new Map<string, { links: number; paths: string[] }>();
   const directories = new Map<string, string[]>();
+  const masked = new Map<string, boolean>();
   function mask(relative: string, directory: boolean) {
     if (inside(path.join(workspace, relative), cwd)) throw new Error("The command working directory is protected.");
+    masked.set(relative, directory);
     const mount = path.join(VISIBLE_WORKSPACE, relative);
     if (directory) args.push("--tmpfs", mount, "--remount-ro", mount);
     else args.push("--ro-bind", "/dev/null", mount);
@@ -328,8 +331,14 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   }) : [];
   // A linked worktree (such as a worktree chat) needs its repository's Git folder, which lies outside the project.
   protectedGit.push(...await mountLinkedGit(workspace, options, readRoots, bindRoot, args));
-  if (protectedGit.length) {
-    await protectGitMetadata(workspace, protectedGit, options.mode === "workspace-write", bindRoot, args, data, handles, options.signal);
+  // A read-only folder mounted over the project shows the host's files again: hide the denied ones in it once more.
+  const bindProtected: BindRoot = async (source, destination, expected, writable) => {
+    await bindRoot(source, destination, expected, writable);
+    if (writable || !expected.isDirectory() || !inside(workspace, source)) return;
+    for (const [relative, directory] of [...masked]) if (inside(source, path.join(workspace, relative))) mask(relative, directory);
+  };
+  if (protectedGit.length || writableGit) {
+    await protectGitMetadata(workspace, protectedGit, options.mode === "workspace-write", bindProtected, args, data, handles, options.signal);
   }
   const currentWorkspace = await fs.lstat(workspace, { bigint: true });
   if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
@@ -488,6 +497,7 @@ async function refuseGitLinks(folder: string, label: string) {
 async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitFolder>, writable: boolean,
   bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
   const contents: Array<[string, string]> = [];
+  const covered = folders.map(({ host }) => host);
   const visibleOf = (host: string) => inside(workspace, host) ? path.join(VISIBLE_WORKSPACE, path.relative(workspace, host)) : host;
   const protect = async (host: string, directory: boolean) => {
     const info = await fs.lstat(host, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
@@ -540,7 +550,10 @@ async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitF
       }
       const hooksPath = configured ? path.resolve(top ?? "/", configured) : undefined;
       if (hooksPath && inside(workspace, hooksPath)) {
-        await protect(hooksPath, true);
+        // Husky's wrappers run the scripts one level up; those are protected with them.
+        const scripts = hookScriptsFolder(hooksPath, top ?? workspace);
+        await protect(scripts, true);
+        covered.push(scripts);
         entries = [...entries, ["core.hookspath", path.join(VISIBLE_WORKSPACE, path.relative(workspace, hooksPath))]];
       }
       contents.push([serializeConfig(entries), visibleOf(path.join(folder, name))]);
@@ -552,6 +565,25 @@ async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitF
     }
     for (const name of ["gitdir", "commondir"]) {
       if (names.includes(name)) await protect(path.join(folder, name), false);
+    }
+  }
+  if (writable) {
+    // What the host's Git uses beyond these config files: a hooks folder from the user's own configuration, one of a
+    // repository that contains the project, and included configuration files.
+    const { hooks, sharedHooksPath, includes } = gitExecution(workspace);
+    const more = [...(hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
+      ...(sharedHooksPath ? folders.flatMap(({ top }) => top ? [hookScriptsFolder(path.resolve(top, sharedHooksPath), top)] : []) : [])];
+    for (const folder of more) {
+      // The project itself lies in a hooks folder: nothing in it may change. The mounts inside it stay.
+      if (inside(folder, workspace)) args.push("--remount-ro", VISIBLE_WORKSPACE);
+      if (inside(folder, workspace) || !inside(workspace, folder) || covered.some((done) => inside(done, folder))) continue;
+      await protect(folder, true);
+      covered.push(folder);
+    }
+    for (const file of new Set(includes)) {
+      const present = inside(workspace, file) && !covered.some((done) => inside(done, file)) &&
+        await fs.lstat(file).then(() => true, () => false);
+      if (present) await protect(file, false);
     }
   }
   // The data descriptors follow every opened handle; nothing opens a handle after this point.

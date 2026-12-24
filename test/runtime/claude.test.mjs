@@ -99,6 +99,15 @@ test("the permission callback fails closed under each policy", async () => {
   assert.equal(await decide("workspace-write", "Bash", { command: "ls", cwd: "/tmp" }), "deny");
   assert.equal(await decide("workspace-write", "mcp__github__create_issue", { title: "x" }), "allow");
   assert.equal(asked.at(-1), "mcp__github__create_issue");
+  // Git metadata and hooks: canEdit tells reading from writing.
+  const guarded = (policy) => ({ ...turn(policy), canEdit: async (file, access = "write") => access === "read" || !file.includes("/.git/") });
+  const git = async (tool_name, input) => claudePermission(guarded("workspace-write"), { tool_name, input });
+  assert.equal((await git("Read", { file_path: "/work/.git/HEAD" })).behavior, "allow");
+  for (const tool of ["Write", "Edit", "MultiEdit", "NotebookEdit", "mcp__files__write"]) {
+    const reply = await git(tool, { file_path: "/work/.git/hooks/pre-commit" });
+    assert.equal(reply.behavior, "deny", tool);
+    assert.match(reply.message, /Git metadata, hooks/, tool);
+  }
   // Full Access and abort
   assert.equal(await decide("full-access", "Bash", { command: "rm -rf /tmp/x" }), "allow");
   const aborted = new AbortController();

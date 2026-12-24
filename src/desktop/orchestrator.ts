@@ -28,7 +28,7 @@ import type { McpManager } from "../mcp/client.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import type { AgentRuntime, ExternalRuntimeId, InteractionResponse, RuntimeInteraction, RuntimeMcpHttpServer,
   RuntimeModel, RuntimeOrchestrator, RuntimeOrchestratorMcp, RuntimePolicy, RuntimeId,
-  RuntimeToolset } from "../runtime/agent.js";
+  RuntimeToolset, RuntimeTurn } from "../runtime/agent.js";
 import { MAX_CONCURRENT_DELEGATES, MAX_QUEUED_DELEGATES } from "../runtime/orchestrator-tools.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import type { SubagentDef } from "../subagents/index.js";
@@ -77,7 +77,7 @@ export interface OrchestratorOptions {
   signal: AbortSignal;
   sessionId(): string | undefined;
   transcripts?: Pick<SubagentTranscriptStore, "save">;
-  canEdit(file: string): Promise<boolean>;
+  canEdit: RuntimeTurn["canEdit"];
   approve(request: ToolApprovalRequest): Promise<boolean>;
   interact?(request: RuntimeInteraction): Promise<InteractionResponse>;
   /** Penguin API providers with their models (providerModels grouped by provider). */

@@ -2,6 +2,10 @@
 
 Each section lists what changed in that release. Releases go up in steps of 0.0.1.
 
+## Unreleased
+
+- Agents can no longer change Git metadata or hooks with file edits either. This covers `.git`, bare and separate Git folders, the hooks folder Git really uses (also Husky's scripts) and project files your Git configuration includes. It applies to Penguin's own tools and to edits by Claude Code, Codex, OpenCode and Antigravity in Read Only and Workspace Write. Full Access is unchanged.
+
 ## 0.6.1
 
 - Chats with Claude Code, Codex, OpenCode and Antigravity take files from outside the project, such as HTML, ZIP, images, videos and GIFs, and also pasted images. Each chat gets its own copies in `.penguin/attachments`, which Git ignores and which go away with the chat. Protected files such as `.env` are refused by name.

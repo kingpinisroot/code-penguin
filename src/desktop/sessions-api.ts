@@ -358,7 +358,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
         const config = await chatConfig(runWorkspace, runPrefs);
         const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
         const result = await turnCheckpoints.restore(checkpoint, { workspace: runWorkspace, paths,
-          isDenied: (file) => sandbox.isToolPathDenied(file), assertWritable: (file) => sandbox.validateWritePath(file) });
+          isDenied: (file) => sandbox.isToolPathDenied(file), assertWritable: (file) => void sandbox.validateWorkspacePath(file) });
         if (result.restored.length) {
           try { await recordCheckpointRestore(session, checkpoint, result); }
           catch {
