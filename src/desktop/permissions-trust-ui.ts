@@ -231,7 +231,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
 
   function trustDescription(trust?: ProjectTrustState | null): string {
     if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled. " +
-      "Claude Code also skips the project’s CLAUDE.md.";
+      "Claude Code also skips the project’s CLAUDE.md, and Codex its AGENTS.md.";
     const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
       : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
     return source + " Project hooks, MCP servers, skills, providers and security policies can run or override your settings.";

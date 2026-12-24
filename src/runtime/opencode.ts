@@ -79,13 +79,14 @@ export const opencodeProfile: AcpProfile = {
   env(policy, options) {
     const penguinShell = Boolean(options?.penguinShell);
     const content = opencodeConfigContent(policy, process.env.OPENCODE_CONFIG_CONTENT, penguinShell);
-    return content ? {
+    if (!content) return options?.trusted === true ? undefined : { OPENCODE_DISABLE_PROJECT_CONFIG: "true" };
+    return {
       OPENCODE_CONFIG_CONTENT: content,
       OPENCODE_PERMISSION: JSON.stringify(opencodePermission(penguinShell)),
       OPENCODE_DISABLE_PROJECT_CONFIG: "true",
       OPENCODE_CONFIG: undefined,
       OPENCODE_CONFIG_DIR: undefined,
-    } : undefined;
+    };
   },
   clientMeta: { "opencode/child-session-updates": true },
   mode: (policy) => policy === "read-only" ? "plan" : "build",

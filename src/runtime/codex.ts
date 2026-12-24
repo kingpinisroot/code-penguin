@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { readAttachedImage } from "../llm/images.js";
@@ -46,6 +46,40 @@ export function codexPermissionProfile(policy: keyof typeof CODEX_PROFILES, opti
       ...(installRoot ? { [installRoot]: "read" } : {}),
     },
   };
+}
+
+/** The main repository's folder when `folder` is the top of a linked Git worktree. */
+async function codexMainRepository(folder: string): Promise<string | undefined> {
+  const pointer = path.join(folder, ".git");
+  if (!(await stat(pointer).catch(() => undefined))?.isFile()) return undefined;
+  const target = /^gitdir:(.+)$/m.exec(await readFile(pointer, "utf8").catch(() => ""))?.[1].trim();
+  if (!target) return undefined;
+  const admin = path.resolve(folder, target);
+  // <main repository>/.git/worktrees/<name>
+  const worktrees = path.dirname(await realpath(admin).catch(() => admin));
+  return path.basename(worktrees) === "worktrees" ? path.dirname(path.dirname(worktrees)) : undefined;
+}
+
+/**
+ * Codex's `projects` configuration for a turn in a folder the user does not trust. Left alone, Codex saves such a
+ * folder as trusted with the first turn that may write, then starts the MCP servers of its `.codex/config.toml`.
+ *
+ * Codex looks up trust for each folder between the Git root and `cwd`, by real path, then for the Git root and the
+ * main repository of a linked worktree. An entry it saved earlier for any one of them still counts unless that folder
+ * is named here, so all of them are. The user's own configuration is not affected and nothing is written to it.
+ */
+export async function codexUntrustedProjects(cwd: string): Promise<Record<string, { trust_level: "untrusted" }>> {
+  const folders = new Set<string>();
+  let folder = await realpath(cwd).catch(() => path.resolve(cwd));
+  for (;;) {
+    folders.add(folder);
+    const main = await codexMainRepository(folder);
+    if (main) folders.add(main);
+    const parent = path.dirname(folder);
+    if (parent === folder) break;
+    folder = parent;
+  }
+  return Object.fromEntries([...folders].map((item) => [item, { trust_level: "untrusted" as const }]));
 }
 
 /**
@@ -126,6 +160,7 @@ export const codexRuntime = defineRuntime({
   label: "Codex",
   command: "codex",
   loginCommand: "codex login",
+  // Independent of trust: only opening a thread starts a project's servers and hooks, listing models does not.
   async models(cwd) {
     const rpc = await codexConnection(cwd);
     try {
@@ -278,11 +313,12 @@ export const codexRuntime = defineRuntime({
       turn.signal.throwIfAborted();
       // Keep approvals off during thread setup. Enable interactive requests only
       // for an identified turn after validating the returned sandbox.
+      const trust = turn.trusted === true ? {} : { projects: await codexUntrustedProjects(turn.cwd) };
       const sessionOptions = { cwd: turn.cwd,
         ...(profile && turn.policy !== "full-access"
           ? { permissions: profile, runtimeWorkspaceRoots: [turn.cwd],
-            config: { permissions: { [profile]: codexPermissionProfile(turn.policy, { installRoot, cwd: turn.cwd }) } } }
-          : { sandbox: "danger-full-access" }),
+            config: { ...trust, permissions: { [profile]: codexPermissionProfile(turn.policy, { installRoot, cwd: turn.cwd }) } } }
+          : { sandbox: "danger-full-access", ...(trust.projects ? { config: trust } : {}) }),
         ...(model ? { model } : {}),
         approvalPolicy: "never", approvalsReviewer: "user" };
       // Codex keeps dynamic tools with the thread; `thread/resume` cannot add them.
