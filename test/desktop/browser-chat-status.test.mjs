@@ -10,7 +10,10 @@ const stub = `window.runRequests = 0;
   const originalFetch = window.fetch;
   window.fetch = (path, options) => {
     if (window.lost && path === "/api/runs") return Response.json({ runs: lost.active ? [lost.run] : [], limit: 3, now: Date.now(), pendingApprovals: 0 });
-    if (window.lost && path === "/api/runs/lost") return Response.json({ active: lost.active, run: { ...lost.run, outcome: lost.outcome } });
+    if (window.lost && path === "/api/runs/lost") {
+      const answer = () => Response.json({ active: lost.active, run: { ...lost.run, outcome: lost.outcome } });
+      return lost.active || !lost.hold ? answer() : new Promise(resolve => { lost.release = () => resolve(answer()); });
+    }
     if (path !== "/api/run") return originalFetch(path, options);
     if (window.lost) return Promise.reject(new TypeError("Failed to fetch"));
     runRequests++;
@@ -156,15 +159,27 @@ test("deleting a chat with a failure clears the title bar", threadBrowser, async
 test("a run this window lost is judged by how it really ended", threadBrowser, async t => {
   const { evaluate, until, show, look } = await open(t, { Done: "completed", Other: "completed" });
   await show("Done");
-  for (const [outcome, row] of [[{ code: 0, stopped: false }, ""], [{ code: 1, stopped: false }, "error"]]) {
-    await evaluate(`window.lost = { active: true, outcome: ${JSON.stringify(outcome)}, run: { id: "lost", kind: "chat", runtime: "penguin",
+  const lose = async (outcome, hold = false) => {
+    await evaluate(`window.lost = { active: true, hold: ${hold}, outcome: ${JSON.stringify(outcome)}, run: { id: "lost", kind: "chat", runtime: "penguin",
         sessionId: chat("Done").dataset.sessionId, startedAt: Date.now(), pendingApprovals: 0 } };
       q("#prompt").value = "Connection drops"; q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()`);
     await until('chat("Done").dataset.status === "running" && q(".send-failure")');
     await evaluate("lost.active = false; window.dispatchEvent(new Event('focus'))");
+  };
+  for (const [outcome, row] of [[{ code: 0, stopped: false }, ""], [{ code: 1, stopped: false }, "error"]]) {
+    await lose(outcome);
     await until('chat("Done").dataset.status !== "running" && !q("#runtime").disabled');
     assert.equal((await look("Done")).row, row);
     await evaluate('window.lost = undefined; act("Connection drops", "Discard")');
     assert.equal((await look("Done")).row, "");
   }
+
+  // A message that fails while the window still asks about the lost run keeps its own mark.
+  await lose({ code: 0, stopped: false }, true);
+  await until('lost.release && !q("#runtime").disabled');
+  await evaluate(`q("#prompt").value = "Fails meanwhile"; q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()`);
+  await until('[...document.querySelectorAll(".send-failure")].some(node => node.textContent.includes("Fails meanwhile")) && !q("#runtime").disabled');
+  await evaluate('chat("Done").old = true; lost.release()');
+  await until('!chat("Done").old');
+  assert.deepEqual(await look("Done"), { row: "error", beacon: "error", status: "Run interrupted", alert: true });
 });

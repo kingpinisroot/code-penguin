@@ -1,7 +1,7 @@
 // Contracts of the composer: the state its parts share and everything app.ts passes in.
 // Types only: this module emits no code. A type that only one part uses stays in that part.
 import type { ComposerAttachment, DraftState, RendererDeps, RunView, ShortcutKey } from "./renderer-types.js";
-import type { FailedSend } from "./run-cockpit-ui.js";
+import type { FailedSend, RunOutcomeRecord } from "./run-cockpit-ui.js";
 
 export type SendOverride = "alternate" | "after";
 export interface TextRange { start: number; end: number }
@@ -39,7 +39,7 @@ export interface ComposerDeps extends Pick<RendererDeps, "$" | "icon" | "request
   readonly guidanceCards: ReadonlyMap<string | undefined, GuidanceCard>;
   readonly failedSends: ReadonlyMap<string, FailedSend>;
   /** How the last run of each chat ended, by chat ID. */
-  readonly outcomes: Pick<Map<string, unknown>, "delete">;
+  readonly outcomes: Pick<Map<string, RunOutcomeRecord>, "delete">;
   readonly sameAttachments: (left: readonly ComposerAttachment[], right: readonly ComposerAttachment[]) => boolean;
   readonly removeFailure: (failure: FailedSend) => void;
   readonly runChat: (prompt: string) => Promise<unknown>;

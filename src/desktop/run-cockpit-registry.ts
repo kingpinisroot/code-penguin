@@ -174,6 +174,9 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
   }
 
   async function finishRestored(view: CockpitView) {
+    // This window lost the run and remembers it as failed. What counts is how it really ended.
+    const remembered = view.sessionId ? deps.outcomes.get(view.sessionId) : undefined;
+    const failed = remembered !== undefined && remembered.status !== "Completed";
     if (runs.get(view.id!) !== view) return;
     runs.delete(view.id!);
     clearRetry(view);
@@ -220,19 +223,18 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
       }
     }
     const waiting = deps.followUps.peekFollowUp(view.sessionId);
-    // This window lost the run and remembers it as failed. What counts is how it really ended.
-    const remembered = Boolean(view.sessionId) && deps.outcomes.has(view.sessionId!);
-    if (view.id !== id || (!waiting && !remembered)) return;
+    if (view.id !== id || (!waiting && !failed)) return;
     // A registry poll can observe completion before the stream delivers its
     // final event. Only launch queued work after a confirmed successful run.
     let outcome = view.outcome;
-    if (!outcome && !stopped && !deleting && (remembered || view === deps.currentView)) {
+    if (!outcome && !stopped && !deleting && (failed || view === deps.currentView)) {
       try {
         const result = await request<{ run: Partial<EndedRun> }>("/api/runs/" + encodeURIComponent(id!), "GET", undefined, false, AbortSignal.timeout(8000));
         outcome = result.run.outcome;
       } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
     }
-    if (remembered && outcome?.code === 0 && !outcome.stopped) deps.outcomes.delete(view.sessionId!);
+    // A turn that started meanwhile has its own outcome.
+    if (failed && outcome?.code === 0 && !outcome.stopped && deps.outcomes.get(view.sessionId!) === remembered) deps.outcomes.delete(view.sessionId!);
     if (view.id !== id || !waiting) return;
     const selected = view === deps.currentView && state.session?.id === view.sessionId;
     if (selected && !deleting && outcome?.code === 0 && !outcome.stopped && !outcome.paused) {
