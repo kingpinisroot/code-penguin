@@ -103,7 +103,7 @@
         <a class="btn" href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download for Linux</a>
         <a class="link" href="https://github.com/kingpinisroot/code-penguin">Read the source</a>
       </div>
-      <p class="fine">Early access, MIT licensed, for Ubuntu and Debian on amd64. This page describes version 0.6.0.</p>
+      <p class="fine">Early access, MIT licensed, for Ubuntu and Debian on amd64. This page describes version 0.6.1.</p>
     </div>
 
     <div class="shelf">
@@ -313,14 +313,14 @@
           <p>Get the <code>.deb</code> and <code>SHA256SUMS</code> from the <a class="link" href="https://github.com/kingpinisroot/code-penguin/releases/latest">latest release</a>, then run this in the same folder with the version you downloaded:</p>
           <pre class="cmd"><code>sha256sum --check --ignore-missing SHA256SUMS
 sudo apt install ./code-penguin-desktop_&lt;version&gt;_amd64.deb</code></pre>
-          <h3>Or build 0.6.0 yourself</h3>
+          <h3>Or build 0.6.1 yourself</h3>
           <p>Needs Node.js 22.12+, Bun 1.4.5+, <code>python3</code>, <code>make</code> and <code>g++</code>.</p>
           <pre class="cmd"><code>git clone https://github.com/kingpinisroot/code-penguin.git
 cd code-penguin
 npm ci
 npm run package:deb
 sudo apt install \
-  ./dist/packages/code-penguin-desktop_0.6.0_amd64.deb</code></pre>
+  ./dist/packages/code-penguin-desktop_0.6.1_amd64.deb</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" tabindex="0" hidden>
           <h3>The <code>penguin</code> command</h3>

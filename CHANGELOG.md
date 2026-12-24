@@ -2,6 +2,15 @@
 
 Each section lists what changed in that release. Releases go up in steps of 0.0.1.
 
+## 0.6.1
+
+- Chats with Claude Code, Codex, OpenCode and Antigravity take files from outside the project, such as HTML, ZIP, images, videos and GIFs, and also pasted images. Each chat gets its own copies in `.penguin/attachments`, which Git ignores and which go away with the chat. Protected files such as `.env` are refused by name.
+- A failed or stopped message no longer leaves its mark behind. Discard brings back the state of the turn before it, and a completed turn clears every earlier mark in the sidebar and the title bar.
+- A chat warns about a shortened copy only when the answer itself was shortened. Long tool output and reasoning say so inside their details.
+- The editor, file tree, Git panel, code blocks, messages, links, chat rows and the composer have their own right-click menus.
+- Fixes: the retry notice shows again while a provider is retried, the effort buttons of a chat no longer stay locked after a change, search works without ripgrep and in a single file, a damaged `projects.json` no longer blocks the app, checkmarks in the model matrix are centered, and resizing the terminal while searching works.
+- All application code is now TypeScript, and the large modules are split into smaller ones. Nothing changes in how you use the app.
+
 ## 0.6.0
 
 - Git and Tools have their own buttons in the header and share the right side of the window. Each remembers its width, tab and scroll position.
