@@ -389,7 +389,10 @@ test("attachments survive chat switches, queued follow-ups, cancellation and fai
         }
         return originalFetch(path, options);
       };`);
-    await evaluate('setPrompt("Active run"); q("#composer").requestSubmit()');
+    await evaluate('setPrompt("Active run")');
+    // An opened chat accepts messages once its model settings are loaded.
+    await until('!q("#send").disabled');
+    await evaluate('q("#composer").requestSubmit()');
     await until('runs.length === 1 && q(".session-row.running") && q("#send-hint").innerText.includes("Steer")');
 
     // A draft with an attachment queues for after the run instead of steering.
