@@ -38,6 +38,8 @@ export interface ComposerDeps extends Pick<RendererDeps, "$" | "icon" | "request
   readonly runs: ReadonlyMap<string, Pick<RunView, "sentDraft">>;
   readonly guidanceCards: ReadonlyMap<string | undefined, GuidanceCard>;
   readonly failedSends: ReadonlyMap<string, FailedSend>;
+  /** How the last run of each chat ended, by chat ID. */
+  readonly outcomes: Pick<Map<string, unknown>, "delete">;
   readonly sameAttachments: (left: readonly ComposerAttachment[], right: readonly ComposerAttachment[]) => boolean;
   readonly removeFailure: (failure: FailedSend) => void;
   readonly runChat: (prompt: string) => Promise<unknown>;

@@ -180,6 +180,7 @@ const composer: ReturnType<typeof mountComposer> = mountComposer({
   get runs() { return chat.runs; },
   get guidanceCards() { return chat.guidanceCards as ComposerDeps["guidanceCards"]; },
   get failedSends() { return cockpit.failedSends; },
+  get outcomes() { return chat.outcomes; },
   get sameAttachments() { return cockpit.sameAttachments; },
   get removeFailure() { return cockpit.removeFailure; },
   get runChat() { return cockpit.runChat; },

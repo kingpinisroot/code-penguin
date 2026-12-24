@@ -5,7 +5,7 @@ import type { ComposerAttachment, DraftState, SavedSessionDetail } from "./rende
 import type { RunRegistryUi } from "./run-cockpit-registry.js";
 import type { RunStatusUi } from "./run-cockpit-status.js";
 import type {
-  AttachedSkill, CockpitView, FailedSend, LiveRun, RunApiError, RunCockpitDeps, RunOptions, RunSelection,
+  AttachedSkill, CockpitView, FailedSend, LiveRun, RunApiError, RunCockpitDeps, RunOptions, RunOutcomeRecord, RunSelection,
 } from "./run-cockpit-types.js";
 
 // Sends a message and follows its run to the end: checks before sending, the draft and its
@@ -49,9 +49,19 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
     deps.setEmpty(!$("messages").childElementCount);
   }
 
-  function failedSend(key: string, id: string, prompt: string, attachments: readonly ComposerAttachment[], error: string, draft: DraftState) {
+  /** The message never became a turn, so its chat goes back to the outcome of the turn before it, unless a later one ended since. */
+  function forgetOutcome({ key, outcome, before }: FailedSend) {
+    if (!outcome) return;
+    for (const other of failedSends.values()) if (other.before === outcome) other.before = before;
+    if (outcomes.get(key) !== outcome) return;
+    if (before) outcomes.set(key, before);
+    else outcomes.delete(key);
+  }
+
+  function failedSend(key: string, id: string, prompt: string, attachments: readonly ComposerAttachment[], error: string, draft: DraftState,
+    outcome?: RunOutcomeRecord, before?: RunOutcomeRecord) {
     const node = el("article", undefined, "message user send-failure");
-    const failure = { key, id, prompt, attachments, node };
+    const failure: FailedSend = { key, id, prompt, attachments, node, outcome, before };
     failedSends.set(id, failure);
     function recover(action: string) {
       const targetKey = failure.key;
@@ -68,7 +78,11 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
         input.dispatchEvent(new Event("input"));
       }
       removeFailure(failure);
+      forgetOutcome(failure);
       if ($("alert").firstElementChild!.textContent === error) $("alert").hidden = true;
+      deps.showOutcome(deps.currentView, state.session);
+      renderRunNote();
+      renderSessions();
       focusComposer();
       if (action === "retry") submitDraft();
     }
@@ -236,7 +250,9 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
     let optimistic: HTMLElement | undefined;
     if (!continueSession) {
       for (const failure of failedSends.values()) {
-        if (failure.key === draftKey && failure.prompt === prompt && sameAttachments(failure.attachments, attachments)) removeFailure(failure);
+        if (failure.key !== draftKey || failure.prompt !== prompt || !sameAttachments(failure.attachments, attachments)) continue;
+        removeFailure(failure);
+        forgetOutcome(failure);
       }
       optimistic = el("article", undefined, "message user optimistic");
       optimistic.dataset.requestId = requestId;
@@ -260,6 +276,7 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
       recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null,
     } satisfies Partial<CockpitView>);
     runs.set(requestId, view);
+    const before = outcomes.get(view.sessionId!);
     outcomes.delete(view.sessionId!);
     autoDrafts.delete(view.sessionId!);
     $<HTMLInputElement>("run-auto").value = "";
@@ -384,6 +401,8 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
       view.stopping = false;
       if (visible()) state.run = null;
       if (run.finished) view.info = "";
+      // What went wrong on the way was shown. A completed turn leaves no failure mark on its chat.
+      if (view.completed) view.error = "";
       if (view.sessionId && !deletingRun && !view.recover) outcomes.set(view.sessionId, {
         paused: view.paused, loopGuard: view.loopGuard,
         status: status.textContent, limit: view.limit, error: view.error, info: view.info, timing: timing.textContent,
@@ -393,7 +412,8 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
       if (!run.sent && !continueSession && !view.recover && !deletingRun && !view.completed && (attachments.length || !prompt.startsWith("/"))) {
         const occupied = state.contextDrafts.has(draftKey) || (visible() ? $<HTMLTextAreaElement>("prompt").value : state.drafts.has(draftKey));
         if (!run.stopped || (occupied && draft.context.length)) {
-          failedSend(draftKey, requestId, prompt, attachments, view.error || "Delivery could not be confirmed. Check the chat before retrying.", draft);
+          failedSend(draftKey, requestId, prompt, attachments, view.error || "Delivery could not be confirmed. Check the chat before retrying.", draft,
+            outcomes.get(view.sessionId!), before);
         }
         if (!occupied && visible()) restorePrompt(draft, false);
         else if (!occupied) {
