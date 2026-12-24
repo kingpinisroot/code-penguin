@@ -185,7 +185,8 @@ export function mountMessages(deps: ChatRendererDeps, { markdown, renderChatCont
     const body = markdown(text);
     body.classList.add("reasoning-body");
     if (interrupted) body.classList.add("reasoning-partial");
-    details.append(summary, body);
+    // The body stays last: its scroll position is saved and restored.
+    details.append(summary, ...storageNote(text), body);
     return details;
   }
 
@@ -227,10 +228,13 @@ export function mountMessages(deps: ChatRendererDeps, { markdown, renderChatCont
   }
 
   // ---- Message nodes --------------------------------------------------------
-  function storageNotice(item: Pick<TimelineItem, "content" | "reasoning">) {
-    const limited = [item.content, item.reasoning].some((value) =>
-      /\[(?:(?:response|reasoning|tool output) truncated to fit the session event limit|reasoning omitted: session size limit)\]$/.test(value!));
-    return limited ? turnNotice("truncated", "The saved copy is incomplete because it reached the session size limit.") : null;
+  // sessions/store.ts shortens long text and ends it with a marker.
+  const shortened = (text: unknown) => typeof text === "string" &&
+    /\[(?:response|reasoning|tool output) truncated to fit the session event limit\]$/.test(text);
+
+  /** A quiet line next to shortened reasoning or tool output. The answer itself is complete, so the chat shows no warning. */
+  function storageNote(text: unknown) {
+    return shortened(text) ? [el("small", "Shortened in the saved chat · up to 64 KB per step", "storage-note")] : [];
   }
 
   // Cache only the rendered message body. Surrounding controls, permissions,
@@ -291,8 +295,9 @@ export function mountMessages(deps: ChatRendererDeps, { markdown, renderChatCont
     }
     if (unanswered) item0.append(turnNotice("empty", "The model sent no answer and no tool call. Try again or choose another model."));
     if (isAssistant && item.runtimeInterrupted) item0.append(turnNotice("interrupted", "Interrupted response · Partial output"));
-    const warning = storageNotice(item);
-    if (warning) item0.append(warning);
+    if (isAssistant && shortened(item.content)) {
+      item0.append(turnNotice("truncated", "The saved answer is shortened. A chat keeps up to 64 KB per step."));
+    }
     if (Number.isInteger(item.eventIndex)) {
       (item0.dataset as WritableDataset).eventIndex = item.eventIndex;
       item0.dataset.reasoningKey = `${item.id ?? item.eventIndex}:${item.variants?.selected ?? 1}`;
@@ -333,6 +338,6 @@ export function mountMessages(deps: ChatRendererDeps, { markdown, renderChatCont
 
   return {
     assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningBlock, reasoningState, restoreReasoning,
-    placeResponse, storageNotice, messageBodies, messageNode,
+    placeResponse, storageNote, messageBodies, messageNode,
   };
 }

@@ -363,10 +363,10 @@ test("completed oversized answers and tool outputs are truncated with visible ma
   });
   assert.ok(Buffer.byteLength(JSON.stringify(output.event)) <= EVENT_LIMIT);
   assert.match(output.event.content, /tool output truncated to fit the session event limit\]$/);
-  const interrupted = await appendSessionEvent(session, {
+  const external = await appendSessionEvent(session, {
     type: "tool", role: "tool", name: "Codex", content: "o".repeat(80 * 1024), runtimeInterrupted: false,
   });
-  assert.match(interrupted.event.content, /response truncated to fit the session event limit\]$/);
+  assert.match(external.event.content, /tool output truncated to fit the session event limit\]$/);
   const loaded = await loadSession({ id: session.id, penguinHome: home });
   assert.equal(loaded.events.length, 3);
 });

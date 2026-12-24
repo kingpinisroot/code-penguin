@@ -29,7 +29,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
   const { rawCardIndexes, restoreRawCards, renderChatContent, markdown, codeLines, codeLabel } = content;
   const messages = mountMessages(deps, content, actions);
   const {
-    modelIdentity, pluginUses, includePlugin, appendUser, reasoningBlock, reasoningState, restoreReasoning, placeResponse, storageNotice,
+    modelIdentity, pluginUses, includePlugin, appendUser, reasoningBlock, reasoningState, restoreReasoning, placeResponse,
     messageNode,
   } = messages;
   const tools = mountToolRows(deps, content, messages);
@@ -45,7 +45,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
     copyButton, rawCardIndexes, restoreRawCards, renderChatContent, markdown, codeLines, codeLabel,
     activity, activityStatus, toolActivity, finishTool, modelIdentity, pluginUses, includePlugin,
     appendUser, reasoningBlock, responseNode, followingChat, turnRail, setEmpty, syncJump,
-    reasoningState, restoreReasoning, placeResponse, recoveryNotice, storageNotice, activityKey,
+    reasoningState, restoreReasoning, placeResponse, recoveryNotice, activityKey,
     runtimeActivity, appendSavedActivities, messageNode, transcript, timelineFallback, chatView,
     queuedFor, refreshQueueRail, announceResponse, runNotice, newConversationView, restoreTerminalState,
     showOutcome, mountConversation, runtimeDivider, renderMessages,

@@ -500,7 +500,7 @@ export async function writeSessionEvents(
           }
         }
         if (event.content && size({ ...event, reasoning: reasoningMarker() }) > MAX_EVENT_BYTES) {
-          const marker = event.type === "tool" && event.runtimeInterrupted === undefined ? TOOL_OUTPUT_EVENT_MARKER : RESPONSE_EVENT_MARKER;
+          const marker = event.type === "tool" ? TOOL_OUTPUT_EVENT_MARKER : RESPONSE_EVENT_MARKER;
           // Reserve room for the visible reasoning marker before fitting the answer.
           const base = { ...event, reasoning: reasoningMarker() };
           event.content = boundedString(event.content, marker, (content) => size({ ...base, content }) <= MAX_EVENT_BYTES);

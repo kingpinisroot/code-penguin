@@ -22,7 +22,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     snapshotPrompt, discardUnusedPastes, restorePrompt, focusComposer, clearRecall,
   } = deps;
   const {
-    assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningState, restoreReasoning, placeResponse, storageNotice,
+    assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningState, restoreReasoning, placeResponse,
     messageBodies, messageNode,
   } = messages;
   const { toolActivity, finishTool, activityKey, runtimeActivity, appendSavedActivities } = tools;
@@ -320,8 +320,6 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
               if (pluginUses.has(row)) includePlugin(turn, pluginUses.get(row)!, group);
             }
             tracked(openActivity(block, el, icon));
-            const warning = storageNotice(item);
-            if (warning) block.append(warning);
           } else if (item.activities?.length) {
             tracked(appendSavedActivities(item as SavedActivitiesItem, block, turn)!);
           } else includePlugin(turn, { id: item.id, display: item.display }, tracked(appendActivity(block, runtimeActivity(item), el, icon)));
@@ -338,8 +336,6 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
         const group = tool.row.closest<HTMLDetailsElement>(".tool-group");
         finishTool(tool, item.content, item.changes, item.display);
         if (group) tracked(group);
-        const warning = storageNotice(item);
-        if (warning) block.append(warning);
         openTools.delete(item.toolCallId);
       } else {
         // External runtimes record their tool summary after the final answer; it does not end the answer.
