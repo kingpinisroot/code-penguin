@@ -37,7 +37,7 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
   const conversation = mountConversationRenderer(deps, content, actions, messages, tools);
   const {
     followingChat, turnRail, setEmpty, syncJump, transcript, timelineFallback, chatView, announceResponse, runNotice,
-    newConversationView, restoreTerminalState, mountConversation, runtimeDivider, renderMessages,
+    newConversationView, restoreTerminalState, showOutcome, mountConversation, runtimeDivider, renderMessages,
   } = conversation;
   const { queuedFor, refreshQueueRail } = mountFollowUpQueue(deps);
 
@@ -48,6 +48,6 @@ export function mountChatRenderer(deps: ChatRendererDeps) {
     reasoningState, restoreReasoning, placeResponse, recoveryNotice, storageNotice, activityKey,
     runtimeActivity, appendSavedActivities, messageNode, transcript, timelineFallback, chatView,
     queuedFor, refreshQueueRail, announceResponse, runNotice, newConversationView, restoreTerminalState,
-    mountConversation, runtimeDivider, renderMessages,
+    showOutcome, mountConversation, runtimeDivider, renderMessages,
   };
 }

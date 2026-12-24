@@ -146,6 +146,22 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, activeRuntime());
   }
 
+  /** Render an idle chat with the end of its last turn: as this window remembers it, otherwise as the chat saved it. */
+  function showOutcome(view: ConversationView, session?: ChatSession | null) {
+    const outcome = outcomes.get(session?.id);
+    Object.assign(view, { limit: null, paused: null, loopGuard: false, error: "", info: "" } satisfies Partial<ConversationView>, outcome && {
+      limit: outcome.limit, paused: outcome.paused, loopGuard: outcome.loopGuard, error: outcome.error,
+    });
+    view.status.textContent = view.timing.textContent = "";
+    if (!outcome) restoreTerminalState(view, session);
+    renderMessages();
+    if (outcome) {
+      view.status.textContent = outcome.status;
+      view.info = outcome.info;
+      view.timing.textContent = outcome.timing;
+    }
+  }
+
   function mountConversation(session?: ChatSession | null) {
     const live = runFor(session?.id);
     const old = deps.currentView;
@@ -186,20 +202,8 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     if (!live || live.restored) {
       delete view.status.dataset.state;
       view.timing.title = "";
-      const outcome = !live && outcomes.get(session?.id);
-      if (!live && !outcome) restoreTerminalState(view, session);
-      if (outcome) {
-        view.limit = outcome.limit;
-        view.paused = outcome.paused;
-        view.loopGuard = outcome.loopGuard;
-        view.error = outcome.error;
-      }
-      renderMessages();
-      if (outcome) {
-        view.status.textContent = outcome.status;
-        view.info = outcome.info;
-        view.timing.textContent = outcome.timing;
-      }
+      if (live) renderMessages();
+      else showOutcome(view, session);
     }
     if (live?.restored) restoredStatus(live);
     if (old !== view && live) {
@@ -444,6 +448,6 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
 
   return {
     followingChat, turnRail, setEmpty, syncJump, transcript, timelineFallback, chatView, announceResponse, runNotice,
-    newConversationView, restoreTerminalState, mountConversation, runtimeDivider, renderMessages,
+    newConversationView, restoreTerminalState, showOutcome, mountConversation, runtimeDivider, renderMessages,
   };
 }

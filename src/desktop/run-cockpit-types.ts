@@ -275,6 +275,9 @@ export interface FailedSend {
   prompt: string;
   attachments: readonly ComposerAttachment[];
   node: HTMLElement;
+  /** What this failure left as the outcome of its chat, and the outcome before it. A new chat has none. */
+  outcome?: RunOutcomeRecord;
+  before?: RunOutcomeRecord;
 }
 
 /** A guidance message or a follow-up that waits for the run to end (chat-guidance.ts). */
@@ -544,6 +547,7 @@ export interface RunCockpitDeps extends SharedDeps {
   readonly mountConversation: (session: SessionDetail) => void;
   readonly newConversationView: () => CockpitView;
   readonly restoreTerminalState: (view: CockpitView, session: SessionDetail) => void;
+  readonly showOutcome: (view: CockpitView, session?: SessionDetail | null) => void;
   readonly runNotice: (view: CockpitView, text: string) => void;
   readonly announceResponse: (view: CockpitView, message: string | null, approval?: boolean) => void;
 

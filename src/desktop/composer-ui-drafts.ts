@@ -61,6 +61,7 @@ export function mountDrafts(deps: ComposerDeps, codeComposer: CodeComposerState,
     promptStashes.delete(key);
     if (recall?.key === key) clearRecall();
     for (const failure of deps.failedSends.values()) if (failure.key === key) deps.removeFailure(failure);
+    deps.outcomes.delete(key);
     deps.followUps.clearSession(key);
     discardUnusedPastes();
   }

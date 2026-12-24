@@ -207,6 +207,7 @@ export function mountAppChat(deps: AppChatDeps) {
       get queuedFor() { return renderer.queuedFor as CockpitDeps["queuedFor"]; },
       get newConversationView() { return renderer.newConversationView; },
       get restoreTerminalState() { return renderer.restoreTerminalState; },
+      get showOutcome() { return renderer.showOutcome; },
       get runNotice() { return renderer.runNotice; },
       get announceResponse() { return renderer.announceResponse; },
       get refreshQueueRail() { return renderer.refreshQueueRail; },
