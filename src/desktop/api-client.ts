@@ -26,7 +26,7 @@ export interface ApiClientDeps<Project, View extends StreamView> {
   activeProject(): Project;
   markNextRun(result: unknown): Promise<void>;
   reattachRun(view: View, event: StreamListener): Promise<void>;
-  /** Read at use: the labels are defined after the client is mounted. */
+  /** Readable text for the reason codes in error answers. */
   readonly reasonLabels: Record<string, string | undefined>;
 }
 

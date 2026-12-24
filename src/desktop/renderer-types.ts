@@ -49,7 +49,7 @@ export type {
 };
 
 // ---------------------------------------------------------------------------
-// DOM and UI helpers (app.ts)
+// DOM and UI helpers (app-dom.ts)
 
 /**
  * Looks an element up by ID. The IDs of index.html always exist, so the result

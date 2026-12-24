@@ -1,4 +1,4 @@
-// Contracts of the chat transcript: saved chats, tool rows, turns and everything app.ts passes in.
+// Contracts of the chat transcript: saved chats, tool rows, turns and everything app-chat.ts passes in.
 // Types only: this module emits no code. A type that only one part uses stays in that part.
 // Interfaces below describe only what the transcript uses of its dependencies. Contracts with
 // the run cockpit, activity rows, turns and queue come from the modules that own them.
@@ -243,7 +243,7 @@ type DiffLine = [sign: " " | "+" | "-", text: string];
 /** Markdown and code blocks of this window (chat-markdown.ts). */
 export type ChatContent = ReturnType<typeof createChatMarkdown>;
 
-/** Everything app.ts passes in. From `transcriptDetail` on these are accessors: read them through `deps`, never by destructuring. */
+/** Everything app-chat.ts passes in. From `transcriptDetail` on these are accessors: read them through `deps`, never by destructuring. */
 export interface ChatRendererDeps {
   $: ElementLookup;
   el: ElFn;
@@ -344,7 +344,7 @@ export interface ChatRendererDeps {
   clearRecall(): void;
   stashPrompt(draft: PromptDraft): void;
 
-  // Owned by app.ts, read or replaced after mounting.
+  // Owned by app-chat.ts, read or replaced after mounting.
   readonly transcriptDetail: string;
   currentView: ConversationView;
   turns: ConversationTurns;

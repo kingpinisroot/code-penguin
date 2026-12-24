@@ -1,4 +1,4 @@
-// Contracts of the run cockpit: the live view, the run stream and everything app.ts passes in.
+// Contracts of the run cockpit: the live view, the run stream and everything app-chat.ts passes in.
 // Types only: this module emits no code. A type that only one cockpit module uses stays in that module.
 import type { ChangeArtifact } from "../core/changes.js";
 import type { GuidancePriority, GuidanceStatus, GuidanceUpdate } from "../core/guidance.js";
@@ -401,7 +401,7 @@ interface CockpitWorkbench {
 type SharedDeps = Pick<RendererDeps,
   "$" | "icon" | "request" | "state" | "el" | "button" | "notice" | "modal" | "field" | "activeProject">;
 
-/** Everything app.ts passes in. From `runSummaries` on these are accessors, because their values change or are set after mounting. */
+/** Everything app-chat.ts passes in. From `runSummaries` on these are accessors, because their values change or are set after mounting. */
 export interface RunCockpitDeps extends SharedDeps {
   // Activity rows (chat-activity.ts)
   helperStatus(agents: readonly HelperAgent[], now: number): string;
