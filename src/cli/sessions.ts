@@ -1,6 +1,8 @@
-import { runtimeLink, runtimeMessages, createSession, deleteSession, exportSessionMarkdown, listSessions, loadSession, messagesFromEvents, type Session, type SessionEvent } from "../sessions/index.js";
+import { runtimeLink, runtimeMessages, createSession, deleteSession, exportSessionMarkdown, listSessions, loadSession, messagesFromEvents, newSessionId, type Session, type SessionEvent } from "../sessions/index.js";
+import { randomUUID } from "node:crypto";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
+import { claimSessionRun } from "../application/sessionRunLease.js";
 import type { PriorCompaction } from "../core/loop.js";
 import { compactedMessages } from "../sessions/threads.js";
 import type { ChatMessage } from "../llm/provider.js";
@@ -105,16 +107,32 @@ export async function latestSession(ctx: Ctx): Promise<string | undefined> {
   return sessions[0]?.id;
 }
 
+/** Hold a chat so that neither the desktop app nor another terminal can run in it or delete it meanwhile. */
+async function holdSession(ctx: Ctx, id: string, retry: string): Promise<() => Promise<void>> {
+  const lease = await claimSessionRun(ctx.penguinHome, id, `terminal-${randomUUID()}`);
+  if (!lease.acquired) {
+    throw new Error(`Session ${id} is in use by a run in the desktop app or another terminal. ` +
+      `Wait for that run to finish or stop it there, then ${retry}.`);
+  }
+  return lease.release;
+}
+
+/**
+ * The chat of a run, new or continued. A terminal run holds it from here on: `cleanup` receives
+ * the release before anything can fail. Runs inside the app (`ctx.desktop`) are held by their caller.
+ */
 export async function resolveSession(
   ctx: Ctx,
   providerModel: string,
   prompt: string,
+  cleanup: Array<() => unknown>,
 ): Promise<SessionContext> {
   if (boolFlag(ctx.flags, "no-session")) return { session: undefined, history: [] };
 
   let id = stringFlag(ctx.flags, "session") ?? stringFlag(ctx.flags, "resume");
   if (boolFlag(ctx.flags, "continue") && !id) id = await latestSession(ctx);
   if (id && id !== "new") {
+    if (!ctx.desktop) cleanup.push(await holdSession(ctx, id, "try again. To start a new session instead, run penguin without a session option"));
     const session = await loadSession({
       id,
       penguinHome: ctx.penguinHome,
@@ -132,7 +150,11 @@ export async function resolveSession(
       : { session, history: sessionHistory(runtimeMessages(session.events, ctx.desktop?.regenerateAt)) };
   }
 
+  // Held before it exists, so no other process can find the new chat unheld.
+  const newId = newSessionId();
+  if (!ctx.desktop) cleanup.push(await holdSession(ctx, newId, "try again"));
   const session = await createSession({
+    id: newId,
     workspace: ctx.workspace,
     model: providerModel,
     penguinHome: ctx.penguinHome,
@@ -244,7 +266,9 @@ export async function sessionCommand(ctx: Ctx, resumeRun: (ctx: Ctx) => Promise<
       const answer = await askLine(ctx, `Delete ${id}? type the session id: `);
       if (answer.trim() !== id) throw new Error("session deletion cancelled");
     }
-    await deleteSession({ id, penguinHome: ctx.penguinHome });
+    const release = await holdSession(ctx, id, "delete it again");
+    try { await deleteSession({ id, penguinHome: ctx.penguinHome }); }
+    finally { await release(); }
     line(ctx.stdout, `deleted ${id}`);
     return 0;
   }

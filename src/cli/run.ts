@@ -137,6 +137,17 @@ function printRunResult(
 
 
 export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
+  // What the run must give back however it ends, also when it fails before its first turn.
+  const cleanup: Array<() => unknown> = [];
+  try {
+    return await runAgent(ctx, options, cleanup);
+  } finally {
+    // A lease that cannot be removed here is free as soon as this process ends.
+    for (const step of cleanup.reverse()) await Promise.resolve(step()).catch(() => undefined);
+  }
+}
+
+async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unknown>): Promise<number> {
   const config = await readConfig(ctx);
   if (ctx.desktop?.tool || ctx.desktop?.listTools) {
     return desktopToolCommand(ctx, config);
@@ -163,7 +174,15 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
     throw new Error("no prompt supplied (pass a prompt or pipe one on stdin)");
   }
 
-  const sessionCtx = await resolveSession(ctx, prepared.model, prompt);
+  // Before the chat is held, so that Ctrl-C always ends in the cleanup.
+  const controller = new AbortController();
+  const signal = ctx.desktop?.signal ?? controller.signal;
+  const onSigint = (): void => controller.abort();
+  if (!ctx.desktop) {
+    process.on("SIGINT", onSigint);
+    cleanup.push(() => process.off("SIGINT", onSigint));
+  }
+  const sessionCtx = await resolveSession(ctx, prepared.model, prompt, cleanup);
   const savedChat = chatSettings(sessionCtx.session?.events ?? []);
   if (sessionCtx.session) {
     await ctx.desktop?.onSession?.(sessionCtx.session.id);
@@ -206,10 +225,6 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
   const approver = ctx.desktop?.approveTool ?? makeApprover(ctx, security);
   const subagents = options.planOnly ? undefined : new SubagentManager();
   const defs = [...DEFAULT_SUBAGENTS, ...plugins.agents].filter((def) => ctx.desktop?.agents?.includes(def.name) ?? true);
-  const controller = new AbortController();
-  const signal = ctx.desktop?.signal ?? controller.signal;
-  const onSigint = (): void => controller.abort();
-  if (!ctx.desktop) process.on("SIGINT", onSigint);
 
   let history = sessionCtx.history;
   let checkpoint: CheckpointMeta | undefined;
