@@ -21,6 +21,8 @@ test("only a shortened answer warns, shortened details say so when opened", thre
       { type: "assistant", role: "assistant", content: "Short answer" }],
     "Two helpers": [{ type: "assistant", role: "assistant", content: "Short answer", runtimeInterrupted: false },
       { type: "tool", role: "tool", content: long, name: "Claude Code", runtimeInterrupted: false, activities: [helper("a"), helper("b")] }],
+    "Tool and helper": [{ type: "tool", role: "tool", content: long, name: "Claude Code", runtimeInterrupted: false,
+      activities: [helper("a"), read("b")] }],
     "Native helper": [{ type: "assistant", role: "assistant", content: "", tool_calls: [{ id: "c", name: "task", args: { agent: "explore", prompt: "Look" } }] },
       { type: "tool", role: "tool", tool_call_id: "c", name: "task", content: long },
       { type: "assistant", role: "assistant", content: "Short answer" }],
@@ -41,9 +43,12 @@ test("only a shortened answer warns, shortened details say so when opened", thre
       await appendSessionEvent(session, { type: "meta", runtimeState: "completed" });
     }
   });
-  const look = async title => {
+  const show = async title => {
     await evaluate(`[...document.querySelectorAll(".session-row")].find(row => row.textContent.includes("${title}")).querySelector(".session").click()`);
     await until(`q("#messages").textContent.includes("Question for ${title}") && !q("#runtime").disabled`);
+  };
+  const look = async title => {
+    await show(title);
     return evaluate(`(() => {
       const notes = [...document.querySelectorAll("#messages .storage-note")];
       const closed = notes.filter(node => node.checkVisibility()).length;
@@ -57,6 +62,20 @@ test("only a shortened answer warns, shortened details say so when opened", thre
   assert.deepEqual(await look("Two tools"), { warnings: [], closed: 0, notes: ["tool-log: " + note] });
   assert.deepEqual(await look("Native tool"), { warnings: [], closed: 0, notes: ["tool-output: " + note] });
   assert.deepEqual(await look("Two helpers"), { warnings: [], closed: 0, notes: ["tool-log: " + note] });
+  assert.deepEqual(await look("Tool and helper"), { warnings: [], closed: 0, notes: ["tool-log: " + note] });
+
+  // The button in a helper row opens the output wherever it is. Nothing else is opened before.
+  for (const [title, headings] of [["Two helpers", []], ["Tool and helper", ["Worked for"]]]) {
+    await show("Short");
+    await show(title);
+    assert.deepEqual(await evaluate(`(() => {
+      const row = q("#messages .helper-worker");
+      row.open = true;
+      [...row.querySelectorAll("button")].find(node => node.textContent === "View saved run output").click();
+      return { note: q("#messages .storage-note").checkVisibility(), focus: document.activeElement.textContent,
+        headings: [...document.querySelectorAll("#messages .activity-title")].filter(node => node.checkVisibility()).map(node => node.textContent.slice(0, 10)) };
+    })()`), { note: true, focus: "Saved run output", headings });
+  }
   assert.deepEqual(await look("Native helper"), { warnings: [], closed: 0, notes: ["tool-output: " + note] });
   assert.deepEqual(await look("Older tool"), { warnings: [], closed: 0, notes: ["tool-output: " + note] });
   assert.deepEqual(await look("Omitted thinking"), { warnings: [], closed: 0, notes: [] });
