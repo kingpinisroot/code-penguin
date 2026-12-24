@@ -60,7 +60,7 @@ test("with Penguin's shell available, OpenCode's own shell is denied for every a
   }
   assert.equal(opencodeProfile.env("full-access", { trusted: true }), undefined);
   for (const trusted of [false, undefined]) {
-    assert.deepEqual(opencodeProfile.env("full-access", { trusted }), { OPENCODE_DISABLE_PROJECT_CONFIG: "true" });
+    assert.deepEqual(opencodeProfile.env("full-access", { trusted }), { OPENCODE_CONFIG_PROJECT_DISABLE: "true", OPENCODE_DISABLE_PROJECT_CONFIG: "true" });
   }
 });
 
@@ -73,6 +73,7 @@ test("restricted OpenCode sessions override host OPENCODE_PERMISSION and disable
     const env = runtimeEnvironment("opencode", opencodeProfile.env("workspace-write"));
     assert.equal(JSON.parse(env.OPENCODE_PERMISSION)["*"], "ask");
     assert.equal(env.OPENCODE_DISABLE_PROJECT_CONFIG, "true");
+    assert.equal(env.OPENCODE_CONFIG_PROJECT_DISABLE, "true");
     assert.equal(env.OPENCODE_CONFIG, undefined);
     assert.equal(env.OPENCODE_CONFIG_DIR, undefined);
   } finally {
