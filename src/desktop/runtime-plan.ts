@@ -8,7 +8,7 @@ import { defaultModelFor } from "../llm/provider.js";
 import { desktopModelName } from "../llm/model-names.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
-import { resolveAllowedToolPath } from "../tools/fsutil.js";
+import { attachmentProblem } from "../sessions/attachment-copies.js";
 import { createRuntimeSandbox, DEFAULT_DENY_PATHS } from "../sandbox/manager.js";
 import type { DesktopPreferences } from "./server.js";
 import { desktopReasoningOptions, desktopReasoningSource, desktopTarget, profileAdapter } from "./providers.js";
@@ -149,9 +149,9 @@ export async function planRuntimeTurn(context: {
     }
     const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, true);
     for (const attachment of attachments) {
-      try {
-        await resolveAllowedToolPath(runWorkspace, attachment.path, (file) => sandbox.isToolPathDenied(file));
-      } catch { throw new RequestError(400, "Attach only files or folders allowed within the active workspace."); }
+      const problem = await attachmentProblem(attachment, { workspace: runWorkspace, runtime: runtime.label,
+        isDenied: (file) => sandbox.isToolPathDenied(file) });
+      if (problem) throw new RequestError(400, problem);
     }
   }
   const argv = ["run", `--cwd=${runWorkspace}`, ...sharedFlags];

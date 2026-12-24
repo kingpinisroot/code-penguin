@@ -71,7 +71,7 @@ See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundar
 
 Every attachment reaches a run as an absolute path that `normalizeSources` in
 `src/desktop/projects-api-projects.ts` resolves (real path, regular file or folder, at most 16
-per message). The renderer never sends file bytes with a message.
+per message). Every file type is accepted. The renderer never sends file bytes with a message.
 
 - **Dropped files and folders.** `penguinDesktop.getPathForFile(file)` and
   `getPathsForFiles(files)` in `src/electron/preload.ts` (built to
@@ -93,8 +93,23 @@ per message). The renderer never sends file bytes with a message.
   attachments. Inside the directory, `normalizeSources` accepts only stored image
   files of the allowed name, size and type. The model receives images up to
   5 MiB inline (`src/llm/images.ts`). Larger ones stay attached by path only.
-  Vendor runtimes accept only attachments inside the workspace, so they refuse
-  pasted images.
+- **Files from outside the workspace.** The native runtime reads them in place
+  through its source tools. External runtimes work inside the workspace only,
+  and their permission checks and sandboxes stay that way. Their turn gets a
+  copy instead, also under Read Only (`src/sessions/attachment-copies.ts`):
+  `.penguin/attachments/<session>/<version>/<name>`, in a folder whose own
+  `.gitignore` hides it from Git. The prompt names the copies as such, and the
+  chat keeps the original path. A later turn finds the same copy again,
+  including the agent's changes, until the original's size or modification time
+  changes. An original that is gone is left out. Protected files, files with
+  several hard links, folders from outside the workspace and files over 1 GiB
+  are refused by name. Like other files of the workspace, the copies are
+  readable for every chat that works in it. Deleting the chat deletes its
+  copies. In a worktree they count as ignored files, so removing the worktree
+  asks first. External runtimes get a message's images inline only with that
+  message, because their thread keeps them. After a turn that did not complete,
+  they are sent again. A handoff to another runtime shares text only, so attach
+  an image again there.
 - **Cleanup.** `POST /api/attachments/pasted-image/discard` with `{ path }`
   deletes an unsent pasted image. It acts only on stored files in that
   directory. A run that accepts an image, or a conversation that saves it,
