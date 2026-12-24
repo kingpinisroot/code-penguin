@@ -40,6 +40,7 @@ Antigravity and OpenCode load HTTP MCP servers only. A desktop stdio server the 
 ## Credentials
 
 - Secrets are only stored encrypted in the desktop preference file. They are never copied into project files, `penguin.json`, logs or API responses. Project config still rejects plaintext `authToken`.
+- A damaged preference file never stops the app or loses a credential silently: its readable entries are kept, the original moves to `preferences.json.damaged-<time>-<id>` beside it, and the app names that path once and says whether some keys or sign-ins must be entered again (`src/electron/preferences-file.ts`).
 - OAuth tokens belong to the server definition and the user profile. A global server has one credential that every workspace reads. A token is used only while its `resource` matches the server's URL, so editing the URL invalidates it.
 - A legacy project-scoped server keeps its credential bound to its own workspace. It is never used for another workspace's server of the same name.
 - The OAuth routes are unchanged (`/api/mcp/oauth/start`, `/status`, `DELETE /api/mcp/oauth`). The server resolves the right scope.

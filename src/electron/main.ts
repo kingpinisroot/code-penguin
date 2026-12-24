@@ -12,6 +12,7 @@ import { createAutostartController, createBackground, type QuitState } from "./b
 import { createWorkbenchBrowser } from "./browser-view.js";
 import { createSenderCheck, registerIpcHandlers } from "./ipc.js";
 import { createPreferencesStore } from "./keyring.js";
+import { damagedPreferencesNotice } from "./preferences-file.js";
 import { createMainWindow } from "./window.js";
 
 app.setName("Code Penguin");
@@ -82,7 +83,7 @@ else {
     const penguinHome = penguinHomeFromEnv();
     const { autostartFile, startAtLoginAvailable, setStartAtLogin } = createAutostartController();
     let trayVisible = false;
-    const { getPrefs, persist, refreshProjectPrefs, projectIdForWorkspace, projectsConfigured, preferences } = await createPreferencesStore({
+    const { getPrefs, damaged, persist, refreshProjectPrefs, projectIdForWorkspace, projectsConfigured, preferences } = await createPreferencesStore({
       penguinHome, autostartFile, startAtLoginAvailable, setStartAtLogin, isTrayVisible: () => trayVisible,
     });
     // Relative to the built dist/electron/main.mjs.
@@ -137,7 +138,13 @@ else {
         for (const item of projects) if (!current.projects.some((candidate) => candidate.id === item.id)) current.projects.push(item);
         if (activeProjectId && current.projects.some((item) => item.id === activeProjectId)) current.activeProjectId = activeProjectId;
       });
-      try { await persist({ ...getPrefs(), workspace, projects: shared.registry.projects, activeProjectId: shared.registry.activeProjectId }); }
+      try {
+        await persist((next) => {
+          next.workspace = workspace;
+          next.projects = shared.registry.projects;
+          next.activeProjectId = shared.registry.activeProjectId;
+        });
+      }
       catch (error) { desktop.server.close(); desktop = previous; throw error; }
       localOrigin = new URL(desktop.url).origin;
       await mainWindow.loadURL(desktop.url);
@@ -159,6 +166,8 @@ else {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !workspace) throw error;
       await openScratch();
     }
+    // Not awaited: the app is usable while the notice is open.
+    if (damaged) void dialog.showMessageBox({ type: "warning", buttons: ["OK"], noLink: true, ...damagedPreferencesNotice(damaged) });
     const fromWindow = createSenderCheck({ window: mainWindow, getLocalOrigin: () => localOrigin });
     workbenchBrowser = await createWorkbenchBrowser({
       previewOrigin: () => desktop?.workbench.previewOrigin(),
