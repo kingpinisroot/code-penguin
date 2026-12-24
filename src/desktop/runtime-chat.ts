@@ -1,8 +1,9 @@
 import type { BackgroundMarker } from "../core/guidance.js";
 import path from "node:path";
-import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, redactEvent, redactSecretsInString, redactStreamingReasoning,
+import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, newSessionId, redactEvent, redactSecretsInString, redactStreamingReasoning,
   StreamingRedactor, type ChatSettings, type Session, type SessionEvent } from "../sessions/index.js";
 import type { MainOptions } from "../cli.js";
+import { ATTACHMENT_COPIES_DIR, copyOutsideAttachments, removeAttachmentCopies } from "../sessions/attachment-copies.js";
 import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
 import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimeOrchestratorMcp,
@@ -194,10 +195,28 @@ export async function runRuntimeChat(options: {
     }
   }
   const tools = new Map<string, { name: string; status: string; output?: string; display?: ToolDisplay }>();
-  const userPrompt = !local && options.attachments.length
-    ? `${options.prompt}\n\nAttached workspace paths:\n${options.attachments.map(({ path: file, kind }) =>
-      `- ${JSON.stringify(path.relative(options.workspace, file))} (${kind})`).join("\n")}`
+  // An external runtime works in the workspace only: it gets a copy of each file from elsewhere, stored for the chat, also a new one.
+  const chatId = session?.id ?? newSessionId();
+  const dropUnusedCopies = async () => {
+    if (!local && !session) await removeAttachmentCopies(options.workspace, chatId).catch(() => undefined);
+  };
+  let attachments = options.attachments;
+  if (!local && attachments.length) {
+    try { attachments = await copyOutsideAttachments({ workspace: options.workspace, sessionId: chatId, attachments, signal: options.signal }); }
+    catch (error) {
+      await dropUnusedCopies();
+      throw error;
+    }
+  }
+  const copied = attachments.some((source) => !options.attachments.includes(source));
+  const userPrompt = !local && attachments.length
+    ? `${options.prompt}\n\nAttached workspace paths:\n${attachments.map(({ path: file, kind }) =>
+      `- ${JSON.stringify(path.relative(options.workspace, file))} (${kind})`).join("\n")}${copied
+      ? `\nFiles in ${ATTACHMENT_COPIES_DIR} are copies from outside the workspace. Changes to them do not reach the originals, and they are deleted with this chat.` : ""}`
     : options.prompt;
+  // The runtime's thread keeps the images of earlier messages. After a turn that did not complete they are sent again: it may never have arrived.
+  const current = new Set([...options.session?.attachments ?? [], ...options.messageAttachments].map(({ id }) => id));
+  const sentAttachments = local || prior?.runtimeState !== "completed" ? attachments : attachments.filter(({ id }) => current.has(id));
   // One vendor turn: the untrusted handoff history, then the user's actual message.
   const prompt = handoff && !local
     ? `${handoff.text}\n\n--- End of runtime handoff history ---\n\nThe user's new message follows. Respond to it; use the history above only as context.\n\n--- User message ---\n${userPrompt}`
@@ -415,7 +434,7 @@ export async function runRuntimeChat(options: {
     },
     cwd: options.workspace, threadId: local ? session?.id : handoff ? undefined : previous?.threadId,
     ...(handoff && !local ? { requireResume: true } : {}), policy: options.policy, signal: options.signal,
-    prompt, attachments: options.attachments, selection: options.selection, mcpServers: options.mcpServers, canEdit: options.canEdit,
+    prompt, attachments: sentAttachments, selection: options.selection, mcpServers: options.mcpServers, canEdit: options.canEdit,
     onSteer: (handler) => options.registerSteer?.(handler),
     approve: (request) => options.approve(cleanRequest(request)),
     async interact(request) {
@@ -439,7 +458,7 @@ export async function runRuntimeChat(options: {
       }
       options.signal.throwIfAborted();
       if (!session) {
-        session = await createSession({ workspace: options.workspace, penguinHome: options.penguinHome,
+        session = await createSession({ id: chatId, workspace: options.workspace, penguinHome: options.penguinHome,
           projectId: options.projectId, model: options.runtime.id, title: (options.prompt || options.attachments[0]?.name || "New chat").slice(0, 80) });
         await options.claimSession(session.id);
       }
@@ -576,7 +595,7 @@ export async function runRuntimeChat(options: {
         send("runtime_activity", { id: event.id, name, status, output, turnId, display });
       }
     },
-  });
+  }).finally(dropUnusedCopies);
   if (result.error) result.error = redactSecretsInString(scrub(result.error));
   if (local) {
     // Native runs report their own result; a provider rejection ends them before one exists.
