@@ -5,6 +5,7 @@ Each section lists what changed in that release. Releases go up in steps of 0.0.
 ## Unreleased
 
 - Agents can no longer change Git metadata or hooks with file edits either. This covers `.git`, bare and separate Git folders, the hooks folder Git really uses (also Husky's scripts) and project files your Git configuration includes. It applies to Penguin's own tools and to edits by Claude Code, Codex, OpenCode and Antigravity in Read Only and Workspace Write. Full Access is unchanged.
+- When Penguin's agent commits, the project's Git hooks now run in the sandbox instead of directly on your computer. If a hook needs more, for example a tool in your home folder, the agent has to ask, and the card names the hooks. Push cards name the project's push hooks too. Your own global hooks, Full Access and commits in the Git panel work as before.
 
 ## 0.6.1
 

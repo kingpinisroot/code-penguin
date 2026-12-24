@@ -81,7 +81,8 @@ export function hookScriptsFolder(hooks: string, top: string): string {
   return path.basename(hooks) === "_" && parent !== top && isInside(top, parent) ? parent : hooks;
 }
 
-function readGitExecution(directory: string): GitExecution {
+/** The same without the cache, for a caller that is about to run Git with the answer. */
+export function readGitExecution(directory: string): GitExecution {
   // Git before 2.31 does not know --path-format, repeats it as a line of output and answers relative to the directory.
   const location = askGit(directory, ["rev-parse", "--path-format=absolute", "--git-path", "hooks"])?.trimEnd().split("\n").at(-1);
   if (location === undefined) return { includes: [] };
@@ -138,7 +139,7 @@ function isRepositoryFolder(folder: string, adding: string | undefined): boolean
 }
 
 /** The real path, or the path itself when it does not exist. */
-const realOf = (target: string) => {
+export const realOf = (target: string) => {
   try { return realpathSync.native(target); } catch { return target; }
 };
 

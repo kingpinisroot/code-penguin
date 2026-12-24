@@ -73,9 +73,10 @@ async function provider(t) {
 
 /**
  * `prepare` changes the project folder before the server starts. HOME is a private folder, so the developer's own Git
- * configuration cannot change a result; `userConfig` adds to the one the tests use.
+ * configuration cannot change a result; `userConfig` adds to the one the tests use. `open` names another folder below the
+ * test's root to open as the project.
  */
-export async function setup(t, { prepare, userConfig = "", trust = true, config = {} } = {}) {
+export async function setup(t, { prepare, userConfig = "", trust = true, config = {}, open } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-git-safety-")));
   const [project, bin, state, home] = ["project", "bin", "state", "home"].map((name) => join(root, name));
   await Promise.all([project, bin, state, home].map((folder) => mkdir(folder)));
@@ -104,7 +105,8 @@ export async function setup(t, { prepare, userConfig = "", trust = true, config 
   const model = await provider(t);
   await writeFile(join(state, "penguin.json"),
     JSON.stringify({ version: 1, model: { provider: "openai-compatible", name: "fixture", baseUrl: model.baseUrl }, ...config }));
-  const { url, server } = await startDesktop({ cwd: project });
+  const workspace = open ? join(root, open) : project;
+  const { url, server } = await startDesktop({ cwd: workspace });
   t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
   const { origin, hash } = new URL(url);
   const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
@@ -117,7 +119,7 @@ export async function setup(t, { prepare, userConfig = "", trust = true, config 
     assert.ok(reply.status < 400, `${method ?? "GET"} ${path}: ${JSON.stringify(reply.body).slice(0, 400)}`);
     return reply.body;
   };
-  if (trust) await call("/api/trust", "PATCH", { path: project, trusted: true, confirm: true });
+  if (trust) await call("/api/trust", "PATCH", { path: workspace, trusted: true, confirm: true });
   const { projectId } = await call("/api/bootstrap");
 
   /** One turn. `answer(card)` decides each approval; returns the cards, all events and the tool results by call ID. */

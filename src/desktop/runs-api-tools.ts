@@ -1,6 +1,5 @@
 // PENGUIN: The tools a run gives its agent: MCP servers, Penguin's shell for external runtimes, delegation, artifacts,
-// memory drafts, questions, secrets and Git. Everything opened for a run is closed or revoked with it.
-import { realpath } from "node:fs/promises";
+// memory drafts, questions and secrets; Git is in agent-git.ts. Everything opened for a run is closed or revoked with it.
 import { DEFAULT_SUBAGENTS } from "../cli.js";
 import type { PenguinConfig } from "../config/index.js";
 import type { HostToolProvider } from "../core/loop.js";
@@ -16,11 +15,11 @@ import { isReservedOrchestratorName, PENGUIN_SHELL_RUNTIMES, SHELL_TOOL_SPEC } f
 import { defaultRuntime, runtimes } from "../runtime/registry.js";
 import { runtimeExecutable } from "../runtime/rpc.js";
 import { createRuntimeSandbox } from "../sandbox/manager.js";
-import { desktopTools, externalDesktopTools, externalShellTools, type AgentGit, type ChatSecrets, type DesktopToolBinding,
+import { createAgentGit } from "./agent-git.js";
+import { desktopTools, externalDesktopTools, externalShellTools, type ChatSecrets, type DesktopToolBinding,
   type ExternalShell } from "./agent-tools.js";
 import type { Artifact } from "./artifacts.js";
 import { delegateMcpLoader } from "./delegate-mcp.js";
-import { gitCommit, gitCommitPreview, gitPullRequest, gitPush, gitStage, type GitWriteScope } from "./git-write.js";
 import { draftView } from "./memory-drafts-api.js";
 import { createRunOrchestrator, groupNativeProviders, ORCHESTRATOR_MCP_NAME, ORCHESTRATOR_MCP_PATH, ORCHESTRATOR_TOOL_NAMES,
   policySecurity, type NativeChildSecurity, type RunOrchestrator } from "./orchestrator.js";
@@ -30,7 +29,6 @@ import type { ActiveRun } from "./runs-api-types.js";
 import { mcpShareRuntimes } from "./runtime-mcp.js";
 import { modelSelection, providerModels } from "./runtime-plan.js";
 import { MAX_PROXIED_STDIO_PER_RUN, type StdioMcpProxyRegistration } from "./stdio-mcp-proxy.js";
-import { WorkbenchError } from "./workbench.js";
 
 // ---- MCP servers ----------------------------------------------------------------
 
@@ -230,64 +228,6 @@ function createDelegation(run: ActiveRun, { nativeSecurity, proxyStdioMcp }: Run
     background: regenerateAt === undefined,
     context: { agentSettings: runSettings.agent, projectContext: runSettings.project, penguinHome },
   });
-}
-
-// ---- Git ------------------------------------------------------------------------
-
-/** Git for Penguin's own agent, in this run's folder; consequential steps ask through the loop (confirm). */
-function createAgentGit({ ctx, plan, slot }: ActiveRun): AgentGit | undefined {
-  const { workbenchContext, trustFor, serialGitWrite } = ctx;
-  const { project, projectId, runWorkspace } = plan;
-  if (!project.workspace) return undefined;
-  const gitScope = async (): Promise<GitWriteScope> => {
-    const { scope } = await workbenchContext(projectId, false, slot.sessionId);
-    const [current, run] = await Promise.all([realpath(scope.workspace).catch(() => scope.workspace), realpath(runWorkspace).catch(() => runWorkspace)]);
-    if (current !== run) throw new WorkbenchError(409, "workspace_changed", "This chat's folder changed during the run. Send a new message to continue there.");
-    return { ...scope, trusted: await trustFor(scope.workspace) };
-  };
-  const declined = (what: string) => ({ done: false, note: `The user declined this ${what}. Do not retry it unless they ask.` });
-  return {
-    async commit(args, { signal, confirm }) {
-      const message = typeof args.message === "string" ? args.message.trim() : "";
-      if (!message) throw new WorkbenchError(400, "invalid_parameter", "Write a commit message.", { parameter: "message" });
-      const paths = args.paths === undefined ? undefined : args.paths;
-      const scope = await gitScope();
-      const preview = await gitCommitPreview(scope, { paths }, signal);
-      if (!preview.stat.files) throw new WorkbenchError(409, "nothing_to_commit", "Nothing to commit: pass the changed files in paths, or stage them first.");
-      if (!await confirm?.({ reason: "Commit these changes?", args: { message, branch: preview.branch, files: preview.files, stat: preview.stat } })) {
-        return declined("commit");
-      }
-      return serialGitWrite(scope.workspace, async () => {
-        // The user approved these files: refuse when they changed while the card was open.
-        const now = await gitCommitPreview(scope, { paths }, signal);
-        if (JSON.stringify(now) !== JSON.stringify(preview)) {
-          throw new WorkbenchError(409, "preview_changed", "The changes moved while the approval was open. Call git_commit again.");
-        }
-        if (paths !== undefined) await gitStage(scope, { paths }, signal);
-        return gitCommit(scope, { message }, signal);
-      });
-    },
-    async push(_args, { signal, confirm }) {
-      const scope = await gitScope();
-      const { preview } = await gitPush(scope, {}, signal) as { preview: { remote: string; url: string; branch: string; remoteBranch: string;
-        setsUpstream: boolean; sha: string; ahead: number; behind: number; commits: unknown[] } };
-      if (!preview.ahead && !preview.setsUpstream) return { pushed: false, note: "The remote already has every commit of this branch." };
-      const { sha, ...shown } = preview;
-      if (!await confirm?.({ always: true, reason: "Push this branch? This sends your commits to the remote.", args: shown })) return declined("push");
-      return serialGitWrite(scope.workspace, () => gitPush(scope, { confirm: true, sha, remote: preview.remote, remoteBranch: preview.remoteBranch }, signal));
-    },
-    async pullRequest(args, { signal, confirm }) {
-      const scope = await gitScope();
-      const input = { title: args.title, body: args.body, base: args.base };
-      const { preview } = await gitPullRequest(scope, input, signal) as { preview: { via: string; base: string; head: string; sha: string;
-        title: string; body: string; needsPush: boolean; commits: number; compareUrl?: string } };
-      if (preview.needsPush) throw new WorkbenchError(409, "push_first", "Push this branch first (git_push), then open the pull request.");
-      const { sha, needsPush: _needsPush, ...shown } = preview;
-      if (!await confirm?.({ always: true, reason: "Open this pull request?", args: shown })) return declined("pull request");
-      return serialGitWrite(scope.workspace, () => gitPullRequest(scope,
-        { confirm: true, sha, title: preview.title, body: preview.body, base: preview.base, via: preview.via }, signal));
-    },
-  };
 }
 
 // ---- Desktop tools --------------------------------------------------------------
