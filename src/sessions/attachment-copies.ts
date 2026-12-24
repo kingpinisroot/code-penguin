@@ -17,6 +17,12 @@ const MAX_COPY_BYTES = 1024 ** 3;
 
 const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
 
+/** The folder of one chat, relative to the workspace. */
+function chatFolder(sessionId: string): string {
+  if (!/^[a-z0-9][a-z0-9-]{0,127}$/i.test(sessionId)) throw new Error("Invalid session id.");
+  return path.join(ATTACHMENT_COPIES_DIR, sessionId);
+}
+
 /** Why `runtime` cannot use this attachment, for the user, or undefined. A file that is gone is no problem: the turn leaves it out. */
 export async function attachmentProblem(source: SourceReference, options: {
   workspace: string; runtime: string; isDenied(file: string): boolean;
@@ -68,10 +74,12 @@ async function copyFile(workspace: string, sessionId: string, file: string, sign
   try {
     const info = await source.stat();
     if ((await descriptorPath(source.fd) ?? await fs.realpath(file)) !== file || !info.isFile()) throw new Error("The file moved.");
+    // Checked before the run too, but a protected file can be linked to this name in between.
+    if (info.nlink !== 1) throw new Error("The file is a link.");
     if (info.size > MAX_COPY_BYTES) throw new Error("The file is larger than 1 GB.");
     // One folder per version of the file: later turns find their copy again, with the agent's changes, until the original changes.
     const version = createHash("sha256").update(`${file}\0${info.size}\0${info.mtimeMs}`).digest("hex").slice(0, 12);
-    const target = await resolveToolPath(workspace, path.join(ATTACHMENT_COPIES_DIR, sessionId, version, path.basename(file)));
+    const target = await resolveToolPath(workspace, path.join(chatFolder(sessionId), version, path.basename(file)));
     if (await fs.lstat(target).then((existing) => existing.isFile(), () => false)) return target;
     const ignore = await resolveToolPath(workspace, path.join(ATTACHMENT_COPIES_DIR, ".gitignore"));
     await ensureParentDir(ignore);
@@ -97,7 +105,7 @@ async function copyFile(workspace: string, sessionId: string, file: string, sign
 
 /** Delete the copies of one chat in a workspace. */
 export async function removeAttachmentCopies(workspace: string, sessionId: string): Promise<void> {
-  const folder = await resolveToolPath(workspace, path.join(ATTACHMENT_COPIES_DIR, sessionId));
+  const folder = await resolveToolPath(workspace, chatFolder(sessionId));
   await withParent(folder, (entry) => fs.rm(entry, { recursive: true, force: true })).catch((error) => {
     if (code(error) !== "ENOENT") throw error;
   });

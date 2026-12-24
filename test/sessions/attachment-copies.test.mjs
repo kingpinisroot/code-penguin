@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -34,6 +34,15 @@ test("copies keep the name and content, also of empty files, and stay apart per 
   assert.deepEqual((await readdir(join(workspace, ".penguin/attachments"))).sort(), [".gitignore", "chat-2"]);
   await removeAttachmentCopies(workspace, "chat-1");
   await removeAttachmentCopies(outside, "chat-1");
+  await assert.rejects(removeAttachmentCopies(workspace, ".."), /Invalid session id/);
+  assert.equal((await readFile(second[0].path)).length, 300_000);
+
+  // Two files with the same name from different folders.
+  await mkdir(join(outside, "b"));
+  await writeFile(join(outside, "b", "empty.txt"), "b");
+  const same = await copyOutsideAttachments({ workspace, sessionId: "chat-2",
+    attachments: [source("empty.txt"), { ...source("empty.txt"), id: "b", path: join(outside, "b", "empty.txt") }] });
+  assert.deepEqual(await Promise.all(same.map(({ path }) => readFile(path, "utf8"))), ["", "b"]);
 });
 
 test("a stopped copy leaves no partial file and the next one starts over", async (t) => {
@@ -57,6 +66,9 @@ test("a file that became a link after its check is not copied", async (t) => {
   await writeFile(join(root, "secret"), "secret");
   await symlink(join(root, "secret"), join(outside, "notes.txt"));
   await assert.rejects(copyOutsideAttachments({ workspace, sessionId: "chat", attachments: [source("notes.txt")] }), /Could not copy “notes\.txt”/);
+  await rm(join(outside, "notes.txt"));
+  await link(join(root, "secret"), join(outside, "notes.txt"));
+  await assert.rejects(copyOutsideAttachments({ workspace, sessionId: "chat", attachments: [source("notes.txt")] }), /The file is a link/);
   await rm(outside, { recursive: true });
   await mkdir(join(root, "other"));
   await writeFile(join(root, "other", "notes.txt"), "secret");
@@ -87,6 +99,7 @@ test("deleting a chat that moved to a worktree removes the copies in both folder
   for (const folder of [workspace, worktree]) {
     await copyOutsideAttachments({ workspace: folder, sessionId: session.id, attachments: [source("notes.txt")] });
   }
+  await assert.rejects(createSession({ id: session.id, workspace, penguinHome: home, model: "codex" }), /already exists/);
   await deleteSession({ id: session.id, penguinHome: home });
   for (const folder of [workspace, worktree]) assert.deepEqual(await readdir(join(folder, ".penguin/attachments")), [".gitignore"]);
 });

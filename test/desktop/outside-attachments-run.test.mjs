@@ -36,6 +36,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     appendFileSync(log, JSON.stringify(params.input) + "\\n");
     emit({ id, result: { turn: { id: "turn-1" } } });
     emit({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
+    if (params.input[0].text.startsWith("Wait")) continue;
     emit({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: "answer", delta: "Done." } });
     emit({ method: "turn/completed", params: { threadId, turn: { id: "turn-1", status: "completed" } } });
   } else if (id !== undefined) emit({ id, result: {} });
@@ -124,7 +125,7 @@ test("an external runtime gets copies of a pasted image, an HTML file and a ZIP 
 
   // The next turn keeps what the agent did to its copy, and does not send the earlier picture again.
   await writeFile(join(workspace, first.paths[0]), "<h1>Agent</h1>");
-  await run({ prompt: "And now?", session });
+  await run({ prompt: "And now?", session, permissionPreset: "read-only" });
   const second = await lastTurn();
   assert.deepEqual(second.paths, first.paths);
   assert.deepEqual(second.images, []);
@@ -147,6 +148,28 @@ test("an external runtime gets copies of a pasted image, an HTML file and a ZIP 
   assert.equal(await missing(join(outside, "index.html")), false);
 });
 
+test("an image from a stopped turn is sent again with the next message", { timeout: 60_000 }, async (t) => {
+  const { outside, request, run, lastTurn } = await setup(t);
+  await writeFile(join(outside, "screen.png"), PNG);
+  const image = `data:image/png;base64,${PNG.toString("base64")}`;
+  const response = await request("/api/run", { projectId: "fixture", runtime: "codex", prompt: "Wait", permissionPreset: "workspace-write",
+    attachments: [{ path: join(outside, "screen.png") }] });
+  let text = "";
+  let session;
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    text += chunk;
+    const events = text.split("\n").slice(0, -1).filter(Boolean).map((line) => JSON.parse(line));
+    if (session || !events.some(({ type }) => type === "session")) continue;
+    session = events.find(({ type }) => type === "session").data;
+    const { id } = events.find(({ type }) => type === "started").data;
+    assert.equal((await request("/api/stop", { id })).status, 200);
+  }
+  await run({ prompt: "Now look", session });
+  assert.deepEqual((await lastTurn()).images, [image]);
+  await run({ prompt: "And again", session });
+  assert.deepEqual((await lastTurn()).images, []);
+});
+
 test("protected files, links, folders and huge files from outside the project are refused by name", { timeout: 60_000 }, async (t) => {
   const { workspace, outside, refuse, run, lastTurn } = await setup(t);
   await writeFile(join(outside, ".env"), "TOKEN=fixture");
@@ -163,11 +186,15 @@ test("protected files, links, folders and huge files from outside the project ar
     "“movie.mp4” is larger than 1 GB. Move it into the project folder to use it here.");
   assert.equal(await missing(join(workspace, ".penguin")), true);
 
+  // Read Only chats get their copy too: Code Penguin makes it, not the agent.
+  await rm(join(outside, "linked.txt"));
+  await run({ prompt: "Look", permissionPreset: "read-only", attachments: [{ path: join(outside, "notes.txt") }] });
+  assert.equal(await readFile(join(workspace, (await lastTurn()).paths[0]), "utf8"), "notes");
+
   // Folders inside the project work as before.
   await mkdir(join(workspace, "docs"));
   await run({ prompt: "Look", attachments: [{ path: join(workspace, "docs") }] });
   assert.deepEqual((await lastTurn()).paths, ["docs"]);
-  assert.equal(await missing(join(workspace, ".penguin")), true);
 });
 
 test("copies never follow a link, and a chat that did not start leaves none behind", { timeout: 60_000 }, async (t) => {

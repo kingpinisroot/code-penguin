@@ -103,10 +103,13 @@ per message). Every file type is accepted. The renderer never sends file bytes w
   including the agent's changes, until the original's size or modification time
   changes. An original that is gone is left out. Protected files, files with
   several hard links, folders from outside the workspace and files over 1 GiB
-  are refused by name. Deleting the chat deletes its copies. In a worktree they
-  count as ignored files, so removing the worktree asks first. External
-  runtimes get a message's images inline only with that message, because their
-  thread keeps them.
+  are refused by name. Like other files of the workspace, the copies are
+  readable for every chat that works in it. Deleting the chat deletes its
+  copies. In a worktree they count as ignored files, so removing the worktree
+  asks first. External runtimes get a message's images inline only with that
+  message, because their thread keeps them. After a turn that did not complete,
+  they are sent again. A handoff to another runtime shares text only, so attach
+  an image again there.
 - **Cleanup.** `POST /api/attachments/pasted-image/discard` with `{ path }`
   deletes an unsent pasted image. It acts only on stored files in that
   directory. A run that accepts an image, or a conversation that saves it,

@@ -298,6 +298,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
   const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
   const id = options.id ?? newSessionId();
   validateSessionId(id);
+  if (options.id && await fsPromises.access(sessionFilePath(home, id)).then(() => true, () => false)) throw new Error(`Session already exists: ${id}`);
   const createdAt = nowIso();
   const metaEvent: SessionEvent = {
     type: "meta",

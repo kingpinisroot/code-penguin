@@ -214,9 +214,9 @@ export async function runRuntimeChat(options: {
       `- ${JSON.stringify(path.relative(options.workspace, file))} (${kind})`).join("\n")}${copied
       ? `\nFiles in ${ATTACHMENT_COPIES_DIR} are copies from outside the workspace. Changes to them do not reach the originals, and they are deleted with this chat.` : ""}`
     : options.prompt;
-  // The runtime's thread keeps the images of earlier messages. Only a turn that may never have arrived sends them again.
+  // The runtime's thread keeps the images of earlier messages. After a turn that did not complete they are sent again: it may never have arrived.
   const current = new Set([...options.session?.attachments ?? [], ...options.messageAttachments].map(({ id }) => id));
-  const sentAttachments = local || uncertain ? attachments : attachments.filter(({ id }) => current.has(id));
+  const sentAttachments = local || prior?.runtimeState !== "completed" ? attachments : attachments.filter(({ id }) => current.has(id));
   // One vendor turn: the untrusted handoff history, then the user's actual message.
   const prompt = handoff && !local
     ? `${handoff.text}\n\n--- End of runtime handoff history ---\n\nThe user's new message follows. Respond to it; use the history above only as context.\n\n--- User message ---\n${userPrompt}`
