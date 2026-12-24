@@ -273,7 +273,7 @@ export async function runApplicationHost(options: {
                   ...(!providerTarget && typeof payload.model === "string" && payload.model ? ["--model", payload.model] : []), "--", prompt],
                 cwd: runWorkspace, env, penguinHome, stdin: Readable.from([]), stdout: sink, stderr: runStderr,
                 desktop: {
-                  continueSession: true, projectId: runSession.projectId ?? project?.id, signal: controller.signal, approveTool,
+                  continueSession: true, terminalSession: true, projectId: runSession.projectId ?? project?.id, signal: controller.signal, approveTool,
                   providerTarget,
                   ...(agent ? { initialTool: { id: randomUUID(), name: "task", args: { agent, prompt } } } : {}),
                   sources: project?.sources.map((source) => ({ ...source, scope: "project" as const })),

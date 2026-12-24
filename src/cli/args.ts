@@ -153,6 +153,8 @@ export interface MainOptions {
     onMcpConnection?: (name: string, status: "connected" | "unavailable" | "blocked") => void;
     onMcpResources?: (name: string, result: { resources: Array<Omit<McpResource, "uri">>; truncated: boolean }) => void;
     continueSession?: boolean;
+    /** The terminal UI shares desktop callbacks but follows terminal access settings. */
+    terminalSession?: boolean;
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
     /** Context window saved or discovered for the chosen model, in tokens. */

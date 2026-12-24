@@ -19,7 +19,7 @@ import { DEFAULT_SUBAGENTS } from "../subagents/index.js";
 import { expandSkillArguments } from "../plugins/markdown.js";
 import type { ChangeArtifact } from "../core/changes.js";
 import { boolFlag, expandHome, jsonLine, line, maxTokensFlag, parseIntegerFlag, stringFlag, type Ctx } from "./args.js";
-import { askLine, buildSecurity, connectConfiguredMcp, makeApprover, makeUi, prepareProvider, readConfig, runtimePlugins, trustsProject } from "./runtime.js";
+import { askLine, buildSecurity, connectConfiguredMcp, makeApprover, makeUi, prepareProvider, providerSpec, readConfig, runtimePlugins, sandboxMode, trustsProject } from "./runtime.js";
 import { boundedChanges, resolveSession, sessionEventFor } from "./sessions.js";
 import { desktopToolCommand } from "./desktop-tool.js";
 
@@ -152,17 +152,8 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
   if (ctx.desktop?.tool || ctx.desktop?.listTools) {
     return desktopToolCommand(ctx, config);
   }
-  const prepared = await prepareProvider(ctx, config);
   const runtime = readRuntimeSettings(config.agent, config.projectContext);
   const plugins = await runtimePlugins(ctx);
-  const security = await buildSecurity(
-    ctx,
-    config,
-    options.planOnly ? "plan" : undefined,
-    plugins.hooks,
-    plugins.pluginRoots,
-  );
-
   let prompt = collectPrompt(ctx);
   const messageAttachments = ctx.desktop?.messageAttachments;
   const hasInput = () => Boolean(prompt || messageAttachments?.length || ctx.desktop?.continueSession);
@@ -182,8 +173,37 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
     process.on("SIGINT", onSigint);
     cleanup.push(() => process.off("SIGINT", onSigint));
   }
-  const sessionCtx = await resolveSession(ctx, prepared.model, prompt, cleanup);
+  // Validate a new run before creating its chat. For resume, wait for the
+  // lease and the saved settings before selecting a provider or sandbox.
+  const prepareRun = async () => ({
+    prepared: await prepareProvider(ctx, config),
+    security: await buildSecurity(ctx, config, options.planOnly ? "plan" : undefined, plugins.hooks, plugins.pluginRoots),
+  });
+  let setup: ReturnType<typeof prepareRun> | undefined;
+  const sessionCtx = await resolveSession(ctx, async () => {
+    setup = prepareRun();
+    return (await setup).prepared.model;
+  }, prompt, cleanup);
   const savedChat = chatSettings(sessionCtx.session?.events ?? []);
+  // A saved preset can narrow terminal access, never grant new permissions.
+  // The desktop has already resolved its own live selection for this turn.
+  if (!ctx.desktop || ctx.desktop.terminalSession) {
+    const preset = savedChat.permissionPreset;
+    const configured = sandboxMode(ctx, config);
+    if (preset === "read-only" || (preset === "workspace-write" && configured === "off")) {
+      ctx = { ...ctx, flags: { ...ctx.flags, sandbox: preset } };
+      if (!ctx.desktop && configured !== preset) line(ctx.stderr, `Using the chat's ${preset} sandbox.`);
+    }
+    const saved = savedChat.model;
+    if (!ctx.desktop && saved && !["provider", "base-url", "profile"].some(name => stringFlag(ctx.flags, name))) {
+      // A connection ID belongs to the desktop credential store. Never send its chat to another endpoint silently.
+      if (saved.connection || saved.provider !== providerSpec(ctx, config).provider) {
+        throw new Error("This chat uses another provider connection. Resume it in the desktop app or explicitly select a terminal provider with --provider.");
+      }
+      if (!stringFlag(ctx.flags, "model")) ctx = { ...ctx, flags: { ...ctx.flags, model: saved.model } };
+    }
+  }
+  const { prepared, security } = await (setup ?? prepareRun());
   if (sessionCtx.session) {
     await ctx.desktop?.onSession?.(sessionCtx.session.id);
     const reasoning = ctx.desktop?.reasoning;

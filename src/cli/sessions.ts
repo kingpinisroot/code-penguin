@@ -123,7 +123,7 @@ async function holdSession(ctx: Ctx, id: string, retry: string): Promise<() => P
  */
 export async function resolveSession(
   ctx: Ctx,
-  providerModel: string,
+  providerModel: () => Promise<string>,
   prompt: string,
   cleanup: Array<() => unknown>,
 ): Promise<SessionContext> {
@@ -156,7 +156,7 @@ export async function resolveSession(
   const session = await createSession({
     id: newId,
     workspace: ctx.workspace,
-    model: providerModel,
+    model: await providerModel(),
     penguinHome: ctx.penguinHome,
     title: (prompt || ctx.desktop?.messageAttachments?.[0]?.name || "Code Penguin session").slice(0, 80),
     projectId: ctx.desktop?.projectId,

@@ -323,3 +323,41 @@ test("mcp list is readable with no configured servers", async (t) => {
   assert.equal(listed.code, 0, listed.stderr);
   assert.deepEqual(JSON.parse(listed.stdout), []);
 });
+
+test("terminal resume intersects saved access with the terminal sandbox", async t => {
+  const root = await workspace(t, true);
+  const { createSession, appendSessionEvent } = await import("../../src/sessions/store.ts");
+  for (const [preset, sandbox, writes] of [
+    ["read-only", "off", false], ["workspace-write", "read-only", false],
+    ["full-access", "read-only", false], ["full-access", "off", true],
+  ]) {
+    const session = await createSession({ workspace: root, model: "fixture" });
+    await appendSessionEvent(session, { type: "meta", chatSettings: { permissionPreset: preset } });
+    const target = preset + "-" + sandbox + ".txt";
+    const result = await invoke(["run", "--cwd", root, "--session", session.id, "--provider", "openai-compatible",
+      "--sandbox", sandbox, "--yes", "--json", 'write to "' + target + '" with test']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(existsSync(join(root, target)), writes, target);
+    if (preset === "read-only") assert.match(result.stderr, /chat's read-only/);
+  }
+});
+
+test("terminal resume uses the saved model only on a matching connection and honors an explicit selection", async t => {
+  const root = await workspace(t, true);
+  const { createSession, appendSessionEvent } = await import("../../src/sessions/store.ts");
+  const session = await createSession({ workspace: root, model: "fixture" });
+  await writeFile(join(root, "home", "penguin.json"), JSON.stringify({
+    version: 1, model: { provider: "openai-compatible", name: "default-model", baseUrl: process.env.PENGUIN_OPENAI_BASE_URL },
+  }));
+  const model = { provider: "openai-compatible", model: "saved-model" };
+  await appendSessionEvent(session, { type: "meta", chatSettings: { model } });
+  const resume = (...args) => invoke(["run", "--cwd", root, "--session", session.id, "--json", ...args, "hello"]);
+  const saved = await resume();
+  assert.equal(saved.code, 0, saved.stderr);
+  assert.equal(JSON.parse(saved.stdout).model, "saved-model");
+  assert.equal(JSON.parse((await resume("--model", "manual")).stdout).model, "manual");
+  await appendSessionEvent(session, { type: "meta", chatSettings: { model: { ...model, connection: "desktop" } } });
+  const mismatch = await resume();
+  assert.notEqual(mismatch.code, 0);
+  assert.match(mismatch.stderr, /another provider connection/);
+});

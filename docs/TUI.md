@@ -57,3 +57,13 @@ Alpine/musl needs a separately built archive with OpenTUI’s musl native packag
 An environment-backed connection uses the existing Code Penguin config and stores only the variable name. Set it before launching the TUI. A pasted key stays in the backend process and is cleared on exit. Electron-only credentials stored in its keyring are available from Desktop. Use a configured environment variable or enter a temporary key when connecting from the TUI. Manual model entry supports endpoints without discovery, and the next run checks that the endpoint accepts the model.
 
 The chat uses OpenTUI’s Markdown renderable for Markdown and Tree-sitter highlighting for fenced code. Resizing is handled by OpenTUI’s renderer and React resize hook.
+
+## Resuming a desktop chat
+
+The terminal UI and CLI respect a saved Read Only or Workspace Write sandbox
+when resuming a chat. A stricter terminal sandbox still applies. Full Access
+leaves terminal settings unchanged, including permission rules.
+
+The CLI reuses a saved model on the configured provider unless you select a
+model explicitly. For a different provider or a desktop connection, resume in
+the app or select a terminal provider with `--provider`.
