@@ -114,11 +114,11 @@ export function readGitExecution(directory: string): GitExecution {
 }
 
 /** A repository folder: a .git folder, a bare or separate repository, or a linked worktree's admin folder. */
-export function isGitFolder(relative: string, names: string[]) {
-  if (!names.includes("HEAD")) return false;
-  if (names.includes("commondir") && names.includes("gitdir")) return true;
-  return names.includes("objects") && names.includes("refs") &&
-    (names.includes("config") || relative.split(path.sep).includes(".git"));
+export function isGitFolder(relative: string, names: string[] | ((name: string) => boolean)) {
+  const has = typeof names === "function" ? names : (name: string) => names.includes(name);
+  if (!has("HEAD")) return false;
+  if (has("commondir") && has("gitdir")) return true;
+  return has("objects") && has("refs") && (has("config") || relative.split(path.sep).includes(".git"));
 }
 
 /**
@@ -160,7 +160,12 @@ const exists = (target: string) => {
  */
 function isRepositoryFolder(folder: string, adding: string | undefined): boolean {
   const has = (name: string) => name === adding || exists(path.join(folder, name));
-  return has("HEAD") && (has("commondir") || has("objects") && has("refs"));
+  if (isGitFolder(folder, has)) return true;
+  // A partial layout can be a fixture. Allow ordinary files, but never let a write complete the
+  // repository or plant executable metadata in a configless bare repository.
+  if (!has("HEAD") || !(has("commondir") || has("objects") && has("refs"))) return false;
+  return !adding || ["HEAD", "objects", "refs", "commondir", "gitdir", "config", "config.worktree", "hooks", "info"].includes(adding) ||
+    gitExecution(folder).hooks?.top === folder;
 }
 
 /** The real path, or the path itself when it does not exist. */

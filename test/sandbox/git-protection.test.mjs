@@ -358,3 +358,19 @@ test("pre-existing hard links cannot bypass Git config or hook mounts", async (t
     await rm(alias);
   }
 });
+
+test("partial Git fixtures allow ordinary files without permitting metadata creation", async (t) => {
+  const context = await setup(t);
+  const fixture = join(context.workspace, "fixtures");
+  await mkdir(join(fixture, "objects"), { recursive: true });
+  await mkdir(join(fixture, "refs"));
+  await writeFile(join(fixture, "HEAD"), "fixture");
+  assert.doesNotThrow(() => context.sandbox.validateWritePath(join(fixture, "readme.txt")));
+  assert.equal((await run(context, "echo ok > fixtures/readme.txt")).exitCode, 0);
+  host(context.workspace, "init", "--bare", "-q", "configless");
+  await rm(join(context.workspace, "configless", "config"));
+  assert.throws(() => context.sandbox.validateWritePath(join(context.workspace, "configless", "readme.txt")), PROTECTED);
+  for (const file of ["config", "hooks/pre-commit", "HEAD"]) {
+    assert.throws(() => context.sandbox.validateWritePath(join(fixture, file)), PROTECTED);
+  }
+});
