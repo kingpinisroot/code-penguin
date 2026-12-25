@@ -252,6 +252,61 @@ test("a folder's AGENTS.md joins the system prompt once the run touches a file t
   assert.match(requests[1].messages[0].content, /--- lib\/AGENTS\.md ---\nLib rule: keep functions pure\./);
 });
 
+test("a chat's next run starts with the folder instructions of its earlier runs, and only where project files may be read", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(join(ws.dir, "lib"));
+  await writeFile(join(ws.dir, "lib", "AGENTS.md"), "Lib rule: keep functions pure.", "utf8");
+  await writeFile(join(ws.dir, "lib", "math.ts"), "export const one = 1;\n", "utf8");
+  const run = async (steps, options = {}) => {
+    const requests = [];
+    const result = await runAgentLoop({ prompt: "next", workspace: ws.dir, permissionMode: "bypass",
+      sandboxManager: new SandboxManager("off", [], ws.dir), provider: providerFrom(steps, requests), ...options });
+    return { result, systems: requests.map(({ messages }) => messages[0].content) };
+  };
+  const first = await run([
+    () => ({ content: "", finishReason: "tool_calls", toolCalls: [{ id: "r1", name: "readFile", args: { path: "lib/math.ts" } }] }),
+    final("done"),
+  ], { prompt: "read math" });
+  assert.deepEqual(first.result.activePaths, ["lib/math.ts"]);
+  const history = first.result.messages.slice(1);
+  const { activePaths } = first.result;
+  const second = await run([final("done")], { history, activePaths });
+  assert.match(second.systems[0], /Lib rule/);
+  const third = await run([final("done")], { history: [...history, ...second.result.messages.slice(-2)], activePaths: second.result.activePaths });
+  assert.equal(third.systems[0], second.systems[0], "the start of the request stays the same");
+
+  const untrusted = await run([final("done")], { history, activePaths, projectContext: { instructions: "", loadInstructionFiles: false } });
+  assert.doesNotMatch(untrusted.systems[0], /Lib rule/);
+  const denied = await run([final("done")], { history, activePaths, sandboxManager: new SandboxManager("off", [join(ws.dir, "lib")], ws.dir) });
+  assert.doesNotMatch(denied.systems[0], /Lib rule/);
+});
+
+test("folder instructions that did not fit return once the run works there again", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const { mkdir } = await import("node:fs/promises");
+  const activePaths = [];
+  for (let index = 0; index < 17; index++) {
+    await mkdir(join(ws.dir, `m${index}`));
+    await writeFile(join(ws.dir, `m${index}`, "AGENTS.md"), `Rule of folder ${index}.`, "utf8");
+    await writeFile(join(ws.dir, `m${index}`, "a.ts"), "export {};\n", "utf8");
+    activePaths.push(`m${index}/a.ts`);
+  }
+  const requests = [];
+  await runAgentLoop({
+    prompt: "read", workspace: ws.dir, activePaths, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
+    provider: providerFrom([
+      () => ({ content: "", finishReason: "tool_calls", toolCalls: [{ id: "r1", name: "readFile", args: { path: "m0/a.ts" } }] }),
+      final("done"),
+    ], requests),
+  });
+  assert.doesNotMatch(requests[0].messages[0].content, /Rule of folder 0\./);
+  assert.match(requests[1].messages[0].content, /Rule of folder 0\./);
+  assert.doesNotMatch(requests[1].messages[0].content, /Rule of folder 1\./, "the oldest folder makes room");
+});
+
 test("a pause while helpers still work ends the run paused", async (t) => {
   const ws = await workspace();
   t.after(ws.cleanup);

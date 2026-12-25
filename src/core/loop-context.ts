@@ -39,6 +39,7 @@ export async function createLoopContext(opts: AgentLoopOptions, history: ChatMes
   const loadRuleSet = () => opts.rules === false ? Promise.resolve([] as InstructionRule[])
     : loadRules({ workspace, penguinHome: opts.penguinHome, readProject, isPathDenied: isDenied }).catch(() => [] as InstructionRule[]);
   let rules = await loadRuleSet();
+  // Oldest first: when a limit is reached, the instructions of the newest paths stay.
   const activePaths = new Set<string>();
   for (const file of [...(opts.activePaths ?? []), ...(opts.attachments ?? []).map((source) => source.path)]) {
     const relative = workspaceRelative(workspace, file);
@@ -142,14 +143,21 @@ export async function createLoopContext(opts: AgentLoopOptions, history: ChatMes
     return [...Object.keys(files.project).map((name) => `project:${name}`), ...Object.keys(files.user).map((name) => `user:${name}`),
       ...activeRules().map((id) => `rule:${id}`), ...(opts.skills?.length ? ["skills"] : []), ...(repoMapText ? ["repo-map"] : [])];
   };
-  /** Note the paths a built-in tool worked on. Their folders' instruction files and matching rules join the system prompt. */
+  /**
+   * Note the paths a built-in tool worked on. Their folders' instruction files and matching rules join the system prompt and
+   * stay: taking them out again would change the start of every later request, which providers then cannot reuse.
+   */
   const activatePaths = async (tool: string, args: Record<string, unknown>) => {
     const touched = touchedPaths(tool, args, workspace);
     if (CHANGE_TOOLS.has(tool) && touched.length) repoMapCache.invalidate(workspace, touched);
-    let grew = false;
-    for (const file of touched) if (!activePaths.has(file)) { activePaths.add(file); grew = true; }
-    if (!grew) return;
-    const folders = touched.map(folderOf).filter((folder) => !instructionFolders.has(folder));
+    // Known paths matter again only while something was left out: it returns when its files are touched.
+    let changed = touched.length > 0 && (files.omitted || selectedRules.omitted.length > 0);
+    for (const file of touched) {
+      if (!activePaths.delete(file)) changed = true;
+      activePaths.add(file);
+    }
+    if (!changed) return;
+    const folders = touched.map(folderOf).filter((folder) => files.omitted || !instructionFolders.has(folder));
     if (folders.length && readProject) {
       for (const folder of folders) instructionFolders.add(folder);
       files = await loadFiles();
@@ -168,6 +176,7 @@ export async function createLoopContext(opts: AgentLoopOptions, history: ChatMes
     get tools() { return tools; },
     get toolSpecs() { return toolSpecs; },
     get rules() { return rules; },
+    activePaths: () => [...activePaths],
     addHookContext, refreshTools, activeRules, injectedInstructions, reloadInvariants, activatePaths,
   };
 }

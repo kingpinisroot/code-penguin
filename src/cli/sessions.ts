@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { claimSessionRun } from "../application/sessionRunLease.js";
+import { historyPaths } from "../context/rules.js";
 import type { PriorCompaction } from "../core/loop.js";
 import { compactedMessages } from "../sessions/threads.js";
 import type { ChatMessage } from "../llm/provider.js";
@@ -102,6 +103,8 @@ export function sessionHistory(messages: ReadonlyArray<{
 export interface SessionContext {
   session: Session | undefined;
   history: ChatMessage[];
+  /** Workspace paths the chat worked on so far, oldest first, including those before a compaction boundary. */
+  activePaths: string[];
   /** An idle/manual compaction boundary applied to `history`. */
   priorCompaction?: PriorCompaction;
 }
@@ -134,7 +137,7 @@ export async function resolveSession(
   prompt: string,
   cleanup: Array<() => unknown>,
 ): Promise<SessionContext> {
-  if (boolFlag(ctx.flags, "no-session")) return { session: undefined, history: [] };
+  if (boolFlag(ctx.flags, "no-session")) return { session: undefined, history: [], activePaths: [] };
 
   let id = stringFlag(ctx.flags, "session") ?? stringFlag(ctx.flags, "resume");
   if (boolFlag(ctx.flags, "continue") && !id) id = await latestSession(ctx);
@@ -152,9 +155,11 @@ export async function resolveSession(
     }
     const compacted = compactedMessages(messagesFromEvents, session.events, runtimeLink(session.events)?.startEventIndex ?? 0,
       ctx.desktop?.regenerateAt);
+    const history = sessionHistory(runtimeMessages(session.events, ctx.desktop?.regenerateAt));
+    const activePaths = historyPaths(history, ctx.workspace);
     return compacted.prior
-      ? { session, history: sessionHistory(compacted.messages), priorCompaction: compacted.prior }
-      : { session, history: sessionHistory(runtimeMessages(session.events, ctx.desktop?.regenerateAt)) };
+      ? { session, history: sessionHistory(compacted.messages), activePaths, priorCompaction: compacted.prior }
+      : { session, history, activePaths };
   }
 
   // Held before it exists, so no other process can find the new chat unheld.
@@ -168,7 +173,7 @@ export async function resolveSession(
     title: (prompt || ctx.desktop?.messageAttachments?.[0]?.name || "Code Penguin session").slice(0, 80),
     projectId: ctx.desktop?.projectId,
   });
-  return { session, history: [] };
+  return { session, history: [], activePaths: [] };
 }
 
 /**
