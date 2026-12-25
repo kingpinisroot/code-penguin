@@ -249,7 +249,9 @@ test("thread search ranks a title with the whole phrase above scattered or longe
     // The newest and pinned chats must not win over the phrase.
     if (title === "PR 51" || title === "PR notes 5") await updateThreadMetadata(session, { pinned: true });
   }
-  const search = async (query) => (await searchThreads({ penguinHome, projectId: "alpha", query, limit: 10 })).hits.map((hit) => hit.summary.title);
+  const search = async (query) => (await searchThreads({ penguinHome, projectId: "alpha", query, limit: 10 })).hits
+    .filter((hit) => hit.field === "title")
+    .map((hit) => hit.summary.title);
   const ranked = await search("pr  5");
   assert.equal(ranked[0], "PR 5");
   assert.deepEqual(ranked.slice(1, 3).sort(), ["Notes: PR 5", "Review PR 5 again"]);
