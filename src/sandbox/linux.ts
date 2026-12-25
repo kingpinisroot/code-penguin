@@ -11,7 +11,7 @@ import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, Sandb
 import { SandboxFailure } from "./contract.js";
 import { nativeFs as fs } from "./native-fs.js";
 import { isInside as inside } from "../util/pathContainment.js";
-import { gitExecution, hookScriptsFolder } from "./git-execution.js";
+import { gitExecution, hookScriptsFolder, isGitFolder } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -230,6 +230,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   await bindRoot(workspace, VISIBLE_WORKSPACE, workspaceInfo, options.mode === "workspace-write");
 
   let entries = 0;
+  const checkouts = new Set([workspace]);
   const gitFolders: Array<{ relative: string; names: string[] }> = [];
   const writableGit = options.mode === "workspace-write";
   const hardlinks = new Map<string, { links: number; paths: string[] }>();
@@ -292,6 +293,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
           }
           // A .git file names the real Git folder; it stays as it is.
           if (writableGit && name === ".git" && info.isFile() && !denied) {
+            checkouts.add(path.join(workspace, directory));
             await bindRoot(path.join(workspace, relative), path.join(VISIBLE_WORKSPACE, relative), info);
             continue;
           }
@@ -338,7 +340,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     for (const [relative, directory] of [...masked]) if (inside(source, path.join(workspace, relative))) mask(relative, directory);
   };
   if (protectedGit.length || writableGit) {
-    await protectGitMetadata(workspace, protectedGit, options.mode === "workspace-write", bindProtected, args, data, handles, options.signal);
+    await protectGitMetadata(workspace, checkouts, protectedGit, options.mode === "workspace-write", bindProtected, args, data, handles, options.signal);
   }
   const currentWorkspace = await fs.lstat(workspace, { bigint: true });
   if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
@@ -377,14 +379,6 @@ type BindRoot = (source: string, destination: string, expected: BigIntStats, wri
 /** Git folders the sandbox protects; a project with more cannot run shell commands. */
 const MAX_GIT_FOLDERS = 128;
 const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
-
-/** A repository folder: a .git folder, a bare or separate repository, or a linked worktree's admin folder. */
-function isGitFolder(relative: string, names: string[]) {
-  if (!names.includes("HEAD")) return false;
-  if (names.includes("commondir") && names.includes("gitdir")) return true;
-  return names.includes("objects") && names.includes("refs") &&
-    (names.includes("config") || relative.split("/").includes(".git"));
-}
 
 /** Config text read without following links; undefined when the file does not exist. */
 async function readGitConfig(file: string, relative: string): Promise<Buffer | undefined> {
@@ -494,10 +488,10 @@ async function refuseGitLinks(folder: string, label: string) {
   }
 }
 
-async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitFolder>, writable: boolean,
+async function protectGitMetadata(workspace: string, checkouts: Set<string>, folders: ReadonlyArray<GitFolder>, writable: boolean,
   bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
   const contents: Array<[string, string]> = [];
-  const covered = folders.map(({ host }) => host);
+  const covered: string[] = [];
   const visibleOf = (host: string) => inside(workspace, host) ? path.join(VISIBLE_WORKSPACE, path.relative(workspace, host)) : host;
   const protect = async (host: string, directory: boolean) => {
     const info = await fs.lstat(host, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
@@ -559,6 +553,7 @@ async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitF
       contents.push([serializeConfig(entries), visibleOf(path.join(folder, name))]);
     }
     if (common) {
+      covered.push(path.join(folder, "hooks"), path.join(folder, "info"));
       await protect(path.join(folder, "hooks"), true);
       // info/attributes can switch on filters from the host configuration, so the whole folder is read-only.
       await protect(path.join(folder, "info"), true);
@@ -570,8 +565,12 @@ async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitF
   if (writable) {
     // What the host's Git uses beyond these config files: a hooks folder from the user's own configuration, one of a
     // repository that contains the project, and included configuration files.
-    const { hooks, sharedHooksPath, includes } = gitExecution(workspace);
-    const more = [...(hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
+    for (const { top, host } of folders) checkouts.add(top ?? host);
+    if (checkouts.size > 2 * MAX_GIT_FOLDERS + 1) throw new Error("Too many Git checkouts to protect.");
+    const executions = [...checkouts].map(gitExecution);
+    const includes = executions.flatMap((entry) => entry.includes);
+    const { sharedHooksPath } = gitExecution(workspace);
+    const more = [...executions.flatMap(({ hooks }) => hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
       ...(sharedHooksPath ? folders.flatMap(({ top }) => top ? [hookScriptsFolder(path.resolve(top, sharedHooksPath), top)] : []) : [])];
     for (const folder of more) {
       // The project itself lies in a hooks folder: nothing in it may change. The mounts inside it stay.

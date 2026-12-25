@@ -302,3 +302,33 @@ test("a project file the Git configuration includes is protected like the config
   assert.notEqual(edit.exitCode, 0);
   assert.equal(await readFile(join(workspace, "team.gitconfig"), "utf8"), "[pull]\n\trebase = true\n");
 });
+
+test("nested repositories and submodules protect included config and its hooks in shell and Codex", async (t) => {
+  const context = await setup(t);
+  const { workspace } = context;
+  for (const name of ["nested", "module"]) {
+    const repo = join(workspace, name);
+    host(workspace, "init", "-q", name);
+    if (name === "module") {
+      host(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base", "--allow-empty");
+      host(workspace, "submodule", "add", "-q", "./module", "module");
+      host(workspace, "submodule", "absorbgitdirs", "module");
+    }
+    host(repo, "config", "include.path", join(repo, "team.gitconfig"));
+    await writeFile(join(repo, "team.gitconfig"), "[core]\n\thooksPath = scripts\n");
+    await mkdir(join(repo, "scripts"));
+  }
+  host(join(workspace, "nested"), "config", "--add", "include.path", "extra.config");
+  const extra = join(workspace, "nested", ".git", "extra.config");
+  await writeFile(extra, "[pull]\n\trebase = true\n");
+  const paths = gitExecutionPaths(workspace);
+  assert.ok(paths.includes(extra));
+  assert.notEqual((await run(context, "echo marker >> nested/.git/extra.config")).exitCode, 0);
+  for (const name of ["nested", "module"]) {
+    for (const file of ["team.gitconfig", "scripts/pre-commit"]) {
+      const result = await run(context, `echo marker >> ${name}/${file}`);
+      assert.notEqual(result.exitCode, 0, `${name}/${file}`);
+      assert.ok(paths.includes(join(workspace, name, file.split("/")[0])), file);
+    }
+  }
+});

@@ -113,16 +113,41 @@ export function readGitExecution(directory: string): GitExecution {
   return { ...(hooks ? { hooks } : {}), ...(sharedHooksPath ? { sharedHooksPath } : {}), includes };
 }
 
+/** A repository folder: a .git folder, a bare or separate repository, or a linked worktree's admin folder. */
+export function isGitFolder(relative: string, names: string[]) {
+  if (!names.includes("HEAD")) return false;
+  if (names.includes("commondir") && names.includes("gitdir")) return true;
+  return names.includes("objects") && names.includes("refs") &&
+    (names.includes("config") || relative.split(path.sep).includes(".git"));
+}
+
 /**
  * Places inside `workspace` that Git takes hooks or configuration from, besides its own metadata folders: for a runtime
  * whose sandbox protects .git itself but does not read `core.hooksPath` or includes.
  */
 export function gitExecutionPaths(workspace: string): string[] {
   const root = realOf(workspace);
-  const { hooks, includes } = gitExecution(root);
-  const paths = [...(hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []), ...includes.filter(exists)].map(realOf);
+  // A .git file identifies the checkout of a submodule or separate Git directory. Query both the
+  // checkout and the metadata folder so Git can resolve worktree-relative paths in their own context.
+  const repositories = new Set([root]);
+  const pending = [root];
+  while (pending.length) {
+    const folder = pending.pop()!;
+    const entries = nativeFsSync.readdirSync(folder, { withFileTypes: true });
+    const names = entries.map(({ name }) => name);
+    if (names.includes(".git")) repositories.add(folder);
+    if (isGitFolder(path.relative(root, folder), names)) {
+      repositories.add(path.basename(folder) === ".git" ? path.dirname(folder) : folder);
+    }
+    for (const entry of entries) if (entry.isDirectory()) pending.push(path.join(folder, entry.name));
+  }
+  if (repositories.size > 257) throw new Error("Too many Git checkouts to protect.");
+  const paths = [...repositories].flatMap((repository) => {
+    const { hooks, includes } = gitExecution(repository);
+    return [...(hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []), ...includes.filter(exists)];
+  }).map(realOf);
   return [...new Set(paths)].filter((file) => file !== root && isInside(root, file) &&
-    !path.relative(root, file).split(path.sep).includes(".git"));
+    path.relative(root, file).split(path.sep)[0] !== ".git");
 }
 
 const exists = (target: string) => {
