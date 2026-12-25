@@ -121,6 +121,8 @@ export function isGitFolder(relative: string, names: string[] | ((name: string) 
   return has("objects") && has("refs") && (has("config") || relative.split(path.sep).includes(".git"));
 }
 
+const MAX_EXECUTION_SCAN_ENTRIES = 150_000;
+
 /**
  * Places inside `workspace` that Git takes hooks or configuration from, besides its own metadata folders: for a runtime
  * whose sandbox protects .git itself but does not read `core.hooksPath` or includes.
@@ -131,9 +133,19 @@ export function gitExecutionPaths(workspace: string): string[] {
   // checkout and the metadata folder so Git can resolve worktree-relative paths in their own context.
   const repositories = new Set([root]);
   const pending = [root];
+  let entriesScanned = 0;
   while (pending.length) {
     const folder = pending.pop()!;
-    const entries = nativeFsSync.readdirSync(folder, { withFileTypes: true });
+    let entries;
+    try {
+      entries = nativeFsSync.readdirSync(folder, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (folder !== root && (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM")) continue;
+      throw error;
+    }
+    entriesScanned += entries.length;
+    if (entriesScanned > MAX_EXECUTION_SCAN_ENTRIES) throw new Error("Workspace exceeds the sandbox inspection limit.");
     const names = entries.map(({ name }) => name);
     if (names.includes(".git")) repositories.add(folder);
     if (isGitFolder(path.relative(root, folder), names)) {
@@ -144,9 +156,12 @@ export function gitExecutionPaths(workspace: string): string[] {
   if (repositories.size > 257) throw new Error("Too many Git checkouts to protect.");
   const paths = [...repositories].flatMap((repository) => {
     const { hooks, includes } = gitExecution(repository);
-    return [...(hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []), ...includes.filter(exists)];
-  }).map(realOf);
-  return [...new Set(paths)].filter((file) => file !== root && isInside(root, file) &&
+    const scripts = hooks ? realOf(hookScriptsFolder(hooks.path, hooks.top)) : undefined;
+    // When the workspace itself lies in a hooks folder (e.g. core.hooksPath = . or ..), protect the whole workspace.
+    const hookTarget = scripts ? (isInside(scripts, root) ? root : scripts) : undefined;
+    return [...(hookTarget ? [hookTarget] : []), ...includes.filter(exists).map(realOf)];
+  });
+  return [...new Set(paths)].filter((file) => isInside(root, file) &&
     path.relative(root, file).split(path.sep)[0] !== ".git");
 }
 

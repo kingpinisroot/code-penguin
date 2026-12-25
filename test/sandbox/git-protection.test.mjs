@@ -348,15 +348,79 @@ test("relative global hooks stay protected in bare and separate Git directories"
 
 test("pre-existing hard links cannot bypass Git config or hook mounts", async (t) => {
   const context = await setup(t);
-  const alias = join(context.workspace, "alias");
+  const { workspace } = context;
+  const alias = join(workspace, "alias");
+  // Ordinary hard-linked files inside the workspace remain usable.
+  await writeFile(join(workspace, "a.txt"), "plain\n");
+  await link(join(workspace, "a.txt"), join(workspace, "b.txt"));
+  assert.equal((await run(context, "cat b.txt")).exitCode, 0);
+  await rm(join(workspace, "a.txt"));
+  await rm(join(workspace, "b.txt"));
+
   for (const file of ["config", "hooks/pre-commit"]) {
-    const target = join(context.workspace, ".git", file);
+    const target = join(workspace, ".git", file);
     const original = await readFile(target);
     await link(target, alias);
     await assert.rejects(run(context, "echo marker >> alias"), /Git metadata .*multiple hard links/);
     assert.deepEqual(await readFile(target), original);
     await rm(alias);
   }
+
+  // Included config and custom core.hooksPath (top-level and nested), plus a .git pointer file.
+  await mkdir(join(workspace, ".husky", "_"), { recursive: true });
+  await writeFile(join(workspace, ".husky", "pre-commit"), "#!/bin/sh\ntrue\n");
+  host(workspace, "config", "core.hooksPath", ".husky/_");
+  host(workspace, "config", "include.path", "../team.gitconfig");
+  await writeFile(join(workspace, "team.gitconfig"), "[pull]\n\trebase = true\n");
+  host(workspace, "init", "-q", "nested");
+  const nested = join(workspace, "nested");
+  host(nested, "config", "include.path", "../nested.gitconfig");
+  await writeFile(join(nested, "nested.gitconfig"), "[core]\n\thooksPath = scripts\n");
+  await mkdir(join(nested, "scripts"), { recursive: true });
+  await writeFile(join(nested, "scripts", "pre-commit"), "#!/bin/sh\ntrue\n");
+  host(workspace, "init", "--separate-git-dir", join(workspace, "sep-git"), "-q", "sep");
+  clearGitExecutionCache();
+
+  for (const rel of [".husky/pre-commit", "team.gitconfig", "nested/scripts/pre-commit", "nested/nested.gitconfig", "sep/.git"]) {
+    const target = join(workspace, rel);
+    const original = await readFile(target);
+    await link(target, alias);
+    await assert.rejects(run(context, "echo marker >> alias"), /Git metadata .*multiple hard links/, rel);
+    assert.deepEqual(await readFile(target), original, rel);
+    await rm(alias);
+  }
+});
+
+test("gitExecutionPaths skips unreadable subdirectories and protects root hooks", async (t) => {
+  const context = await setup(t);
+  const { workspace } = context;
+  await mkdir(join(workspace, ".husky", "_"), { recursive: true });
+  host(workspace, "config", "core.hooksPath", ".husky/_");
+  host(workspace, "config", "include.path", "../team.gitconfig");
+  await writeFile(join(workspace, "team.gitconfig"), "[pull]\n\trebase = true\n");
+  const secret = join(workspace, "secret");
+  await mkdir(secret);
+  await chmod(secret, 0o000);
+  clearGitExecutionCache();
+
+  let paths;
+  try {
+    paths = gitExecutionPaths(workspace);
+  } finally {
+    await chmod(secret, 0o700);
+  }
+  assert.ok(paths.includes(join(workspace, ".husky")));
+  assert.ok(paths.includes(join(workspace, "team.gitconfig")));
+  assert.throws(() => gitExecutionPaths(join(workspace, "missing")));
+
+  // When the workspace itself lies inside core.hooksPath (e.g. "." or a subfolder under it), return the workspace root.
+  host(workspace, "config", "core.hooksPath", ".");
+  clearGitExecutionCache();
+  assert.ok(gitExecutionPaths(workspace).includes(workspace));
+
+  const sub = join(workspace, "sub");
+  await mkdir(sub);
+  assert.ok(gitExecutionPaths(sub).includes(sub));
 });
 
 test("partial Git fixtures allow ordinary files without permitting metadata creation", async (t) => {
