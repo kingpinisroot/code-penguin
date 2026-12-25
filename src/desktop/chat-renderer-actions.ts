@@ -11,8 +11,9 @@ interface VariantUndo { sessionId: string | undefined; eventIndex: number; varia
 
 export type MessageActions = ReturnType<typeof mountMessageActions>;
 
-/** Selecting another response replays the chat, and the replay renders these actions. So `renderMessages` is passed in. */
-export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anchorIndex: number) => void) {
+/** Selecting another response replays the chat, and the replay renders these actions. So the timeline functions are passed in. */
+export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anchorIndex: number) => void,
+  drawThrough: (eventIndex: number) => void) {
   const {
     $, el, button, icon, state, request, notice, modal, field, responseVariants, responseDiff, describeDisabled, syncControls,
     focusComposer, activeRuntime, runtimeInfo, renderModel, renderBranchOrigin, revertMessage, editMessage, runChat, runCommand,
@@ -96,7 +97,11 @@ export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anc
   }
 
   // ---- Response variants ----------------------------------------------------
-  const responseNode = (eventIndex?: number | string) => $("messages").querySelector<HTMLElement>(`[data-event-index="${eventIndex}"]`);
+  /** The node of a message. Draws the chat back to it if it is above the drawn turns. */
+  function responseNode(eventIndex?: number | string) {
+    drawThrough(Number(eventIndex));
+    return $("messages").querySelector<HTMLElement>(`[data-event-index="${eventIndex}"]`);
+  }
 
   let variantUndo: VariantUndo | null | undefined;
   function compareVariants(sessionId: string | undefined, item: VariantItem) {

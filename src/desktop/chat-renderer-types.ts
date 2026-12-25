@@ -22,6 +22,7 @@ import type {
   RuntimeId,
 } from "./renderer-types.js";
 import type { ActivityModel as ConversationActivity, CockpitLimit, CockpitView, RunOutcomeRecord } from "./run-cockpit-ui.js";
+import type { mountTurnRail } from "./turn-rail.js";
 
 // ---- Elements -------------------------------------------------------------
 
@@ -207,7 +208,7 @@ export interface Turn extends ChatTurn {
 export type TurnReview = Omit<TurnRecord, "section"> & Partial<Pick<TurnRecord, "section">>;
 
 /** A finished turn that a later render can keep as it is. */
-interface SealedTurn {
+export interface SealedTurn {
   turn: Turn;
   review: TurnReview;
   runtime: string;
@@ -219,6 +220,8 @@ interface SealedTurn {
 /** The shared view with what only the transcript keeps on it. */
 export interface ConversationView extends CockpitView {
   sealed?: SealedTurn[];
+  /** Event index of the first drawn message. 0 once the whole chat is drawn. */
+  from?: number;
 }
 
 export interface MessageBody { key: string; text: string; nodes: Element[] }
@@ -268,8 +271,7 @@ export interface ChatRendererDeps {
   codeOnly(tokens: ReturnType<typeof Marked.lexer>): boolean;
   displayText(value: unknown): string;
 
-  mountTurnRail(options: { el: ElFn; chat: HTMLElement; scroll: HTMLElement; inner: HTMLElement }):
-    { sync(): void; layout(): void };
+  mountTurnRail: typeof mountTurnRail;
   conversationTurns(root: HTMLElement, el: ElFn, heading: (model?: string, runtime?: string) => HTMLElement): ConversationTurns;
   retainedTurns(saved: readonly SealedTurn[] | undefined, root: HTMLElement, timeline: readonly TimelineItem[],
     models: ReadonlyMap<number, string>, runtime: string): SealedTurn[];
@@ -363,6 +365,7 @@ export interface ChatRendererDeps {
     activity: {
       openAgent(id?: string): boolean;
       sync(sessionId: string | undefined, activity: ConversationActivity): void;
+      earlier(turns: TurnRecord[]): void;
     };
     docs: {
       navigate(artifactId?: string, draftId?: string): unknown;

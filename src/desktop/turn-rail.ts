@@ -1,9 +1,17 @@
 // A minimap of the chat: one dash per question at the left edge, brighter for
 // the ones on screen. Pointing at a dash previews the turn, a click jumps there.
 // Very long chats show their latest questions, so a dash stays wide enough to hit.
+// Questions above the drawn turns have a dash too. A click draws the chat back to them.
 import type { ElFn } from "./renderer-types.js";
 
 const MAX_DASHES = 120;
+
+/** A question above the drawn turns. */
+export interface EarlierQuestion {
+  eventIndex: number;
+  /** Draws the question, on request with its answer, only to read the text. */
+  draft(answered: boolean): Element;
+}
 
 interface TurnRailOptions {
   el: ElFn;
@@ -13,6 +21,10 @@ interface TurnRailOptions {
   scroll: HTMLElement;
   /** The text column with the rendered turns. */
   inner: HTMLElement;
+  /** The questions above the drawn turns, oldest first. */
+  earlier(): EarlierQuestion[];
+  /** Draws the chat back to a message, with some turns above it. */
+  draw(eventIndex: number): void;
 }
 
 export interface TurnRail {
@@ -34,7 +46,7 @@ export function turnPreview(section: Element): { title: string; answer: string }
   };
 }
 
-export function mountTurnRail({ el, chat, scroll, inner }: TurnRailOptions): TurnRail {
+export function mountTurnRail({ el, chat, scroll, inner, earlier, draw }: TurnRailOptions): TurnRail {
   const rail = el("nav", undefined, "turn-rail");
   rail.setAttribute("aria-label", "Questions in this chat");
   rail.hidden = true;
@@ -45,6 +57,7 @@ export function mountTurnRail({ el, chat, scroll, inner }: TurnRailOptions): Tur
   const answer = el("p");
   card.append(title, answer);
   chat.append(rail, card);
+  let questions: EarlierQuestion[] = [];
   let sections: Element[] = [];
   const visible = new Set<Element>();
   const dashOf = new WeakMap<Element, HTMLButtonElement>();
@@ -66,9 +79,9 @@ export function mountTurnRail({ el, chat, scroll, inner }: TurnRailOptions): Tur
     }
   }
   function preview(dash: Element) {
-    const section = sections[[...rail.children].indexOf(dash)];
-    if (!section) return;
-    const content = turnPreview(section);
+    const index = [...rail.children].indexOf(dash);
+    if (index < 0) return;
+    const content = turnPreview(index < questions.length ? questions[index].draft(true) : sections[index - questions.length]);
     title.textContent = content.title;
     answer.textContent = content.answer;
     answer.hidden = !content.answer;
@@ -97,31 +110,46 @@ export function mountTurnRail({ el, chat, scroll, inner }: TurnRailOptions): Tur
 
   /** There is room only while the text column leaves a margin. */
   function layout() {
-    rail.hidden = !sections.length || chat.clientWidth < 480;
+    rail.hidden = !rail.childElementCount || chat.clientWidth < 480;
     chat.classList.toggle("has-rail", !rail.hidden);
     if (rail.hidden) hide();
   }
-  /** Follow the rendered turns. Cheap when nothing was added or removed. */
+  const eventIndexOf = (section: Element) => section.querySelector<HTMLElement>(":scope > .message.user")!.dataset.eventIndex;
+  function dashFor(title: string, eventIndex: string | undefined, section?: Element) {
+    const dash = el("button");
+    dash.type = "button";
+    dash.setAttribute("aria-label", "Go to: " + title.slice(0, 80));
+    if (eventIndex) dash.dataset.question = eventIndex;
+    dash.tabIndex = -1;
+    dash.onclick = () => {
+      // Also for a drawn turn near the top: turns added during a smooth scroll would move its goal.
+      if (eventIndex) draw(Number(eventIndex));
+      const target = section ?? inner.querySelector(`[data-event-index="${eventIndex}"]`)?.closest(".chat-turn");
+      const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target?.scrollIntoView({ block: "start", behavior: calm ? "instant" : "smooth" });
+    };
+    return dash;
+  }
+  /** Follow the turns of the chat. Cheap when nothing was added or removed. */
   function sync() {
     const next = [...inner.querySelectorAll(".chat-turn")].filter(section => section.querySelector(":scope > .message.user")).slice(-MAX_DASHES);
-    if (next.length !== sections.length || next.some((section, index) => section !== sections[index])) {
+    const above = next.length < MAX_DASHES ? earlier().slice(next.length - MAX_DASHES) : [];
+    if (next.length !== sections.length || above.length !== questions.length || next.some((section, index) => section !== sections[index]) ||
+        above.some(({ eventIndex }, index) => eventIndex !== questions[index].eventIndex)) {
+      const focused = rail.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.question : undefined;
       seen.disconnect();
       visible.clear();
+      questions = above;
       sections = next;
       hide();
-      rail.replaceChildren(...sections.map(section => {
-        const dash = el("button");
-        dash.type = "button";
-        dash.setAttribute("aria-label", "Go to: " + turnPreview(section).title.slice(0, 80));
-        dash.onclick = () => {
-          const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
-          section.scrollIntoView({ block: "start", behavior: calm ? "instant" : "smooth" });
-        };
+      rail.replaceChildren(...questions.map(({ draft, eventIndex }) => dashFor(turnPreview(draft(false)).title, String(eventIndex))), ...sections.map(section => {
+        const dash = dashFor(turnPreview(section).title, eventIndexOf(section), section);
         dashOf.set(section, dash);
         seen.observe(section);
         return dash;
       }));
       mark();
+      if (focused) rail.querySelector<HTMLElement>(`[data-question="${focused}"]`)?.focus({ preventScroll: true });
     }
     layout();
   }

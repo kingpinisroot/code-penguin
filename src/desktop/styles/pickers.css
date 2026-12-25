@@ -389,6 +389,10 @@
 .turn-preview strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .turn-preview p { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; margin: 2px 0 0; color: var(--muted); overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) { .turn-rail button::before { transition: none; } }
+#earlier-messages { display: block; margin: 19px auto 0; border-radius: 18px; background: var(--surface); font-size: 12px; }
+#earlier-messages[hidden] { display: none; }
+/* When older turns are added on top, the browser must hold on to a message and not to what stands above them. */
+.chat-inner > :not(#messages) { overflow-anchor: none; }
 #jump-latest {
   position: absolute;
   bottom: 100%;

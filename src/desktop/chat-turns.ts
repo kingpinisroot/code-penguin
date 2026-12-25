@@ -35,6 +35,8 @@ export interface ConversationTurns {
   model(turn: ChatTurn | undefined, label?: string): void;
   assistant(turn: ChatTurn, runtime?: string, label?: string): HTMLElement;
   divider(node: Node): void;
+  /** Put finished older turns and what stands between them above the first one. */
+  prepend(older: Iterable<ChatTurn>, nodes: Iterable<Node>): void;
 }
 
 /** The parts of a tool result that its row shows. Each is optional: tools and older timelines differ. */
@@ -113,7 +115,12 @@ export function conversationTurns(root: HTMLElement, el: ElFn,
     current = undefined;
     root.append(node);
   }
-  return { reset, begin, resolve, user, model, assistant, divider };
+  function prepend(older: Iterable<ChatTurn>, nodes: Iterable<Node>) {
+    root.prepend(...nodes);
+    // A regenerated response continues its turn, however old that is.
+    for (const turn of older) if (turn.section.dataset.turnId) turns.set(turn.section.dataset.turnId, turn);
+  }
+  return { reset, begin, resolve, user, model, assistant, divider, prepend };
 }
 
 export function toolOutcome(value: unknown, bash?: boolean): { label: string; detail?: string; output?: string } {
