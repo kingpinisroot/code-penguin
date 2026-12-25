@@ -179,7 +179,7 @@ else {
         return [localOrigin, `http://localhost:${port}`, `http://[::1]:${port}`];
       },
     });
-    registerIpcHandlers({ window: mainWindow, fromWindow, getDesktop: () => desktop, getPrefs, open });
+    registerIpcHandlers({ window: mainWindow, fromWindow, getDesktop: () => desktop, getPrefs });
   }
 
   main().catch((error: Error) => {
