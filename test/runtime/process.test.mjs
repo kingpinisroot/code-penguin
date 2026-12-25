@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 
 import { claudeTransport } from "../../src/runtime/claude-protocol.ts";
+import { runtimeProcess } from "../../src/runtime/process.ts";
 import { runtimeRpc } from "../../src/runtime/rpc.ts";
 
 const posix = { skip: process.platform === "win32" };
@@ -73,4 +74,28 @@ test("what a CLI leaves behind after ending by itself is not touched", posix, as
   t.after(async () => { if (alive(pid)) process.kill(pid, "SIGKILL"); await rm(root, { recursive: true, force: true }); });
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(alive(pid), true);
+});
+
+test("stop cancels its SIGKILL fallback once the CLI exits politely", posix, async (t) => {
+  const cli = await wrappedCli(t);
+  const proc = runtimeProcess(cli.command, [], { cwd: cli.root, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
+  await cli.pid();
+  const pid = proc.child.pid;
+  const pgid = -pid;
+  const calls = [];
+  const originalKill = process.kill;
+  process.kill = function patchedKill(target, sig) {
+    if (target === pgid || target === pid) calls.push([target, sig]);
+    return originalKill.call(process, target, sig);
+  };
+  try {
+    proc.stop();
+    proc.stop();
+    await proc.exited;
+    await new Promise((resolve) => setTimeout(resolve, 1700));
+  } finally {
+    process.kill = originalKill;
+  }
+  assert.ok(calls.some(([target, sig]) => target === pgid && sig === "SIGTERM"));
+  assert.equal(calls.some(([, sig]) => sig === "SIGKILL"), false);
 });
