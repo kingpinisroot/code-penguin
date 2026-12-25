@@ -104,10 +104,11 @@ export async function createDesktopWindow(settings: DesktopOptions) {
     return { ...check, trusted: subject.trust.trusted && !check.review };
   };
   const settingsTrusted = async (target: string) => (await settingsTrust(target)).trusted;
-  /** Refuses to start an agent while changed project settings wait for the user's review. */
-  const assertReviewed = async (target: string) => {
-    const { review } = await settingsTrust(target);
+  /** Refuses to start an agent while changed project settings wait for the user's review. Returns `settingsTrusted` of the same moment. */
+  const assertReviewed = async (target: string): Promise<boolean> => {
+    const { review, trusted } = await settingsTrust(target);
     if (review) throw new RequestError(409, reviewMessage(review), "trust_review_required", { review: { ...review, files: review.files.slice(0, 20) } });
+    return trusted;
   };
   /** CLI flags of a native run in `target`; trust is decided per workspace. */
   const runFlags = async (target: string) => (await settingsTrusted(target)) ? [...sharedFlags, "--trust-project"] : sharedFlags;

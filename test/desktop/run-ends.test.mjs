@@ -193,7 +193,7 @@ test("every external runtime leaves the same end in the chat that it reports liv
           turn.onEvent({ type: "text", delta: "Working" });
           return terminal;
         } });
-      const result = await runRuntimeChat({ runtime, prompt: "Go", workspace: project, penguinHome: home, projectId: "project", trusted: true,
+      const result = await runRuntimeChat({ runtime, prompt: "Go", workspace: project, penguinHome: home, projectId: "project", trusted: async () => true,
         attachments: [], messageAttachments: [], mcpServers: [], secrets: [], policy: "read-only", signal: new AbortController().signal,
         responseId: (turn) => `run:${turn}`, claimSession: async (claimed) => { session = claimed; }, send() {}, canEdit: async () => false,
         approve: async () => false, interact: async () => ({ allow: false }) });

@@ -1,6 +1,7 @@
 // A trusted project's hooks, tools and permission settings apply until they change: then no agent starts before the user
 // has reviewed the change. Through the desktop server, with real files, Penguin's sandboxed shell and a fake `claude`.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -139,6 +140,35 @@ test("a delegate and a background result do not start a CLI on settings that cha
   const error = lead.events.find(({ type }) => type === "error")?.data;
   assert.match(String(error), /background results were not delivered.*changed since you trusted it/s, JSON.stringify(lead.events.slice(-6)));
   assert.equal(lead.events.some(({ type, data }) => type === "background" && data.action === "delivered"), false);
+});
+
+test("trust revoked during a run counts for every CLI that starts afterwards", { timeout: 60_000 }, async (t) => {
+  const { root, project, run, call } = await setup(t, { prepare: withSettings });
+  const file = (name) => join(root, name);
+  const task = [["write", { path: file("started"), content: "" }], ["wait", { path: file("release") }]];
+  const mcp = (name, args) => ["mcp", { name, arguments: args }];
+  // A background delegate works while the user revokes trust. Then the lead lists models and delegates again, and the
+  // background result starts the lead's own CLI once more.
+  const lead = run({ runtime: "claude", permissionPreset: "workspace-write", prompt: JSON.stringify([
+    mcp("delegate_task", { task: JSON.stringify(task), target: { runtime: "claude" }, mode: "async" }), ["wait", { path: file("started") }],
+    ["write", { path: file("ready"), content: "" }], ["wait", { path: file("revoked") }],
+    mcp("orchestrator_capabilities", { search: "claude" }), mcp("delegate_task", { task: "Go", target: { runtime: "claude" }, mode: "wait" }),
+    ["write", { path: file("release"), content: "" }]]) });
+  while (!existsSync(file("ready"))) await new Promise((resolve) => setTimeout(resolve, 20));
+  const log = async () => (await readFile(file("claude-starts.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line).args);
+  const before = (await log()).length;
+  await call("/api/trust", "PATCH", { path: project, trusted: false, confirm: true });
+  await writeFile(file("revoked"), "");
+  const { events } = await lead;
+  assert.equal(events.at(-1).data.code, 0, JSON.stringify(events.slice(-4)));
+  assert.equal(events.some(({ type, data }) => type === "background" && data.action === "delivered"), true);
+
+  const all = await log();
+  for (const args of all.slice(0, before)) assert.equal(args.includes("--setting-sources"), false, args.join(" "));
+  const later = all.slice(before);
+  for (const args of later) assert.equal(args[args.indexOf("--setting-sources") + 1], "user", args.join(" "));
+  assert.deepEqual(later.map((args) => args.includes("--resume") ? "wake" : args.includes("--session-id") ? "delegate" : "models"),
+    ["models", "delegate", "wake"]);
 });
 
 test("a worktree chat needs no review for the project's approved settings, and its own changes stay its own", { timeout: 60_000 }, async (t) => {

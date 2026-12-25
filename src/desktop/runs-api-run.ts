@@ -265,8 +265,9 @@ async function runTurns({ ctx, plan, slot, signal, orchestrator, send }: ActiveR
       await orchestrator.background.settled(signal);
     }
     if (signal.aborted || !orchestrator.background.ready || !slot.sessionId) break;
-    // The CLI starts again for this turn and reads the project's settings anew.
-    try { await ctx.assertReviewed(plan.runWorkspace); }
+    // The CLI starts again for this turn and reads the project's settings anew, unless trust was revoked meanwhile.
+    let trusted: boolean;
+    try { trusted = await ctx.assertReviewed(plan.runWorkspace); }
     catch (error) {
       return { state: "failed", code: 1, error: `The background results were not delivered. ${(error as Error).message}` };
     }
@@ -274,7 +275,7 @@ async function runTurns({ ctx, plan, slot, signal, orchestrator, send }: ActiveR
     const results = orchestrator.background.take();
     const delivered = backgroundOutcomes(results);
     send("background", { action: "delivered", taskIds: delivered.taskIds });
-    outcome = await runRuntimeChat({ ...chatOptions, session, handoff: undefined, prompt: backgroundResultsMessage(results),
+    outcome = await runRuntimeChat({ ...chatOptions, trusted: async () => trusted, session, handoff: undefined, prompt: backgroundResultsMessage(results),
       attachments: [], messageAttachments: [], background: backgroundMarker(delivered) });
   }
   return outcome;
@@ -320,7 +321,7 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
   const { id, slot, signal, send, scrub } = run;
   const { settings, penguinHome, runs, runPlugins, subagentTranscripts, sessionById, claimSession, desktopOverrides } = ctx;
   const { pathname, message, attachments, requestedSession, savedRuntime, runtime, handoffFrom, handoffSettings, regenerateAt, project,
-    projectId, runWorkspace, trusted, runPrefs, savedPrefs, config, runSettings, runMemory, capabilityIds, persistReasoning, agents, tool,
+    projectId, runWorkspace, runPrefs, savedPrefs, config, runSettings, runMemory, capabilityIds, persistReasoning, agents, tool,
     mcpProbe } = plan;
   const { prompt, command, commandArgs, messageAttachments, initialTool, continueSession } = message;
   const { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, persistModel } = plan.turn;
@@ -383,7 +384,8 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
     const runOverrides = { ...desktopOverrides(runPrefs), hooks: config.hooks, cost: { prices: desktopPrices(runProfiles) } };
     const mcp = await tools.connectMcp();
     const chatOptions: ChatOptions = {
-      runtime: observeRuntime(run, sandbox, runSession), policy, workspace: runWorkspace, trusted, penguinHome, session: runSession, projectId,
+      runtime: observeRuntime(run, sandbox, runSession), policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
+      trusted: () => ctx.assertReviewed(runWorkspace),
       handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
         settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
       signal, prompt, attachments, messageAttachments, selection: runtimeSelection,

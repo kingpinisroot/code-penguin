@@ -178,7 +178,7 @@ function createDelegation(run: ActiveRun, { nativeSecurity, proxyStdioMcp }: Run
   { interact, approve }: RunApprovals, canEdit: RuntimeTurn["canEdit"]): RunOrchestrator {
   const { ctx, plan, slot, send } = run;
   const { settings, host, penguinHome, subagentTranscripts, orchestrators, runtimeMcp } = ctx;
-  const { runtime, savedChat, regenerateAt, project, runWorkspace, trusted, runPrefs, config, runSettings, plugins, capabilitiesOf,
+  const { runtime, savedChat, regenerateAt, project, runWorkspace, runPrefs, config, runSettings, plugins, capabilitiesOf,
     capabilityIds, agents } = plan;
   const { policy, providerTarget, runtimeSelection, runReasoning } = plan.turn;
   const externals = project.workspace ? Object.fromEntries(EXTERNAL_RUNTIME_IDS.map((runtimeId) => [runtimeId, runtimes[runtimeId]])) : {};
@@ -189,7 +189,7 @@ function createDelegation(run: ActiveRun, { nativeSecurity, proxyStdioMcp }: Run
   return createRunOrchestrator({
     parent: { runtime: runtime.id, ...parentModel,
       effort: runtime.id === defaultRuntime.id ? runReasoning?.effective : runtimeSelection?.effort },
-    policy, workspace: runWorkspace, trusted, assertReviewed: () => ctx.assertReviewed(runWorkspace), signal: run.signal, sessionId: () => slot.sessionId,
+    policy, workspace: runWorkspace, trusted: () => ctx.assertReviewed(runWorkspace), signal: run.signal, sessionId: () => slot.sessionId,
     transcripts: subagentTranscripts, canEdit, interact, approve,
     nativeProviders: async () => groupNativeProviders(providerModels(config, runPrefs), runPrefs.providers ?? []),
     nativeTarget: (provider, model) => {

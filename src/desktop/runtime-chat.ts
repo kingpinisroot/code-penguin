@@ -74,8 +74,11 @@ export async function runRuntimeChat(options: {
   messageAttachments: SourceReference[];
   interact(request: RuntimeInteraction): Promise<InteractionResponse>;
   runtime: AgentRuntime; policy: RuntimePolicy; signal: AbortSignal; workspace: string; penguinHome: string;
-  /** The user trusts `workspace` (RuntimeTurn.trusted). */
-  trusted: boolean;
+  /**
+   * Whether the user trusts `workspace` right now (RuntimeTurn.trusted), asked as the last thing before an external CLI starts.
+   * Throws while changed project settings wait for a review. Without it the project counts as untrusted.
+   */
+  trusted?(): Promise<boolean>;
   session?: Session; projectId: string; prompt: string; attachments: SourceReference[]; selection?: RuntimeSelection;
   permissionPreset?: PermissionPreset;
   mcpServers?: RuntimeMcpHttpServer[]; secrets?: string[];
@@ -426,6 +429,15 @@ export async function runRuntimeChat(options: {
     ensureTurn();
     handleLifecycle(type, data);
   });
+  // Everything above can wait, for example for an answer of the user: trust counts as of now.
+  let trusted = false;
+  if (!local) {
+    try { trusted = await options.trusted?.() ?? false; }
+    catch (error) {
+      await dropUnusedCopies();
+      throw error;
+    }
+  }
   const result = await options.runtime.run({
     native: options.native, skills: options.skills,
     ...(!local && options.agentSettings ? { preferences: externalAgentPreferences(options.agentSettings) } : {}),
@@ -436,7 +448,7 @@ export async function runRuntimeChat(options: {
       vendorTurnId = id;
       if (session) await appendSessionEvent(session, { type: "meta", runtimeState: "running", vendorTurnId });
     },
-    cwd: options.workspace, trusted: options.trusted, threadId: local ? session?.id : handoff ? undefined : previous?.threadId,
+    cwd: options.workspace, trusted, threadId: local ? session?.id : handoff ? undefined : previous?.threadId,
     ...(handoff && !local ? { requireResume: true } : {}), policy: options.policy, signal: options.signal,
     prompt, attachments: sentAttachments, selection: options.selection, mcpServers: options.mcpServers, canEdit: options.canEdit,
     onSteer: (handler) => options.registerSteer?.(handler),

@@ -85,7 +85,7 @@ export interface SessionRouteContext {
   trustFor(workspace: string): Promise<boolean>;
   settingsTrusted(workspace: string): Promise<boolean>;
   /** Refuses while changed project settings wait for a review (409 trust_review_required). */
-  assertReviewed(workspace: string): Promise<void>;
+  assertReviewed(workspace: string): Promise<boolean>;
   /** CLI flags of a native run in this workspace. */
   runFlags(target: string): Promise<string[]>;
   /** Runs one Git write after the previous one of the same repository folder. */

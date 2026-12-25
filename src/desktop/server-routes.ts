@@ -398,7 +398,7 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
       set deleting(value) { state.deleting = value; },
       get browserOwner() { return state.browserOwner; },
       set browserOwner(value) { state.browserOwner = value; },
-      sessionGuard, sessionById, claimSession, projectState, chatContext, chatConfig, desktopOverrides, workbenchContext, trustFor, settingsTrusted, assertReviewed, runFlags,
+      sessionGuard, sessionById, claimSession, projectState, chatContext, chatConfig, desktopOverrides, workbenchContext, trustFor, assertReviewed, runFlags,
       serialGitWrite, memoryForProject, commandsFor, nativeCommand, inventoryFor, runtimeMcp, previewScope, stopPreview, broadcast,
       artifactEvent, draftEvent, notify,
     };

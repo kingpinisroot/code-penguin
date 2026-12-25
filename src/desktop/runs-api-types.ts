@@ -66,9 +66,11 @@ export interface RunRouteContext {
   desktopOverrides(runPrefs: DesktopPreferences): Partial<PenguinConfig>;
   workbenchContext(projectParam: string | null, requireActive?: boolean, sessionParam?: unknown): Promise<{ scope: WorkbenchScope }>;
   trustFor(workspace: string): Promise<boolean>;
-  settingsTrusted(workspace: string): Promise<boolean>;
-  /** Refuses while changed project settings wait for a review (409 trust_review_required). */
-  assertReviewed(workspace: string): Promise<void>;
+  /**
+   * Refuses while changed project settings wait for a review (409 trust_review_required). Returns whether the project is
+   * trusted at this moment. Trust can be revoked during a run, so every start of a CLI asks again.
+   */
+  assertReviewed(workspace: string): Promise<boolean>;
   /** CLI flags of a native run in this workspace. */
   runFlags(target: string): Promise<string[]>;
   /** Runs one Git write after the previous one of the same repository folder. */
@@ -141,8 +143,6 @@ export interface RunPlan {
   project: DesktopProject;
   projectId: string;
   runWorkspace: string;
-  /** The user trusts `runWorkspace`, read once for the whole run: a change applies from the next run. */
-  trusted: boolean;
   runPrefs: DesktopPreferences;
   savedPrefs: DesktopPreferences;
   config: PenguinConfig;

@@ -71,10 +71,12 @@ export interface OrchestratorOptions {
   parent: { runtime: RuntimeId; provider?: string; model?: string; effort?: string };
   policy: RuntimePolicy;
   workspace: string;
-  /** The user trusts `workspace` (RuntimeTurn.trusted): the lead run's value, for every delegate and model list. */
-  trusted: boolean;
-  /** Throws when the project's settings changed during the run and wait for a review. Asked before a CLI starts that reads them. */
-  assertReviewed?(): Promise<void>;
+  /**
+   * Whether the user trusts `workspace` right now (RuntimeTurn.trusted). Asked before each start of a delegate's or model list's
+   * CLI, never kept: trust can be revoked during the run. Throws while changed project settings wait for a review. Without it
+   * the project counts as untrusted.
+   */
+  trusted?(): Promise<boolean>;
   /** The lead run's stop signal. */
   signal: AbortSignal;
   sessionId(): string | undefined;
