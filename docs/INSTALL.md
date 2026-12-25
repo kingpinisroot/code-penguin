@@ -105,9 +105,10 @@ In the download directory, run `sha256sum --check --ignore-missing SHA256SUMS` b
 the matching file with `sudo apt install ./code-penguin-desktop_<version>_amd64.deb`.
 
 For maintainers, pushing a tag such as `v0.6.1` that matches the version in
-`package.json` starts the release workflow. It typechecks, tests, builds the
-package and publishes it with checksums and generated notes. Ordinary branch
-pushes do not publish releases.
+`package.json` starts the release workflow. It typechecks, tests the app and the
+terminal UI, builds the package, starts the app from it once
+(`scripts/smoke-deb.sh`) and publishes it with checksums and generated notes.
+Ordinary branch pushes do not publish releases.
 
 The Debian package bundles Electron, the CLI and the terminal UI. Building it
 needs Node.js 22.12 or newer and Bun 1.4.5 or newer:
