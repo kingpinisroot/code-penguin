@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { chatRunEnd, listedRunEnd } from "../../src/application/runEnds.ts";
 import { claimSessionRun } from "../../src/application/sessionRunLease.ts";
-import { appendSessionEvent, createSession, createSessionBranch, editSessionMessage, loadSession, readSessionHeader } from "../../src/sessions/index.ts";
+import { appendSessionEvent, createSession, createSessionBranch, editSessionMessage, loadSession, readSessionHeader, revertSessionTurn } from "../../src/sessions/index.ts";
 import {
   describeRunEnd, lastRun, nativeRunEnd, readRunEnd, readRunEndSummary, runEndFields, runNeedsLook, runStartFields, terminalRunEnd,
 } from "../../src/sessions/run-end.ts";
@@ -216,6 +216,38 @@ test("forks and edited messages do not inherit a run", async (t) => {
   assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "interrupted" });
   await revertThread(session, 1);
   assert.equal(await listedRunEnd(penguinHome, session.id), undefined);
+});
+
+test("undoing a turn reverts its run-end and continue start markers without hiding chat settings", async (t) => {
+  const penguinHome = await home(t);
+  const session = await createSession({ penguinHome, workspace: penguinHome, model: "test" });
+  await appendSessionEvent(session, user(session.id));
+  await appendSessionEvent(session, answer);
+  await appendSessionEvent(session, { type: "meta", ...runEndFields({ state: "completed" }) });
+  await appendSessionEvent(session, user(session.id));
+  await appendSessionEvent(session, { type: "meta", chatSettings: { permissionMode: "read-only" } });
+  await appendSessionEvent(session, { type: "meta", ...runEndFields({ state: "failed", reason: "error", error: "bad" }) });
+
+  const reverted = await revertThread(session, 3);
+  assert.equal(reverted.revertedEvents, 1);
+  assert.deepEqual(await chatRunEnd(penguinHome, await loadSession({ id: session.id, penguinHome })), { state: "completed" });
+  assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "completed" });
+  const afterUndo = (await loadSession({ id: session.id, penguinHome })).events;
+  assert.equal(afterUndo.find((event) => event.chatSettings)?.reverted, undefined);
+
+  // Redo restores the failed run end, and reverting a /continue meta(runStart) clears the interruption.
+  await revertSessionTurn(session, "redo");
+  assert.equal((await chatRunEnd(penguinHome, await loadSession({ id: session.id, penguinHome })))?.state, "failed");
+  await revertSessionTurn(session, "undo");
+  assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "completed" });
+
+  await appendSessionEvent(session, user(session.id));
+  await appendSessionEvent(session, answer);
+  await appendSessionEvent(session, { type: "meta", ...runEndFields({ state: "completed" }) });
+  await appendSessionEvent(session, { type: "meta", ...runStartFields(session.id) });
+  assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "interrupted" });
+  await revertThread(session, (await loadSession({ id: session.id, penguinHome })).events.length - 4);
+  assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "completed" });
 });
 
 test("the list ignores a record that an older version has overtaken, and old chats have none", async (t) => {

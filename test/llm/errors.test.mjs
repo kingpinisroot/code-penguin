@@ -34,6 +34,9 @@ test("the answers of known providers name their cause", () => {
     [503, JSON.stringify({ error: { message: "Invalid API key service is down" } }), "unavailable", "Invalid API key service is down"],
     [404, JSON.stringify({ error: { message: "model 'x' not found", type: "not_found_error" } }), undefined, "model 'x' not found"],
     [400, JSON.stringify({ detail: "Unsupported parameter" }), undefined, "Unsupported parameter"],
+    [400, '["The model does not exist"]', undefined, "The model does not exist"],
+    [500, "<body><h1>Upstream secret</h1></body>", "unavailable", ""],
+    [400, '"internal error"', undefined, "internal error"],
     [400, "Bad request", undefined, "Bad request"],
   ]) {
     const error = new ProviderHttpError(status, body);
@@ -71,8 +74,15 @@ test("an error message keeps its words and loses every response body, also one t
     ['HTTP 400: {"error":{"type":"x","message":"The request was too...', "HTTP 400: The request was too..."],
     [`HTTP 400: ${openai(openai("Inner words", "a"), "b")}`, "HTTP 400: Inner words"],
     ["HTTP 500: <html><head><title>Oops</title>", "HTTP 500"],
+    ['HTTP 500: <?xml version="1.0"?><error/>', "HTTP 500"],
+    ["HTTP 500: <!-- proxy --><body>oops</body>", "HTTP 500"],
+    ["HTTP 400: []", "HTTP 400"],
     ['{"a":1}', ""],
   ]) assert.equal(plainErrorText(text), plain);
+  // Deeply nested JSON string literals terminate safely without overflowing the stack.
+  let nested = "boom";
+  for (let i = 0; i < 12; i++) nested = JSON.stringify(nested);
+  assert.equal(plainErrorText(nested), "");
 });
 
 test("a rate limit keeps the reset time that the provider sent, and an echoed key is gone", async (t) => {

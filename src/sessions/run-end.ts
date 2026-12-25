@@ -131,17 +131,24 @@ export interface LastRun {
   legacy: boolean;
 }
 
+/** Whether a meta event only marks a run's start or end, so undoing its turn reverts it too. */
+export const isRunLifecycleMeta = (event: SessionEvent): boolean =>
+  event.type === "meta" && Boolean(event.runStart || event.runEnd || event.runtimeState) &&
+  !event.chatSettings && !event.review && !event.checkpointRestore && !event.compaction && !event.runtimeSegments &&
+  !event.runtimeHandoff && !event.variantSelection;
+
 /** The last run of the chat's current runtime, or undefined when the events do not tell. `events` exclude the file header. */
 export function lastRun(events: readonly SessionEvent[], sessionId: string, from = 0): LastRun | undefined {
   let startedAt: number | undefined;
   for (let index = events.length - 1; index >= from; index--) {
     const event = events[index];
+    if (event.reverted) continue;
     const end = recordedEnd(event);
     if (end && startedAt === undefined) return { end, legacy: !readRunEnd(event.runEnd) };
     if (end) break;
     if (event.runtimeState === "running") startedAt = index;
     // An undone message takes its run with it, and a fork copies messages without the end of their run.
-    if (event.runStart && !event.reverted) return event.runStart.sessionId === sessionId ? { startedAt: index, legacy: false } : undefined;
+    if (event.runStart) return event.runStart.sessionId === sessionId ? { startedAt: index, legacy: false } : undefined;
   }
   return startedAt === undefined ? undefined : { startedAt, legacy: true };
 }

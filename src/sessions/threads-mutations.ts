@@ -2,6 +2,7 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { withFileLock } from "../util/fileLock.js";
 import { claimSessionRun, sessionRunOwner } from "../application/sessionRunLease.js";
+import { isRunLifecycleMeta } from "./run-end.js";
 import { selectedSessionEvents } from "./variants.js";
 import {
   appendSessionEvent, createSessionBranch, deleteSession, loadSession, messagesFromEvents, runtimeLink,
@@ -161,7 +162,10 @@ export async function revertThread(session: Session, eventIndex: number): Promis
     }
     prompt = target.content ?? "";
     return events.map((event, position) => {
-      if (position < eventIndex || event.type === "meta" || event.responseVariant || event.reverted) return event;
+      if (position < eventIndex || event.responseVariant || event.reverted) return event;
+      if (event.type === "meta") {
+        return isRunLifecycleMeta(event) ? { ...event, reverted: "undo" as const } : event;
+      }
       revertedEvents++;
       return { ...event, reverted: "undo" as const };
     });

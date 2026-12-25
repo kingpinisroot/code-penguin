@@ -217,19 +217,28 @@ function jsonEnd(text: string, start: number): number {
 }
 
 /** An error message without response bodies: JSON shrinks to the message inside it, a web page disappears. */
-export function plainErrorText(text: string): string {
+export function plainErrorText(text: string, depth = 0): string {
+  if (depth > 8) return "";
   let plain = "";
   let rest = text.slice(0, 20_000);
+  const trimmed = rest.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "string") return plainErrorText(parsed, depth + 1);
+    } catch { /* Not a single JSON string literal. */ }
+  }
   for (;;) {
-    const start = rest.search(/\{\s*["}]|\[\s*\{|<(?:!doctype|html)\b/i);
+    const start = rest.search(/\{\s*["}]|\[\s*(?:\{|"|])|<(?:!doctype|html|head|body|\?xml)\b|<!--/i);
     if (start < 0) break;
     const end = rest[start] === "<" ? rest.length : jsonEnd(rest, start);
     const body = rest.slice(start, end);
-    const [, words = ""] = body.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)/s) ??
+    let [, words = ""] = body.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)/s) ??
       body.match(/"(?:error|detail|error_description|title)"\s*:\s*"((?:[^"\\]|\\.)*)/s) ?? [];
+    if (!words && body.startsWith("[")) words = body.match(/^\[\s*"((?:[^"\\]|\\.)*)/s)?.[1] ?? "";
     let message = words;
     try { message = JSON.parse(`"${words}"`) as string; } catch { /* Cut off inside an escape. */ }
-    plain += rest.slice(0, start) + plainErrorText(message);
+    plain += rest.slice(0, start) + plainErrorText(message, depth + 1);
     rest = rest.slice(end);
   }
   return (plain + rest).replace(/\s+/g, " ").replace(/[\s:]+$/, "").trim();

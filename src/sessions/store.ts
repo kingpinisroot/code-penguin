@@ -14,7 +14,7 @@ import { removeAttachmentCopies } from "./attachment-copies.js";
 import { reportCorruptSession } from "./corrupt.js";
 import { responseVariants, selectedSessionEvents } from "./variants.js";
 import { redactEvent, redactPayloadDetailed, redactSecretsInString } from "./redaction.js";
-import { lastRun, summarizeRunEnd } from "./run-end.js";
+import { isRunLifecycleMeta, lastRun, summarizeRunEnd } from "./run-end.js";
 import { buildUsage, isPlainObject, runtimeLink, runtimeSegments, sessionPreview, sessionWorktree } from "./usage.js";
 import { messagesFromEvents, REASONING_OMITTED_MARKER, selectedMessages } from "./export.js";
 import type {
@@ -449,9 +449,10 @@ export async function revertSessionTurn(session: Session, direction: "undo" | "r
     prompt = events[index].content ?? "";
     const next = events.findIndex((event, position) => position > index && event.type === "user");
     const end = next < 0 ? events.length : next;
-    return events.map((event, position) => position >= index && position < end && event.type !== "meta" && !event.responseVariant
-      ? { ...event, reverted: direction === "undo" ? "undo" : undefined }
-      : event);
+    return events.map((event, position) =>
+      position >= index && position < end && !event.responseVariant && (event.type !== "meta" || isRunLifecycleMeta(event))
+        ? { ...event, reverted: direction === "undo" ? "undo" : undefined }
+        : event);
   });
   return prompt;
 }
