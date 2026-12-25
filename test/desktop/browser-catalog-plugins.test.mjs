@@ -381,8 +381,8 @@ test("MCP sharing saves local proxy choices and disables them for cleartext HTTP
     keyStorage: () => false, key: async () => undefined, save: async update => {
       if (update.kind !== "mcp") return;
       updates.push(update);
-      const { name, transport, command, url, shareWithRuntimes } = update;
-      mcp[name] = { transport, command, url, shareWithRuntimes };
+      const { name, transport, command, url, shareWithRuntimes, timeoutMs } = update;
+      mcp[name] = { transport, command, url, shareWithRuntimes, ...(timeoutMs ? { timeoutMs } : {}) };
     },
   });
   await evaluate(`q("[data-view=mcp]").click(); q("#add-mcp").click();
@@ -398,8 +398,10 @@ test("MCP sharing saves local proxy choices and disables them for cleartext HTTP
   await evaluate('setField("command", "local-tool")');
   assert.ok(await evaluate('shares().every(input => input.checkVisibility() && !input.disabled)'));
   await evaluate('shares().forEach(input => input.click())');
+  await evaluate('setField("callLimit", "90")');
   await submit("Add MCP server");
   assert.equal(updates.at(-1).transport, "stdio");
+  assert.equal(updates.at(-1).timeoutMs, 90_000);
   assert.deepEqual(updates.at(-1).shareWithRuntimes, ["antigravity", "opencode"]);
   await until('q("#servers").textContent.includes("Shared with Antigravity, OpenCode")');
   await evaluate(`[...q("#servers").querySelectorAll("button")].find(b => b.textContent === "Edit").click()`);
@@ -409,8 +411,10 @@ test("MCP sharing saves local proxy choices and disables them for cleartext HTTP
     [["Share with Antigravity (HTTPS only)", false], ["Share with OpenCode (HTTPS only)", false]]);
   await evaluate('setField("url", "http://127.0.0.1/mcp")');
   assert.ok(await evaluate('shares().every(input => input.checkVisibility() && input.disabled)'));
+  assert.equal(await evaluate('const limit = q("#dialog [name=callLimit]"); const shown = limit.value; limit.value = ""; shown'), "90");
   await submit("Edit MCP server");
   assert.deepEqual(updates.at(-1).shareWithRuntimes, []);
+  assert.equal(updates.at(-1).timeoutMs, "");
   assert.ok(await evaluate('!q("#servers").textContent.includes("Shared with")'));
 });
 
