@@ -832,11 +832,15 @@ test("a worktree record survives a reload, shows in listings, moves the chat and
   }
 });
 
-test("provider tokens in prose and incomplete reasoning are redacted", () => {
-  for (const prefix of ["xai-", "gsk_", "hf_"]) {
-    const sample = prefix + "a".repeat(32);
+test("provider tokens in prose and incomplete reasoning are redacted, names with the same prefix are not", () => {
+  for (const [prefix, length] of [["xai-", 80], ["gsk_", 52], ["hf_", 34]]) {
+    const sample = prefix + "aB3".repeat(30).slice(0, length);
     assert.equal(redactSecretsInString("before " + sample + " after"), "before [redacted] after");
-    assert.equal(redactStreamingReasoning("before " + sample.slice(0, 10)), "before [redacted]");
+    assert.equal(redactStreamingReasoning("before " + sample.slice(0, 24)), "before [redacted]");
   }
-  assert.equal(redactSecretsInString("use hf_hub_download here"), "use hf_hub_download here");
+  for (const name of ["hf_hub_download", "hf_hub_download_with_cache_helper", "hf_model_cache_directory_index.ts", "hf_transformers", "HF_HOME",
+    "gsk_function_name_with_many_characters", "gsk_helper", "xai-client-configuration-options"]) {
+    assert.equal(redactSecretsInString("use " + name + " here"), "use " + name + " here");
+    assert.equal(redactStreamingReasoning("use " + name), "use " + name);
+  }
 });
