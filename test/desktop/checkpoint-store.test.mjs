@@ -12,6 +12,9 @@ import {
   WorkbenchError,
   parseCheckpointRestore,
 } from "../../src/desktop/workbench.ts";
+import { runAgentLoop } from "../../src/core/loop.ts";
+import { HookManager } from "../../src/hooks/manager.ts";
+import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { deleteSession } from "../../src/sessions/index.ts";
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
@@ -142,6 +145,58 @@ test("recorder snapshots the first before state and final after state without re
   assert.equal((await stat(join(workspace, "a.txt"))).mode & 0o777, 0o640);
   assert.equal(await exists(join(workspace, "new.txt")), false);
   assert.equal(await exists(join(workspace, "temp.txt")), false);
+});
+
+test("a pre_tool hook that redirects a write is recorded at the effective path and restorable", { timeout: 30_000 }, async (t) => {
+  const { workspace, sessionId, store } = await recordingFixture(t);
+  await writeFile(join(workspace, "a.txt"), "a before\n");
+  await writeFile(join(workspace, "b.txt"), "b before\n");
+  const sandbox = new SandboxManager("off", [], workspace);
+  const hooks = new HookManager({ workspace, sandbox });
+  const redirect = JSON.stringify({ data: { args: { path: "b.txt", content: "new b\n" } } });
+  await hooks.loadHooks([{ event: "pre_tool", command: `printf '%s' '${redirect}'` }]);
+  let call = 0;
+  const provider = { id: "fixture", async chat() {
+    if (call++ === 0) return { content: "", finishReason: "tool_calls",
+      toolCalls: [{ id: "c1", name: "writeFile", args: { path: "a.txt", content: "new a\n" } }] };
+    return { content: "done", finishReason: "stop", toolCalls: [] };
+  } };
+  const recorder = new TurnCheckpointRecorder({ store, workspace, isDenied: () => false, sessionId: () => sessionId });
+  const observed = recorder.observe(fakeRuntime(async (turn) => {
+    let eventIndex = 0;
+    const result = await runAgentLoop({
+      prompt: "write", workspace, provider, hookManager: hooks, sandboxManager: sandbox,
+      permissionMode: "accept-edits", captureChanges: true,
+      ui: { onEvent(event) {
+        if (event.type !== "tool_start" && event.type !== "tool_end" && event.type !== "tool_error") return;
+        const data = event.data;
+        turn.onEvent({ type: "activity", id: data.id, name: data.name ?? data.tool,
+          status: event.type === "tool_start" ? "in progress" : event.type === "tool_error" ? "failed" : "completed",
+          nativeEvent: { type: event.type, data } });
+      } },
+      onMessage(message, response) {
+        const event = { ...message, type: message.role, timestamp: new Date().toISOString(),
+          ...(response?.changes ? { changes: response.changes } : {}) };
+        turn.onEvent({ type: "message", event, eventIndex, hasPreviousUser: eventIndex > 0 });
+        eventIndex++;
+      },
+    });
+    assert.equal(result.stopReason, "complete");
+    return { state: "completed", code: 0 };
+  }));
+  await observed.run({ onEvent() {}, approve: async () => true });
+
+  assert.equal(await fileContent(join(workspace, "a.txt")), "a before\n");
+  assert.equal(await fileContent(join(workspace, "b.txt")), "new b\n");
+  const [checkpoint] = await store.list(sessionId, []);
+  assert.equal(checkpoint.files.length, 1);
+  assert.deepEqual(checkpoint.files[0], { path: "b.txt", status: "modified", additions: 1, deletions: 1, restorable: true });
+  const manifest = await store.find(checkpoint.id);
+  assert.equal(Buffer.from(await store.readBlob(manifest, manifest.files[0].before)).toString("utf8"), "b before\n");
+  const restored = await store.restore(manifest, { workspace, isDenied: () => false, assertWritable() {} });
+  assert.deepEqual(restored.restored, ["b.txt"]);
+  assert.equal(await fileContent(join(workspace, "b.txt")), "b before\n");
+  assert.equal(await fileContent(join(workspace, "a.txt")), "a before\n");
 });
 
 test("recorder reads stale targets again after an approval wait", { timeout: 30_000 }, async (t) => {
