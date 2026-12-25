@@ -164,6 +164,8 @@ export interface MainOptions {
     persistModel?: { provider: string; model: string };
     /** Desktop permission preset to record on this chat. */
     permissionPreset?: "read-only" | "workspace-write" | "full-access" | "custom";
+    /** One line the user should read about this run. */
+    onNotice?: (text: string) => void;
     initialTool?: ProviderToolCall;
     regenerateAt?: number;
     onDelta?: (content: string, turn: number) => void;

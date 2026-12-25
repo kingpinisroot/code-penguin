@@ -5,10 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { testProvider } from "../fixtures/providerServer.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const hostModule = pathToFileURL(path.resolve(root, "../../src/application/host.ts")).href;
 const { runApplicationHost } = await import(hostModule);
+const { main } = await import("../../src/cli.ts");
+const { appendSessionEvent, createSession } = await import("../../src/sessions/index.ts");
 
 test("application host speaks NDJSON without requiring a terminal", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-host-"));
@@ -114,4 +117,54 @@ test("operation IDs and backend run IDs deduplicate reconnect retries, including
     await fs.rm(home, { recursive: true, force: true });
     await fs.rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("a run in the terminal UI keeps the chat's Read Only and says so", async (t) => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "penguin-host-preset-")));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const [home, cwd] = [path.join(root, "home"), path.join(root, "workspace")];
+  await Promise.all([fs.mkdir(home), fs.mkdir(cwd)]);
+  await fs.writeFile(path.join(home, "penguin.json"), JSON.stringify({ version: 1, permissions: { mode: "accept-edits" },
+    model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) }, sandbox: { mode: "off" } }));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const replies = [];
+  const waiting = [];
+  let text = "";
+  output.on("data", (chunk) => {
+    const lines = (text + chunk.toString()).split("\n");
+    text = lines.pop();
+    for (const line of lines) if (line) replies.push(JSON.parse(line));
+    for (const check of waiting) check();
+  });
+  const waitFor = (predicate) => new Promise((resolve) => {
+    const check = () => { const found = replies.find(predicate); if (found) resolve(found); };
+    waiting.push(check);
+    check();
+  });
+  const env = { ...process.env, HOME: root, PENGUIN_HOME: home };
+  const host = runApplicationHost({ stdin: input, stdout: output, stderr: new PassThrough(), cwd, env, penguinHome: home }, main);
+  const run = async (permissionPreset, file) => {
+    const session = await createSession({ workspace: cwd, penguinHome: home, model: "fixture-model", title: file });
+    await appendSessionEvent(session, { type: "meta", chatSettings: { permissionPreset } });
+    input.write(JSON.stringify({ id: file, type: "startRun", payload: { sessionId: session.id, operationId: "operation-" + file,
+      prompt: `write to "${file}.txt" with penguin` } }) + "\n");
+    const { data } = await waitFor((item) => item.event === "runFinished" && item.data.value.sessionId === session.id);
+    input.write(JSON.stringify({ id: "status-" + file, type: "status", payload: { sessionId: session.id } }) + "\n");
+    const status = await waitFor((item) => item.id === "status-" + file);
+    return { status: data.value.status, view: status.data.message,
+      notices: replies.filter((item) => item.event === "notice" && item.data.runId === data.runId).map((item) => item.data.value),
+      wrote: await fs.access(path.join(cwd, file + ".txt")).then(() => true, () => false) };
+  };
+  const open = await run("full-access", "open");
+  assert.equal(open.wrote, true, JSON.stringify(replies));
+  assert.deepEqual(open.notices, []);
+  assert.doesNotMatch(open.view, /This chat is set to/);
+  const limited = await run("read-only", "limited");
+  assert.equal(limited.wrote, false);
+  assert.equal(limited.notices.length, 1);
+  assert.match(limited.notices[0], /^This chat is set to Read Only, so runs in it cannot change files\. .*desktop app\.$/);
+  assert.match(limited.view, /This chat is set to Read Only/);
+  input.write(JSON.stringify({ id: "stop", type: "shutdown" }) + "\n");
+  await host;
 });

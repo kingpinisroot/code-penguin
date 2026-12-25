@@ -62,7 +62,8 @@ The chat uses OpenTUI’s Markdown renderable for Markdown and Tree-sitter highl
 
 The terminal UI and CLI respect a saved Read Only or Workspace Write sandbox
 when resuming a chat. A stricter terminal sandbox still applies. Full Access
-leaves terminal settings unchanged, including permission rules.
+and Custom leave terminal settings unchanged, including permission rules. One
+line says when a chat narrowed the run, and `/status` shows it too.
 
 The CLI reuses a saved model on the configured provider unless you select a
 model explicitly. For a different provider or a desktop connection, resume in

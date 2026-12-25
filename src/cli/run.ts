@@ -1,3 +1,4 @@
+import { limitToChat } from "../application/chatAccess.js";
 import { SubagentTranscriptStore, type SubagentTranscript } from "../subagents/transcript.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -188,11 +189,11 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
   // A saved preset can narrow terminal access, never grant new permissions.
   // The desktop has already resolved its own live selection for this turn.
   if (!ctx.desktop || ctx.desktop.terminalSession) {
-    const preset = savedChat.permissionPreset;
-    const configured = sandboxMode(ctx, config);
-    if (preset === "read-only" || (preset === "workspace-write" && configured === "off")) {
-      ctx = { ...ctx, flags: { ...ctx.flags, sandbox: preset } };
-      if (!ctx.desktop && configured !== preset) line(ctx.stderr, `Using the chat's ${preset} sandbox.`);
+    const limit = limitToChat(sandboxMode(ctx, config), savedChat.permissionPreset);
+    if (limit.notice) {
+      ctx = { ...ctx, flags: { ...ctx.flags, sandbox: limit.mode } };
+      if (ctx.desktop) ctx.desktop.onNotice?.(limit.notice);
+      else line(ctx.stderr, limit.notice);
     }
     const saved = savedChat.model;
     if (!ctx.desktop && saved && !["provider", "base-url", "profile"].some(name => stringFlag(ctx.flags, name))) {

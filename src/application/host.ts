@@ -278,6 +278,7 @@ export async function runApplicationHost(options: {
                   ...(agent ? { initialTool: { id: randomUUID(), name: "task", args: { agent, prompt } } } : {}),
                   sources: project?.sources.map((source) => ({ ...source, scope: "project" as const })),
                   ui: { onEvent: async (value) => event("ui", value, runId) },
+                  onNotice: (text) => event("notice", text, runId),
                   onSession: (id) => event("session", { id }, runId),
                   onMessage: (value) => event("message", value, runId),
                   onAssistantStart: (turn) => event("assistantStart", { turn }, runId),

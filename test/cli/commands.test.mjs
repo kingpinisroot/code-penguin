@@ -338,7 +338,7 @@ test("terminal resume intersects saved access with the terminal sandbox", async 
       "--sandbox", sandbox, "--yes", "--json", 'write to "' + target + '" with test']);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(existsSync(join(root, target)), writes, target);
-    if (preset === "read-only") assert.match(result.stderr, /chat's read-only/);
+    if (preset === "read-only") assert.match(result.stderr, /This chat is set to Read Only/);
   }
 });
 
