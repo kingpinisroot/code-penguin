@@ -4,6 +4,7 @@ import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { killableEnv } from "./fixtures/childProcess.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DESKTOP_TOP_LEVEL = [
@@ -46,4 +47,21 @@ test("the npm package contains no source maps, stale desktop files or internal n
   for (const path of paths) {
     assert.doesNotMatch(path, /^(site|\.local|\.github)\//, `must not be published: ${path}`);
   }
+});
+
+test("the test preload keeps the desktop bundle's source map for coverage", { timeout: 60_000 }, () => {
+  const preload = join(ROOT, "test", "fixtures", "preserve-source-maps.mjs");
+  const script = `
+    import { findSourceMap } from "node:module";
+    import { fileURLToPath, pathToFileURL } from "node:url";
+    const file = pathToFileURL(process.cwd() + "/dist/desktop/server.mjs").href;
+    await import(file);
+    const map = findSourceMap(fileURLToPath(file));
+    console.log(map?.payload.sources.join("\\n") ?? "");
+  `;
+  const result = spawnSync(process.execPath, ["--enable-source-maps", "--import", "tsx", "--import", preload,
+    "--input-type=module", "--eval", script], { cwd: ROOT, env: killableEnv(), encoding: "utf8", timeout: 50_000 });
+  assert.equal(result.status, 0, `preload check failed\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  assert.match(result.stdout, /\/src\/desktop\/server\.ts\b/);
+  assert.doesNotMatch(result.stdout, /\/dist\/desktop\/server\.mjs\b/);
 });

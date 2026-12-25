@@ -59,7 +59,7 @@
     "watch": "node build.js --watch",
     "typecheck": "tsc --noEmit",
     "pretest": "node build.js",
-    "test": "sh -c 'exec tsx --test \"$@\" \"test/**/*.test.mjs\"' --",
+    "test": "sh -c 'exec node --enable-source-maps --import tsx --import ./test/fixtures/preserve-source-maps.mjs --test \"$@\" \"test/**/*.test.mjs\"' --",
     "start": "node bin/penguin.js",
     "desktop": "electron dist/electron/main.mjs",
     "package:linux-tui": "bash scripts/package-tui.sh",

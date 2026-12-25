@@ -58,14 +58,16 @@ jobs:
           node --check dist/electron/main.mjs
           node --check dist/electron/preload.cjs
       - name: Run the routine tests with coverage
-        # Calls tsx directly: npm test would build again. Browser tests skip here and run in desktop-browser.
+        # Calls node --import tsx directly: npm test would build again. Browser tests skip here and run in desktop-browser.
+        # The preload keeps the desktop bundle's source map so coverage reaches src/desktop too.
         # Baseline on 2026-12-22 (Node 24.24.0, no browser): 84.57% lines, 82.70% branches, 81.26% functions.
         # Each threshold sits 4 to 5 points lower. That absorbs differences between machines (installed
         # CLIs, timing) but still catches a sizeable untested change. Raise them as coverage grows.
         # Only src files that a test loads are counted.
         run: |
-          npx tsx --test --experimental-test-coverage \
+          node --enable-source-maps --import tsx --import ./test/fixtures/preserve-source-maps.mjs --test --experimental-test-coverage \
             --test-coverage-include='src/**' \
+            --test-coverage-include='dist/desktop/server.mjs' \
             --test-coverage-lines=80 \
             --test-coverage-branches=78 \
             --test-coverage-functions=77 \
