@@ -138,6 +138,8 @@ export interface MainOptions {
     onSession?: (id: string) => void | Promise<void>;
     onMessage?: (message: { event: SessionEvent; eventIndex: number; hasPreviousUser: boolean; turn?: number }) => void;
     onAssistantStart?: (turn: number) => void;
+    /** A tool call before its hooks run (AgentLoopOptions.onToolPrepare). */
+    onToolPrepare?: (call: ProviderToolCall) => void;
     onReasoning?: (turn: number, text: string) => void;
     /** Readable reasoning as appended deltas; preferred over cumulative onReasoning snapshots. */
     onReasoningDelta?: (turn: number, delta: string) => void;

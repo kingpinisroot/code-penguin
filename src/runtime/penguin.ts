@@ -71,6 +71,7 @@ export const penguinRuntime = defineRuntime({
         } },
         onSession: turn.onThread,
         onAssistantStart: (index) => turn.onEvent({ type: "start", turn: index }),
+        onToolPrepare: ({ id, name, args }) => turn.onEvent({ type: "tool_prepare", id, name, args }),
         // Appended deltas: no cumulative snapshot is rebuilt per chunk.
         onReasoningDelta: (index, delta) => turn.onEvent({ type: "reasoning", turn: index, delta }),
         onDelta: (delta, index) => turn.onEvent({ type: "text", turn: index, delta }),

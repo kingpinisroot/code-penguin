@@ -209,6 +209,7 @@ export async function runOneTool(
   const { signal } = ctx.opts;
   if (signal?.aborted) return toolError(call, "Run stopped");
   const started = Date.now();
+  if (ctx.hooks.has("tool_start") || ctx.hooks.has("pre_tool")) ctx.opts.onToolPrepare?.(call);
   // Run tool_start hook
   await ctx.hooks.run("tool_start", { toolName: call.name, args: call.args, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
   if (signal?.aborted) return toolError(call, "Run stopped");
@@ -226,7 +227,7 @@ export async function runOneTool(
       turn: ctx.turns,
     }, signal);
     // The pre_tool hook may redirect a path (for example writeFile a.txt -> b.txt). Report the
-    // effective arguments before the tool runs, so the turn checkpoint snapshots the real target.
+    // effective arguments before the tool runs, so the turn checkpoint also snapshots the real target.
     const effective = extractTransformedArgs(pre.transformedData) ?? call.args;
     await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: effective,
       display: toolStartDisplay(call.name, effective) } });

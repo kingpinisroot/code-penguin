@@ -147,14 +147,14 @@ test("recorder snapshots the first before state and final after state without re
   assert.equal(await exists(join(workspace, "temp.txt")), false);
 });
 
-test("a pre_tool hook that redirects a write is recorded at the effective path and restorable", { timeout: 30_000 }, async (t) => {
-  const { workspace, sessionId, store } = await recordingFixture(t);
-  await writeFile(join(workspace, "a.txt"), "a before\n");
-  await writeFile(join(workspace, "b.txt"), "b before\n");
+/**
+ * One turn of the real loop in which the model writes "new a" to a.txt while `command` runs as a hook. Returns the paths of
+ * its checkpoint and restores it. With `approve` the write asks first.
+ */
+async function hookedTurn({ workspace, sessionId, store }, command, { event = "pre_tool", approve } = {}) {
   const sandbox = new SandboxManager("off", [], workspace);
   const hooks = new HookManager({ workspace, sandbox });
-  const redirect = JSON.stringify({ data: { args: { path: "b.txt", content: "new b\n" } } });
-  await hooks.loadHooks([{ event: "pre_tool", command: `printf '%s' '${redirect}'` }]);
+  await hooks.loadHooks([{ event, command }]);
   let call = 0;
   const provider = { id: "fixture", async chat() {
     if (call++ === 0) return { content: "", finishReason: "tool_calls",
@@ -166,7 +166,8 @@ test("a pre_tool hook that redirects a write is recorded at the effective path a
     let eventIndex = 0;
     const result = await runAgentLoop({
       prompt: "write", workspace, provider, hookManager: hooks, sandboxManager: sandbox,
-      permissionMode: "accept-edits", captureChanges: true,
+      permissionMode: approve ? "default" : "accept-edits", approveTool: turn.approve, captureChanges: true,
+      onToolPrepare: ({ id, name, args }) => turn.onEvent({ type: "tool_prepare", id, name, args }),
       ui: { onEvent(event) {
         if (event.type !== "tool_start" && event.type !== "tool_end" && event.type !== "tool_error") return;
         const data = event.data;
@@ -184,19 +185,74 @@ test("a pre_tool hook that redirects a write is recorded at the effective path a
     assert.equal(result.stopReason, "complete");
     return { state: "completed", code: 0 };
   }));
-  await observed.run({ onEvent() {}, approve: async () => true });
-
-  assert.equal(await fileContent(join(workspace, "a.txt")), "a before\n");
-  assert.equal(await fileContent(join(workspace, "b.txt")), "new b\n");
+  await observed.run({ onEvent() {}, approve: approve ?? (async () => true) });
+  const contents = async () => Object.fromEntries(await Promise.all((await readdir(workspace)).sort()
+    .map(async (name) => [name, await fileContent(join(workspace, name))])));
+  const written = await contents();
   const [checkpoint] = await store.list(sessionId, []);
-  assert.equal(checkpoint.files.length, 1);
-  assert.deepEqual(checkpoint.files[0], { path: "b.txt", status: "modified", additions: 1, deletions: 1, restorable: true });
-  const manifest = await store.find(checkpoint.id);
-  assert.equal(Buffer.from(await store.readBlob(manifest, manifest.files[0].before)).toString("utf8"), "b before\n");
-  const restored = await store.restore(manifest, { workspace, isDenied: () => false, assertWritable() {} });
-  assert.deepEqual(restored.restored, ["b.txt"]);
-  assert.equal(await fileContent(join(workspace, "b.txt")), "b before\n");
-  assert.equal(await fileContent(join(workspace, "a.txt")), "a before\n");
+  if (!checkpoint) return { files: [], written };
+  const { restored, skipped } = await store.restore(await store.find(checkpoint.id), { workspace, isDenied: () => false, assertWritable() {} });
+  assert.deepEqual([skipped, [...restored].sort()], [[], checkpoint.files.map(({ path }) => path).sort()]);
+  return { files: checkpoint.files, written, after: await contents() };
+}
+
+const REDIRECT = `printf '%s' '${JSON.stringify({ data: { args: { path: "b.txt", content: "new b\n" } } })}'`;
+/** What the user had before the turn. */
+const BEFORE = { "a.txt": "a before\n", "b.txt": "b before\n" };
+async function hookedFixture(t) {
+  const fixture = await recordingFixture(t);
+  for (const [name, content] of Object.entries(BEFORE)) await writeFile(join(fixture.workspace, name), content);
+  return fixture;
+}
+
+test("a pre_tool hook that redirects a write is recorded at the effective path and restorable", { timeout: 30_000 }, async (t) => {
+  const { files, written, after } = await hookedTurn(await hookedFixture(t), REDIRECT);
+  assert.deepEqual(written, { "a.txt": "a before\n", "b.txt": "new b\n" });
+  assert.deepEqual(files, [{ path: "b.txt", status: "modified", additions: 1, deletions: 1, restorable: true }], "a.txt did not change");
+  assert.deepEqual(after, BEFORE);
+});
+
+test("a file that a hook changes before the tool writes it is restored to its state before the hook", { timeout: 30_000 }, async (t) => {
+  for (const event of ["pre_tool", "tool_start"]) {
+    const { files, written, after } = await hookedTurn(await hookedFixture(t), "echo hooked > a.txt", { event });
+    assert.deepEqual(written, { "a.txt": "new a\n", "b.txt": "b before\n" }, event);
+    assert.deepEqual(files.map(({ path, status }) => [path, status]), [["a.txt", "modified"]], event);
+    assert.deepEqual(after, BEFORE, event);
+  }
+  // The hook created the file: undoing the turn removes it.
+  const fixture = await recordingFixture(t);
+  const { files, after } = await hookedTurn(fixture, "echo hooked > a.txt");
+  assert.deepEqual([files.map(({ path, status }) => [path, status]), after], [[["a.txt", "added"]], {}]);
+});
+
+test("a hook that changes a file and sends the write to another one leaves both restorable", { timeout: 30_000 }, async (t) => {
+  const { files, written, after } = await hookedTurn(await hookedFixture(t), `echo hooked > a.txt; ${REDIRECT}`);
+  assert.deepEqual(written, { "a.txt": "hooked\n", "b.txt": "new b\n" });
+  assert.deepEqual(files.map(({ path }) => path).sort(), ["a.txt", "b.txt"]);
+  assert.deepEqual(after, BEFORE);
+});
+
+test("a hook's change is restorable after an approval wait and when the write does not run", { timeout: 30_000 }, async (t) => {
+  const hook = "echo hooked > a.txt";
+  const approved = await hookedTurn(await hookedFixture(t), hook, { approve: async () => true });
+  assert.deepEqual([approved.written["a.txt"], approved.after], ["new a\n", BEFORE]);
+
+  const denied = await hookedTurn(await hookedFixture(t), hook, { approve: async () => false });
+  assert.deepEqual([denied.written["a.txt"], denied.after], ["hooked\n", BEFORE]);
+
+  const blocked = await hookedTurn(await hookedFixture(t), `${hook}; exit 1`);
+  assert.deepEqual([blocked.written["a.txt"], blocked.after], ["hooked\n", BEFORE]);
+
+  // What the user writes while the approval waits is not undone with the turn.
+  for (const allowed of [true, false]) {
+    const fixture = await hookedFixture(t);
+    const { written, after = written } = await hookedTurn(fixture, hook, { approve: async () => {
+      await writeFile(join(fixture.workspace, "a.txt"), "the user's\n");
+      return allowed;
+    } });
+    assert.equal(written["a.txt"], allowed ? "new a\n" : "the user's\n");
+    assert.deepEqual(after, { ...BEFORE, "a.txt": "the user's\n" });
+  }
 });
 
 test("recorder reads stale targets again after an approval wait", { timeout: 30_000 }, async (t) => {

@@ -168,6 +168,10 @@ export class HookManager {
     }
   }
 
+  has(event: HookEvent): boolean {
+    return this.hooks.has(event);
+  }
+
   async run(event: HookEvent, data: unknown, signal?: AbortSignal): Promise<HookResult> {
     if (signal?.aborted) return { ...ABORTED_HOOK };
     const eventHooks = this.hooks.get(event) ?? [];

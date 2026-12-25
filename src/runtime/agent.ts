@@ -102,6 +102,8 @@ export type RuntimeEvent =
       /** Structured item fields (web search query or opened page, MCP server/tool/arguments/result). */
       details?: RuntimeActivityDetails;
       nativeEvent?: { type: string; data: unknown } }
+  /** A native tool call before its hooks run, for the turn checkpoint only. Raw arguments: never sent to a client. */
+  | { type: "tool_prepare"; id: string; name: string; args: Record<string, unknown> }
   | { type: "configuration"; configuration: RuntimeConfiguration }
   | { type: "usage"; metadata: ResponseMetadata };
 

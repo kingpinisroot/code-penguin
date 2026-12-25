@@ -135,6 +135,11 @@ export interface AgentLoopOptions {
   /** Record bounded change artifacts for built-in file-writing tools. */
   captureChanges?: boolean;
   onAssistantStart?: (turn: number) => void;
+  /**
+   * A call as the model proposed it, before its hooks run. Only called when hooks are configured: they may change the call's
+   * files, and a turn checkpoint keeps the state before that. Not called for the calls of a helper.
+   */
+  onToolPrepare?: (call: ProviderToolCall) => void;
   onDelta?: (content: string, turn: number) => void;
   onReasoning?: (turn: number, text: string) => void;
   /** Readable reasoning as appended deltas (O(1) per chunk). */

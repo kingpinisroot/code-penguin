@@ -420,6 +420,7 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
         signal,
         onMessage,
         onAssistantStart: desktop?.onAssistantStart,
+        onToolPrepare: desktop?.onToolPrepare,
         onDelta: desktop?.onDelta,
         onReasoning: desktop?.onReasoning,
         onReasoningDelta: desktop?.onReasoningDelta,
