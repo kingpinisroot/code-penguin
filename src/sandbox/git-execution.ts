@@ -32,11 +32,24 @@ export interface GitExecution {
 /** How long an answer is reused. Agents cannot change Git's configuration; the user can, in a terminal. */
 const CACHE_MS = 5000;
 const CACHE_ENTRIES = 256;
-const cache = new Map<string, { until: number; value: GitExecution }>();
+type Cache<T> = Map<string, { until: number; value: T }>;
+const cache: Cache<GitExecution> = new Map();
+const pathsCache: Cache<readonly string[]> = new Map();
 
 /** For tests that change a repository's configuration between two checks. */
 export function clearGitExecutionCache(): void {
   cache.clear();
+  pathsCache.clear();
+}
+
+function remembered<T>(answers: Cache<T>, directory: string, read: () => T): T {
+  const cached = answers.get(directory);
+  if (cached && cached.until > Date.now()) return cached.value;
+  const value = read();
+  answers.delete(directory);
+  if (answers.size >= CACHE_ENTRIES) answers.delete(answers.keys().next().value!);
+  answers.set(directory, { until: Date.now() + CACHE_MS, value });
+  return value;
 }
 
 /** The user's environment without variables that point Git at another repository or configuration. */
@@ -63,13 +76,7 @@ const expandHome = (value: string) => value === "~" || value.startsWith("~/") ? 
  * system configuration count too. Nothing is executed; both commands only read configuration.
  */
 export function gitExecution(directory: string): GitExecution {
-  const cached = cache.get(directory);
-  if (cached && cached.until > Date.now()) return cached.value;
-  const value = readGitExecution(directory);
-  cache.delete(directory);
-  if (cache.size >= CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
-  cache.set(directory, { until: Date.now() + CACHE_MS, value });
-  return value;
+  return remembered(cache, directory, () => readGitExecution(directory));
 }
 
 /**
@@ -121,14 +128,26 @@ export function isGitFolder(relative: string, names: string[] | ((name: string) 
   return has("objects") && has("refs") && (has("config") || relative.split(path.sep).includes(".git"));
 }
 
-const MAX_EXECUTION_SCAN_ENTRIES = 150_000;
+/**
+ * Every folder is listed, dependencies too: a repository can lie in any of them. A million entries take about a second, and
+ * large monorepos have that many, so this only stops a scan that would hold up the app for long.
+ */
+const MAX_EXECUTION_SCAN_ENTRIES = 3_000_000;
+
+/** What a .git folder stores by name or hash, often more entries than the project itself has. No repository lies in there. */
+const GIT_DATA_FOLDERS: ReadonlySet<string> = new Set(["objects", "refs", "logs"]);
 
 /**
  * Places inside `workspace` that Git takes hooks or configuration from, besides its own metadata folders: for a runtime
- * whose sandbox protects .git itself but does not read `core.hooksPath` or includes.
+ * whose sandbox protects .git itself but does not read `core.hooksPath` or includes. A turn keeps the answer it started with
+ * for much longer than the cache does.
  */
-export function gitExecutionPaths(workspace: string): string[] {
+export function gitExecutionPaths(workspace: string): readonly string[] {
   const root = realOf(workspace);
+  return remembered(pathsCache, root, () => readGitExecutionPaths(root));
+}
+
+function readGitExecutionPaths(root: string): string[] {
   // A .git file identifies the checkout of a submodule or separate Git directory. Query both the
   // checkout and the metadata folder so Git can resolve worktree-relative paths in their own context.
   const repositories = new Set([root]);
@@ -148,10 +167,14 @@ export function gitExecutionPaths(workspace: string): string[] {
     if (entriesScanned > MAX_EXECUTION_SCAN_ENTRIES) throw new Error("Workspace exceeds the sandbox inspection limit.");
     const names = entries.map(({ name }) => name);
     if (names.includes(".git")) repositories.add(folder);
-    if (isGitFolder(path.relative(root, folder), names)) {
-      repositories.add(path.basename(folder) === ".git" ? path.dirname(folder) : folder);
+    const relative = path.relative(root, folder);
+    const gitFolder = isGitFolder(relative, names);
+    if (gitFolder) repositories.add(path.basename(folder) === ".git" ? path.dirname(folder) : folder);
+    // Only below .git: elsewhere an agent could complete such a layout around a folder of real repositories to hide them.
+    const holdsGitData = gitFolder && relative.split(path.sep).includes(".git");
+    for (const entry of entries) {
+      if (entry.isDirectory() && !(holdsGitData && GIT_DATA_FOLDERS.has(entry.name))) pending.push(path.join(folder, entry.name));
     }
-    for (const entry of entries) if (entry.isDirectory()) pending.push(path.join(folder, entry.name));
   }
   if (repositories.size > 257) throw new Error("Too many Git checkouts to protect.");
   const paths = [...repositories].flatMap((repository) => {

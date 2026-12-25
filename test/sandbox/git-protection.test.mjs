@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 
 import { clearGitExecutionCache, gitExecution, gitExecutionPaths } from "../../src/sandbox/git-execution.ts";
+import { nativeFsSync } from "../../src/sandbox/native-fs.ts";
 import { parseConfigList, serializeConfig } from "../../src/sandbox/git-metadata.ts";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { bash } from "../../src/tools/bash.ts";
@@ -421,6 +422,50 @@ test("gitExecutionPaths skips unreadable subdirectories and protects root hooks"
   const sub = join(workspace, "sub");
   await mkdir(sub);
   assert.ok(gitExecutionPaths(sub).includes(sub));
+});
+
+test("a project with more than 150,000 files keeps its hooks, includes and nested repositories protected", async (t) => {
+  const context = await setup(t);
+  const { workspace } = context;
+  const fill = async (folder, folders, files) => {
+    const names = Array.from({ length: folders }, (_, index) => `${folder}/${index.toString(16).padStart(2, "0")}`);
+    await Promise.all(names.map((name) => mkdir(join(workspace, name), { recursive: true })));
+    execFileSync("xargs", ["-0", "-P4", "-n5000", "touch"], { cwd: workspace,
+      input: names.flatMap((name) => Array.from({ length: files }, (_, index) => `${name}/${index}`)).join("\0") });
+  };
+  await fill("node_modules/large/lib", 152, 1000);
+  await fill(".git/objects", 16, 10);
+  await mkdir(join(workspace, ".husky", "_"), { recursive: true });
+  host(workspace, "config", "core.hooksPath", ".husky/_");
+  // Repositories a dependency tree can hold: a Git dependency, a bare one, and one below a folder that only looks like Git's.
+  const dependency = join(workspace, "node_modules", "large", "vendor", "dependency");
+  host(workspace, "init", "-q", dependency);
+  host(dependency, "config", "include.path", "../team.gitconfig");
+  await writeFile(join(dependency, "team.gitconfig"), "[core]\n\thooksPath = scripts\n");
+  host(workspace, "init", "-q", "--bare", "node_modules/large/bare.git");
+  const lookalike = join(workspace, "packages");
+  await mkdir(join(lookalike, "refs"), { recursive: true });
+  for (const file of ["HEAD", "config"]) await writeFile(join(lookalike, file), file === "HEAD" ? "ref: refs/heads/main\n" : "");
+  host(workspace, "init", "-q", "packages/objects/app");
+  host(join(lookalike, "objects", "app"), "config", "core.hooksPath", "hooks");
+  clearGitExecutionCache();
+
+  const listing = t.mock.method(nativeFsSync, "readdirSync");
+  const paths = gitExecutionPaths(workspace);
+  const listed = listing.mock.calls.map(({ arguments: [folder] }) => relative(workspace, folder));
+  for (const file of [".husky", "node_modules/large/vendor/dependency/team.gitconfig", "node_modules/large/vendor/dependency/scripts",
+    "node_modules/large/bare.git/hooks", "packages/objects/app/hooks"]) assert.ok(paths.includes(join(workspace, file)), file);
+  assert.deepEqual(listed.filter((folder) => /(^|\/)\.git\/(objects|refs|logs)/.test(folder)), [], "Git's own data is not searched");
+
+  // The answer is kept for a moment, until it is cleared.
+  listing.mock.resetCalls();
+  host(workspace, "init", "-q", "later");
+  assert.equal(gitExecutionPaths(workspace), paths);
+  assert.equal(listing.mock.callCount(), 0);
+  clearGitExecutionCache();
+  assert.ok(gitExecutionPaths(workspace).includes(join(workspace, "later", ".git", "hooks")));
+  // Faster than the cleanup every test has.
+  execFileSync("sh", ["-c", "ls -d large/lib/* | xargs -P4 -n40 rm -rf"], { cwd: join(workspace, "node_modules") });
 });
 
 test("partial Git fixtures allow ordinary files without permitting metadata creation", async (t) => {
