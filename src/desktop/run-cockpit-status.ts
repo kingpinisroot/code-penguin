@@ -1,4 +1,5 @@
 import type { ProviderStatus } from "../llm/provider.js";
+import { describeRunEnd, nativeRunLimit, type RunEnd } from "../sessions/run-end.js";
 import type { HelperAgent } from "./chat-activity.js";
 import type { RuntimeId, StreamListener } from "./renderer-types.js";
 import type {
@@ -37,18 +38,20 @@ export const isBackoff = (data: RecoveryEvent) => data.kind === "provider_backof
 
 export function resultLimit(result: RunResultEvent, runtime: RuntimeId): CockpitLimit | null {
   if (result.limit) return { ...result.limit, runtime };
-  if (result.stopReason === "truncated") return { kind: "output", source: "provider", continuable: true, runtime };
-  if (result.stopReason === "max-turns") return { kind: "turns", source: runtime === "penguin" ? "application" : "provider",
-    continuable: true, runtime, ...result.turnLimit };
-  return null;
+  if (result.stopReason === "max-turns" && runtime !== "penguin") return { kind: "turns", source: "provider", continuable: true, runtime };
+  const limit = nativeRunLimit(result);
+  return limit ? { ...limit, runtime } : null;
 }
 
-export function limitText(limit: CockpitLimit, runtimeNames: Record<string, string>): string {
-  if (limit.kind === "context") return "This conversation is too long for the model’s context window. Reduce the context before retrying.";
-  if (limit.kind === "output") return "The provider truncated the response at its output limit.";
-  if (limit.source === "provider") return (runtimeNames[limit.runtime ?? ""] ?? "The agent") + " reached its own turn limit.";
-  return "Reached the Penguin turn limit" + (limit.maxTurns ? " (" + limit.maxTurns + " turns)" : "") + ". Adjust it in Settings.";
-}
+export const limitText = (limit: CockpitLimit, runtimeNames: Record<string, string>) =>
+  describeRunEnd({ state: "failed", reason: limit.kind, limit }, { external: limit.runtime !== "penguin", label: runtimeNames[limit.runtime ?? ""] }).text;
+
+/** What the note above the composer tells about the end of a run. */
+export const endNote = (end: RunEnd | undefined, runtime: RuntimeId) => ({
+  limit: end?.limit ? { ...end.limit, runtime } : null,
+  paused: end?.state === "paused" ? { turns: end.turns, skippedToolCalls: 0 } : null,
+  loopGuard: end?.reason === "loop-guard",
+}) satisfies Partial<CockpitView>;
 
 export type RunStatusUi = ReturnType<typeof mountRunStatus>;
 
@@ -308,15 +311,15 @@ export function mountRunStatus(deps: RunCockpitDeps, runCommand: (text: string) 
       syncReasoningControls(true);
       if (state.boot) syncDraft();
     } else if (!running && loopGuard) {
-      box.append(el("span", "Stopped after repeated identical tool errors. Review the last action before continuing."),
+      box.append(el("span", describeRunEnd({ state: "failed", reason: "loop-guard" }).text),
         button("Continue", () => runCommand("/continue")));
     }
     if (running && deps.currentView.gap) box.append(el("span", "Some live updates were missed. The saved chat will refresh when this run ends."));
     if (info) box.append(el("span", info));
     if (limit) {
       box.append(el("span", limitText(limit, deps.runtimeNames)));
-      if (limit.skippedToolCalls) box.append(el("span", limit.skippedToolCalls === 1 ? "1 proposed action was not run."
-        : limit.skippedToolCalls + " proposed actions were not run."));
+      const skipped = "skippedToolCalls" in limit && limit.skippedToolCalls;
+      if (skipped) box.append(el("span", skipped === 1 ? "1 proposed action was not run." : skipped + " proposed actions were not run."));
       if (!running) {
         if (limit.kind === "context") {
           if (runtimeInfo()!.features.commands) box.append(button("Compact", () => runCommand("/compact")));

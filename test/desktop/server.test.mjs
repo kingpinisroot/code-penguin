@@ -210,7 +210,6 @@ test("desktop edits and regenerates in place and forks into a separate chat", { 
 
   const original = await (await send(`/api/sessions/${created.id}`)).json();
   const userIndex = original.events.findIndex((event) => event.role === "user");
-  const assistantIndex = original.events.findIndex((event) => event.role === "assistant");
   const usage = await (await send(`/api/sessions/${created.id}/usage`)).json();
   assert.equal(usage.tokenUsage.availability, "available");
   assert.ok(Object.keys(usage.tokenUsage.estimated).length > 0);
@@ -226,6 +225,9 @@ test("desktop edits and regenerates in place and forks into a separate chat", { 
   assert.equal(editedRun.status, 200);
   for await (const _chunk of editedRun.body) { /* drain the branch run */ }
 
+  // The run that answers the edited message has marked its start before the answer.
+  const { events } = await (await send(`/api/sessions/${created.id}`)).json();
+  const assistantIndex = events.findIndex((event) => event.role === "assistant");
   const regenerated = await send(`/api/sessions/${created.id}/regenerate`, "POST", { eventIndex: assistantIndex });
   assert.equal(regenerated.status, 200);
   const regenEvents = (await regenerated.text()).trim().split("\n").map((line) => JSON.parse(line));

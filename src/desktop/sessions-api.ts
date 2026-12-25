@@ -93,8 +93,8 @@ export interface SessionRouteContext {
   worktreeView(worktree: SessionWorktree, runWorkspace: string): object;
   /** A chat left its worktree: its streams and preview follow the project folder. */
   chatFolderChanged(sessionId: string, folder: string): void;
-  /** The conversation as the renderer sees it. */
-  sessionPayload(session: Session): object;
+  /** The conversation as the renderer sees it. `idle`: the caller holds the chat's lease itself, so no run works in it. */
+  sessionPayload(session: Session, idle?: boolean): Promise<object>;
   permissionView(session: Session | undefined, requestedProject?: string): Promise<object>;
   forkConversation(source: Session, eventIndex?: number, requestedTitle?: string): Promise<Session>;
   inventoryFor(config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences): Promise<{
@@ -209,7 +209,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
           scope: { ...scope, trusted }, projectId: project.id, chatId: id, force: input.force === true })));
         await setSessionWorktree(session, undefined, project.workspace);
         chatFolderChanged(id, worktree.path);
-        payload = { ...result, session: sessionPayload(session) };
+        payload = { ...result, session: await sessionPayload(session, true) };
       } finally { await release(); }
     } finally { ctx.deleting = false; }
     json(response, payload);
@@ -285,7 +285,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       if (!await selectResponseVariant(session, Number(eventIndex), Number(variant))) {
         throw new RequestError(404, "Response variant not found.");
       }
-      json(response, sessionPayload(session));
+      json(response, await sessionPayload(session));
     } finally { ctx.deleting = false; }
     return true;
   }
@@ -323,12 +323,12 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       if (action === "fork") {
         const branch = await forkConversation(source, wholeChat ? undefined : index,
           typeof input.title === "string" ? input.title.trim() : undefined);
-        json(response, { ...sessionPayload(branch), continueSession: false }, 201);
+        json(response, { ...await sessionPayload(branch), continueSession: false }, 201);
       } else {
         const release = await claimSession(id, randomUUID());
         try { await editSessionMessage(source, index, input.content as string); }
         finally { await release(); }
-        json(response, { ...sessionPayload(source), continueSession: true });
+        json(response, { ...await sessionPayload(source), continueSession: true });
       }
     } finally { ctx.deleting = false; }
     return true;
@@ -368,7 +368,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
             throw new RequestError(500, "The files were restored, but the conversation could not record it.", "audit_failed", { ...result });
           }
         }
-        payload = { ...result, session: sessionPayload(session) };
+        payload = { ...result, session: await sessionPayload(session, true) };
       } finally { await release(); }
     } finally { ctx.deleting = false; }
     // Answered once the lease is free, so an immediate next restore is not refused as busy.
@@ -488,7 +488,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       const session = await sessionById(switchRoute[1]);
       const previous = runtimeLink(session.events);
       if ((previous?.runtime ?? defaultRuntime.id) === runtime.id) {
-        json(response, sessionPayload(session));
+        json(response, await sessionPayload(session, true));
         return true;
       }
       const { runPrefs, runWorkspace, project } = chatContext(undefined, session);
@@ -530,7 +530,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
           runtimeConfiguration: opened.configuration });
       await release();
       release = undefined;
-      json(response, sessionPayload(session));
+      json(response, await sessionPayload(session));
     } finally {
       try { await release?.(); }
       finally { runs.end(id); }
@@ -575,7 +575,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
         response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8" });
         response.end(exportSessionMarkdown(session, { runInProgress: running }));
       } else {
-        json(response, sessionPayload(session));
+        json(response, await sessionPayload(session));
       }
       return true;
     }

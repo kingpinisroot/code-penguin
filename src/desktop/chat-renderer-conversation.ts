@@ -1,3 +1,4 @@
+import { describeRunEnd, runNeedsLook } from "../sessions/run-end.js";
 import type { TurnRecord } from "./activity-panel.js";
 import type { MessageActions } from "./chat-renderer-actions.js";
 import type { Messages } from "./chat-renderer-messages.js";
@@ -33,9 +34,9 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
   { responseNode, recoveryNotice }: MessageActions, messages: Messages, tools: ToolRows) {
   const {
     $, el, button, icon, state, request, notice, mountTurnRail, conversationTurns, retainedTurns, activityDisclosures, addActivityTime,
-    appendActivity, conversationActivity, elapsedTime, formatDuration, openActivity, startActivity, guidanceQueue, formatModelName,
-    latestModel, displayResponseIdentity, backgroundDelivery, modelOptions, choices, chatFind, activeRuntime, segmentStart, runtimeLogo,
-    syncDraft, outcomes, autoDrafts, guidanceCards, runFor, renderHelperStrip, restoredStatus, resultLimit, renderRunNote, composerKey, contextFiles,
+    appendActivity, conversationActivity, elapsedTime, formatDuration, openActivity, startActivity, guidanceQueue,
+    latestModel, displayResponseIdentity, backgroundDelivery, modelOptions, choices, chatFind, activeRuntime, runtimeNames, runtimeLogo,
+    syncDraft, outcomes, autoDrafts, guidanceCards, runFor, renderHelperStrip, restoredStatus, endNote, renderRunNote, composerKey, contextFiles,
     snapshotPrompt, discardUnusedPastes, restorePrompt, focusComposer, clearRecall,
   } = deps;
   const {
@@ -178,17 +179,14 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
   }
 
   function restoreTerminalState(view: ConversationView, session?: ChatSession | null) {
-    const last = session?.events?.slice(segmentStart()).findLast(event => event.runtimeState);
-    if (last?.stopReason === "paused") view.paused = { turns: last.turns, skippedToolCalls: 0 };
-    view.loopGuard = last?.stopReason === "loop-guard";
-    if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, session?.runtime ?? "penguin");
+    Object.assign(view, endNote(session?.runEnd, session?.runtime ?? "penguin"));
   }
 
   /** Render an idle chat with the end of its last turn: as this window remembers it, otherwise as the chat saved it. */
   function showOutcome(view: ConversationView, session?: ChatSession | null) {
     const outcome = outcomes.get(session?.id);
-    Object.assign(view, { limit: null, paused: null, loopGuard: false, error: "", info: "" } satisfies Partial<ConversationView>, outcome && {
-      limit: outcome.limit, paused: outcome.paused, loopGuard: outcome.loopGuard, error: outcome.error,
+    Object.assign(view, { error: "", info: "" } satisfies Partial<ConversationView>, outcome && {
+      ...endNote(outcome.end, outcome.runtime), paused: outcome.paused, error: outcome.error,
     });
     view.status.textContent = view.timing.textContent = "";
     if (!outcome) restoreTerminalState(view, session);
@@ -522,15 +520,17 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       const since = Date.parse(previousTimestamp!) - deps.clockOffset;
       startActivity(group, "", Number.isFinite(since) ? since - (elapsedTime(group) ?? 0) : undefined);
     }
-    const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
-    if ((!deps.currentView.running || deps.currentView.finished) && !deps.currentView.limit &&
-        !deps.currentView.loopGuard && !deps.currentView.paused && (terminal === "running" || terminal === "failed")) {
-      $("messages").append(recoveryNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
-        : "Connection interrupted. The runtime may have performed work before the disconnect.", deps.currentView.error));
-    } else if (terminal === "cancelled") $("messages").append(recoveryNotice(terminal, "Turn cancelled."));
-    if (terminal && !state.busy) $("run-status").textContent = deps.currentView.paused ? "Paused safely"
-      : deps.currentView.loopGuard ? "Repeated tool errors" : deps.currentView.limit ? "Limit reached"
-      : terminal === "running" ? "Interrupted" : formatModelName(terminal);
+    const end = deps.currentView.running && !deps.currentView.finished ? undefined : state.session?.runEnd;
+    if (end) {
+      const { runtime: ran = "penguin" } = state.session!;
+      const { status, text } = describeRunEnd(end, { external: ran !== "penguin", label: runtimeNames[ran] });
+      // Limits and repeated errors are explained above the composer.
+      const { limit, loopGuard, paused } = deps.currentView;
+      if (end.state === "cancelled" || (runNeedsLook(end) && !limit && !loopGuard && !paused)) {
+        $("messages").append(recoveryNotice(end.state, text, deps.currentView.error || end.error));
+      }
+      if (!state.busy) $("run-status").textContent = status;
+    }
     setEmpty(!$("messages").childElementCount);
     turnRail.sync();
     syncEarlier();

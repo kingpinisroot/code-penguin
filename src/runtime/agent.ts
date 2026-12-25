@@ -1,6 +1,7 @@
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
 import type { MainOptions } from "../cli.js";
 import type { SessionEvent } from "../sessions/index.js";
+import type { RunEnd } from "../sessions/run-end.js";
 import type { CapabilityAdapter } from "./capabilities.js";
 import type { SourceReference } from "../sources.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
@@ -61,6 +62,8 @@ export interface RuntimeTerminal {
   stopReason?: "max-turns" | "truncated" | "paused";
   /** The limit that ended the run, when one did. See src/desktop/TURN_LIMIT_CONTRACT.md. */
   limit?: RunLimit;
+  /** The same as recorded in the chat, once it is. */
+  end?: RunEnd;
 }
 
 /**

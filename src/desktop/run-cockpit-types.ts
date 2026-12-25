@@ -6,7 +6,8 @@ import type { TurnLimitStats } from "../core/loop.js";
 import type { ToolDisplay, ToolDisplayStatus } from "../core/tool-display.js";
 import type { desktopModelName, formatModelName } from "../llm/model-names.js";
 import type { ProviderStatus } from "../llm/provider.js";
-import type { RuntimeSelection } from "../runtime/agent.js";
+import type { RunLimit, RuntimeSelection } from "../runtime/agent.js";
+import type { RunEnd } from "../sessions/run-end.js";
 import type { StreamingRedactorUpdate } from "../sessions/streaming-redactor.js";
 import type { PanelActivity } from "./activity-panel.js";
 import type { HelperAgent } from "./chat-activity.js";
@@ -34,16 +35,8 @@ export interface RetryCountdown {
   show: (text?: string) => void;
 }
 
-/** Why a run ended early. Sessions and `result` events state only the stop reason, so the counters can be missing. */
-export interface CockpitLimit {
-  kind: "turns" | "output" | "context";
-  source: "application" | "provider";
-  continuable: boolean;
-  /** The runtime of the run that hit it. The chat may have another one selected by now. */
-  runtime?: RuntimeId;
-  maxTurns?: number;
-  skippedToolCalls?: number;
-}
+/** Why a run ended early, with the runtime that hit it. The chat may have another one selected by now. */
+export type CockpitLimit = RunLimit & { runtime?: RuntimeId };
 
 export interface PausedRun {
   turns?: number;
@@ -105,6 +98,8 @@ export interface CockpitView extends RunView {
   /** The pause request is on its way. */
   pausePending?: boolean;
   loopGuard?: boolean;
+  /** How the last run of this view ended. */
+  end?: RunEnd;
   completed?: boolean;
   /** ID of the run that already accepted this message. */
   recover?: string | false;
@@ -131,7 +126,10 @@ export interface CockpitView extends RunView {
 }
 
 /** What remains visible of a run after its view was replaced. */
-export type RunOutcomeRecord = Pick<CockpitView, "paused" | "loopGuard" | "limit" | "error" | "info"> & {
+export type RunOutcomeRecord = Pick<CockpitView, "paused" | "error" | "info"> & {
+  end: RunEnd;
+  runtime: RuntimeId;
+  /** The run status in words. A message that could not be sent has its own. */
   status: string | null;
   timing: string | null;
 };
@@ -181,7 +179,7 @@ export interface RunResultEvent {
   turns?: number;
   durationMs?: number;
   firstTokenMs?: number;
-  limit?: CockpitLimit;
+  limit?: RunLimit;
   turnLimit?: Partial<TurnLimitStats>;
 }
 

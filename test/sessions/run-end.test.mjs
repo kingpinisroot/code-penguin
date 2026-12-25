@@ -1,0 +1,217 @@
+// How the last run of a chat ended: what is written, what is read back from new and old chats, and the words for it.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { chatRunEnd, listedRunEnd } from "../../src/application/runEnds.ts";
+import { claimSessionRun } from "../../src/application/sessionRunLease.ts";
+import { appendSessionEvent, createSession, createSessionBranch, editSessionMessage, loadSession, readSessionHeader } from "../../src/sessions/index.ts";
+import {
+  describeRunEnd, lastRun, nativeRunEnd, readRunEnd, readRunEndSummary, runEndFields, runNeedsLook, runStartFields, terminalRunEnd,
+} from "../../src/sessions/run-end.ts";
+import { revertThread } from "../../src/sessions/threads.ts";
+
+const turnLimit = { segmentTurns: 5, maxTurns: 10, autoContinued: 1, autoContinueLimit: 1, reached: true, skippedToolCalls: 2 };
+const turns = { kind: "turns", source: "application", continuable: true, turns: 10, maxTurns: 10, segmentTurns: 5, autoContinued: 1,
+  autoContinueLimit: 1, skippedToolCalls: 2 };
+const output = { kind: "output", source: "provider", continuable: true };
+const context = { kind: "context", source: "provider", continuable: false };
+
+async function home(t) {
+  const dir = await mkdtemp(path.join(tmpdir(), "penguin-run-end-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+const user = (id) => ({ type: "user", role: "user", content: "Question", ...(id ? runStartFields(id) : {}) });
+const answer = { type: "assistant", role: "assistant", content: "Answer" };
+const endOf = (events, id = "chat") => lastRun(events, id)?.end;
+
+test("every stop reason of the native loop becomes one end, and the state older versions read stays the same", () => {
+  for (const [result, end, runtimeState] of [
+    [{ stopReason: "complete", turns: 2 }, { state: "completed" }, "completed"],
+    [{ stopReason: "paused", turns: 3 }, { state: "paused", turns: 3 }, "completed"],
+    [{ stopReason: "aborted" }, { state: "cancelled" }, "cancelled"],
+    [{ stopReason: "max-turns", turns: 10, turnLimit }, { state: "failed", reason: "turns", limit: turns }, "failed"],
+    [{ stopReason: "truncated" }, { state: "failed", reason: "output", limit: output }, "failed"],
+    [{ stopReason: "loop-guard" }, { state: "failed", reason: "loop-guard" }, "failed"],
+  ]) {
+    assert.deepEqual(nativeRunEnd(result), end);
+    assert.deepEqual(runEndFields(end), { runtimeState, runEnd: end });
+    // The file keeps it as JSON.
+    assert.deepEqual(readRunEnd(JSON.parse(JSON.stringify(end))), end);
+  }
+});
+
+test("what an external runtime reports becomes the same end, with a short error and no credential in it", () => {
+  assert.deepEqual(terminalRunEnd({ state: "completed" }), { state: "completed" });
+  assert.deepEqual(terminalRunEnd({ state: "cancelled", error: "aborted" }), { state: "cancelled" });
+  assert.deepEqual(terminalRunEnd({ state: "failed", stopReason: "truncated", limit: output }), { state: "failed", reason: "output", limit: output });
+  assert.deepEqual(terminalRunEnd({ state: "failed", limit: context, error: "too long" }),
+    { state: "failed", reason: "context", limit: context, error: "too long" });
+  const { error, ...end } = terminalRunEnd({ state: "failed", error: `Key sk-abcdefghijklmnopqrstuvwx was refused\n${"x".repeat(2000)}` });
+  assert.deepEqual(end, { state: "failed", reason: "error" });
+  assert.equal(error.length, 500);
+  assert.doesNotMatch(error, /sk-abc|\n/);
+});
+
+test("a damaged record is not trusted", () => {
+  for (const value of [undefined, null, "failed", [], {}, { state: "done" }, { state: 1 }]) assert.equal(readRunEnd(value), undefined);
+  assert.deepEqual(readRunEnd({ state: "failed", reason: "moon", limit: { kind: "moon" }, turns: "3", error: {}, extra: 1 }), { state: "failed" });
+  assert.deepEqual(readRunEnd({ state: "failed", reason: "turns", limit: { kind: "turns", source: "application", maxTurns: "9" } }).limit.maxTurns, 0);
+  // The state every version writes still counts.
+  assert.deepEqual(endOf([user("chat"), { type: "meta", runtimeState: "failed", runEnd: "?" }]), { state: "failed" });
+});
+
+test("chats of older versions keep the end that their fields describe", () => {
+  const cases = [
+    [{ runtimeState: "completed" }, { state: "completed" }],
+    [{ runtimeState: "completed", stopReason: "complete" }, { state: "completed" }],
+    [{ runtimeState: "completed", stopReason: "paused", turns: 4 }, { state: "paused", turns: 4 }],
+    [{ runtimeState: "cancelled", stopReason: "aborted" }, { state: "cancelled" }],
+    [{ runtimeState: "failed" }, { state: "failed" }],
+    [{ runtimeState: "failed", stopReason: "error" }, { state: "failed" }],
+    [{ runtimeState: "failed", stopReason: "loop-guard" }, { state: "failed", reason: "loop-guard" }],
+    [{ runtimeState: "failed", stopReason: "truncated" }, { state: "failed", reason: "output", limit: output }],
+    [{ runtimeState: "failed", stopReason: "max-turns", turns: 10, turnLimit }, { state: "failed", reason: "turns", limit: turns }],
+  ];
+  for (const [fields, end] of cases) {
+    assert.deepEqual(lastRun([user(), answer, { type: "meta", ...fields }], "chat"), { end, legacy: true });
+  }
+  // No end, no start: a chat of the plain terminal, or a fork. Nothing is claimed about it.
+  assert.equal(lastRun([user(), answer], "chat"), undefined);
+  assert.equal(lastRun([user()], "chat"), undefined);
+  // External runtimes have always marked their start.
+  assert.deepEqual(lastRun([{ ...user(), runtimeState: "running" }, { type: "meta", runtimeState: "running", vendorTurnId: "t" }], "chat"),
+    { startedAt: 0, legacy: true });
+});
+
+test("only the last run of the current runtime counts", () => {
+  const failed = { type: "meta", ...runEndFields({ state: "failed", reason: "error" }) };
+  const done = { type: "meta", ...runEndFields({ state: "completed" }) };
+  assert.deepEqual(endOf([user("chat"), failed, user("chat"), answer, done]), { state: "completed" });
+  assert.deepEqual(lastRun([user("chat"), failed, user("chat"), answer], "chat"), { startedAt: 2, legacy: false });
+  // A run that continues without a new message is a run too.
+  assert.deepEqual(lastRun([user("chat"), failed, { type: "meta", ...runStartFields("chat") }, answer], "chat"), { startedAt: 2, legacy: false });
+  // Events after the end, such as settings, change nothing.
+  assert.deepEqual(endOf([user("chat"), failed, { type: "meta", chatSettings: { goal: "x" } }]), { state: "failed", reason: "error" });
+  assert.equal(lastRun([user("chat"), failed, { type: "system" }, { type: "meta" }], "chat", 2), undefined);
+  // An undone message takes its run with it.
+  assert.deepEqual(endOf([user("chat"), done, { ...user("chat"), reverted: "undo" }]), { state: "completed" });
+});
+
+test("every end has its words, and only failures and interruptions ask for a look", () => {
+  const words = (end, runtime) => { const { status, text } = describeRunEnd(end, runtime); return [status, text]; };
+  assert.deepEqual(words({ state: "completed" }), ["Completed", ""]);
+  assert.deepEqual(words({ state: "paused" }), ["Paused safely", ""]);
+  assert.deepEqual(words({ state: "cancelled" }), ["Cancelled", "Turn cancelled."]);
+  assert.match(words({ state: "interrupted" }).join(), /^Interrupted,Turn interrupted\. Code Penguin closed before the answer was complete/);
+  assert.match(words({ state: "interrupted" }, { external: true }).join(), /^Interrupted,Connection interrupted\./);
+  assert.match(words({ state: "failed", reason: "context", limit: context }).join(), /^Context limit reached,.*too long for the model’s context window/);
+  assert.match(words({ state: "failed", reason: "turns", limit: turns }).join(), /^Turn limit reached,Reached the Penguin turn limit \(10 turns\)/);
+  assert.match(words({ state: "failed", reason: "turns", limit: { kind: "turns", source: "provider", continuable: true } },
+    { external: true, label: "Claude Code" }).join(), /Claude Code reached its own turn limit/);
+  assert.match(words({ state: "failed", reason: "output", limit: output }).join(), /^Response truncated,/);
+  assert.match(words({ state: "failed", reason: "loop-guard" }).join(), /^Repeated tool errors,/);
+  assert.deepEqual(words({ state: "failed", reason: "error" }), ["Run failed", "Turn failed. Check the last result before retrying."]);
+  // Without a recorded reason the chat is of an older version and keeps its word.
+  assert.equal(describeRunEnd({ state: "failed" }).status, "Failed");
+  assert.deepEqual(["completed", "paused", "cancelled", "failed", "interrupted"].filter((state) => runNeedsLook({ state })), ["failed", "interrupted"]);
+  assert.equal(runNeedsLook(undefined), false);
+});
+
+test("an open run is interrupted once nobody holds its chat, and never while another process works in it", async (t) => {
+  const penguinHome = await home(t);
+  const session = await createSession({ penguinHome, workspace: penguinHome, model: "test" });
+  await appendSessionEvent(session, user(session.id));
+  const look = async () => [await chatRunEnd(penguinHome, await loadSession({ id: session.id, penguinHome })), await listedRunEnd(penguinHome, session.id)];
+
+  // Another process holds the chat, as a second window or a terminal would.
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { claimSessionRun } from ${JSON.stringify(path.resolve("src/application/sessionRunLease.ts"))};
+    await claimSessionRun(${JSON.stringify(penguinHome)}, ${JSON.stringify(session.id)}, "elsewhere");
+    console.log("held"); setInterval(() => {}, 1000);`], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => child.kill("SIGKILL"));
+  await new Promise((resolve, reject) => { child.stdout.once("data", resolve); child.once("exit", reject); });
+  assert.deepEqual(await look(), [undefined, undefined]);
+
+  // Really killed: no cleanup runs, the lease file stays behind.
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  child.kill("SIGKILL");
+  await exited;
+  assert.match(await readFile(path.join(penguinHome, "runs", `${session.id}.json`), "utf8"), /elsewhere/);
+  assert.deepEqual(await look(), [{ state: "interrupted" }, { state: "interrupted" }]);
+  // Reading changes nothing in the chat.
+  assert.equal((await loadSession({ id: session.id, penguinHome })).events.length, 1);
+
+  // The next run takes over, and its end replaces the interruption.
+  const lease = await claimSessionRun(penguinHome, session.id, "next");
+  assert.equal(lease.acquired, true);
+  await appendSessionEvent(session, user(session.id));
+  assert.deepEqual(await look(), [undefined, undefined]);
+  await appendSessionEvent(session, { type: "meta", ...runEndFields({ state: "failed", reason: "context", limit: context, error: "too long" }) });
+  await lease.release();
+  assert.deepEqual(await look(), [{ state: "failed", reason: "context", limit: context, error: "too long" }, { state: "failed", reason: "context" }]);
+});
+
+test("a run that ends while its owner is looked up is not called interrupted", async (t) => {
+  const penguinHome = await home(t);
+  const session = await createSession({ penguinHome, workspace: penguinHome, model: "test" });
+  await appendSessionEvent(session, user(session.id));
+  const stale = await loadSession({ id: session.id, penguinHome });
+  await appendSessionEvent(session, { type: "meta", ...runEndFields({ state: "completed" }) });
+  assert.deepEqual(await chatRunEnd(penguinHome, stale), { state: "completed" });
+});
+
+test("forks and edited messages do not inherit a run", async (t) => {
+  const penguinHome = await home(t);
+  const session = await createSession({ penguinHome, workspace: penguinHome, model: "test" });
+  await appendSessionEvent(session, user(session.id));
+  await appendSessionEvent(session, answer);
+  await appendSessionEvent(session, { type: "meta", ...runEndFields({ state: "completed" }) });
+  const source = await loadSession({ id: session.id, penguinHome });
+  const branch = await createSessionBranch({ source, eventCount: 2, branchType: "fork", branchFromEventIndex: 1, penguinHome });
+  assert.equal(await chatRunEnd(penguinHome, branch), undefined);
+  assert.equal(await listedRunEnd(penguinHome, branch.id), undefined);
+
+  await editSessionMessage(session, 0, "Changed");
+  assert.equal(await chatRunEnd(penguinHome, await loadSession({ id: session.id, penguinHome })), undefined);
+
+  // Undoing the interrupted turn also takes back the interruption.
+  await appendSessionEvent(session, user(session.id));
+  assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "interrupted" });
+  await revertThread(session, 1);
+  assert.equal(await listedRunEnd(penguinHome, session.id), undefined);
+});
+
+test("the list ignores a record that an older version has overtaken, and old chats have none", async (t) => {
+  const penguinHome = await home(t);
+  const session = await createSession({ penguinHome, workspace: penguinHome, model: "test" });
+  await appendSessionEvent(session, user());
+  await appendSessionEvent(session, { type: "meta", runtimeState: "failed" });
+  assert.equal(await listedRunEnd(penguinHome, session.id), undefined);
+  assert.deepEqual(await chatRunEnd(penguinHome, session), { state: "failed" });
+  assert.equal(await listedRunEnd(penguinHome, "missing"), undefined);
+
+  assert.deepEqual(readRunEndSummary({ messageCount: 4, lastRun: { messageCount: 4, end: { state: "failed", reason: "error" } } }),
+    { messageCount: 4, end: { state: "failed", reason: "error" } });
+  // Older versions copy unknown header fields and count the messages they add.
+  assert.equal(readRunEndSummary({ messageCount: 6, lastRun: { messageCount: 4, end: { state: "failed" } } }), undefined);
+  assert.equal(readRunEndSummary({ messageCount: 6 }), undefined);
+});
+
+test("the header keeps no error text, and a chat rebuilt from its events has the same record", async (t) => {
+  const penguinHome = await home(t);
+  const session = await createSession({ penguinHome, workspace: penguinHome, model: "test" });
+  await appendSessionEvent(session, user(session.id));
+  await appendSessionEvent(session, { type: "meta", ...runEndFields({ state: "failed", reason: "error", error: "Something long" }) });
+  const { header } = await readSessionHeader(session.filePath);
+  assert.deepEqual(header.lastRun, { messageCount: 1, end: { state: "failed", reason: "error" } });
+  // An interrupted write leaves the event without its index entry.
+  const [first, ...rest] = (await readFile(session.filePath, "utf8")).trimEnd().split("\n");
+  await rm(`${session.filePath}.index`, { force: true });
+  await writeFile(session.filePath, [first, ...rest, JSON.stringify({ type: "user", role: "user", content: "More", timestamp: "2030-01-01T00:00:00.000Z",
+    ...runStartFields(session.id) })].join("\n") + "\n");
+  assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "interrupted" });
+});

@@ -2,6 +2,7 @@ import type { BackgroundMarker } from "../core/guidance.js";
 import path from "node:path";
 import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, newSessionId, redactEvent, redactSecretsInString, redactStreamingReasoning,
   StreamingRedactor, type ChatSettings, type Session, type SessionEvent } from "../sessions/index.js";
+import { runEndFields, runStartFields, terminalRunEnd } from "../sessions/run-end.js";
 import type { MainOptions } from "../cli.js";
 import { ATTACHMENT_COPIES_DIR, copyOutsideAttachments, removeAttachmentCopies } from "../sessions/attachment-copies.js";
 import type { SourceReference } from "../sources.js";
@@ -485,7 +486,7 @@ export async function runRuntimeChat(options: {
         send("session", sessionId);
       }
       message(await appendSessionEvent(session, { type: "user", role: "user", content: options.prompt, attachments: options.messageAttachments, runtimeState: "running",
-        ...(options.background ? { background: options.background } : {}) }));
+        ...runStartFields(session.id), ...(options.background ? { background: options.background } : {}) }));
     },
     onEvent(event) {
       if (event.type === "notice") {
@@ -599,6 +600,7 @@ export async function runRuntimeChat(options: {
     },
   }).finally(dropUnusedCopies);
   if (result.error) result.error = redactSecretsInString(scrub(result.error));
+  if (result.end?.error) result.end = { ...result.end, error: scrub(result.end.error) };
   if (local) {
     // Native runs report their own result; a provider rejection ends them before one exists.
     if (result.limit?.kind === "context") send("result", { stopReason: "failed", limit: result.limit });
@@ -630,6 +632,7 @@ export async function runRuntimeChat(options: {
   }
   await drain();
   const completed = result.state === "completed";
+  const end = terminalRunEnd(result);
   const durationMs = Date.now() - started;
   if (session && opened) {
     if (configuration) await appendSessionEvent(session, { type: "meta", chatSettings: { runtimeConfiguration: configuration } });
@@ -656,7 +659,7 @@ export async function runRuntimeChat(options: {
       message({ ...saved, event: { ...saved.event, content: details } });
     }
     await appendSessionEvent(session, {
-      type: "meta", runtimeState: result.state, vendorTurnId, ...(metadata ? {
+      type: "meta", ...runEndFields(end), vendorTurnId, ...(metadata ? {
         provider: metadata.providerId, providerName: metadata.providerName, model: metadata.requestedModel,
         contextWindow: metadata.contextWindow, contextTokens: metadata.contextTokens,
         contextTokensSource: metadata.contextTokensSource, runUsageDetails: metadata.usage,
@@ -669,5 +672,5 @@ export async function runRuntimeChat(options: {
   }
   const stopReason = result.stopReason ?? (completed ? "complete" : result.state === "cancelled" ? "aborted" : "failed");
   send("result", { durationMs, firstTokenMs, stopReason, ...(result.limit ? { limit: result.limit } : {}) });
-  return result;
+  return { ...result, end };
 }

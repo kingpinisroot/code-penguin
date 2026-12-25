@@ -73,6 +73,33 @@ For native runs, the `result` event is the CLI's JSON result line. When it ends
 at the limit it also carries `turnLimit`, and `finished.code` is 1 as before.
 The saved run `meta` event records `stopReason` and, when relevant, `turnLimit`.
 
+## How a run ended
+
+`src/sessions/run-end.ts` holds the one `RunEnd` record, its writer, its reader
+and its text. Terminal, server and window use it, for native and external runs.
+
+| `state` | Meaning | Sidebar |
+| --- | --- | --- |
+| `completed` | Final answer | – |
+| `paused` | Safe pause, with `turns` | – |
+| `cancelled` | The user stopped it | – |
+| `failed` | `reason`: `turns`, `output`, `context`, `loop-guard` or `error`. The first three carry their `limit`; `error` is redacted and at most 500 characters long | Error mark |
+| `interrupted` | The run started, recorded no end, and no living process holds the chat's run lease. Found when a chat is read, never saved | Error mark |
+
+What the chat file holds:
+
+- `runStart: { sessionId }` on the event that starts a run: the user message, or a `meta` event when a run continues without one. A fork copies the mark with the ID of its parent, so it does not count there. An undone message takes its mark with it.
+- `runEnd` on the `meta` event that ends it, next to the older fields `runtimeState`, `stopReason` and `turnLimit`. Older versions read only those.
+- `lastRun: { messageCount, end }` in the header, for the chat list. `end: null` means a run is open. The record is ignored when its `messageCount` differs from the header's, because an older version has continued the chat.
+
+Chats without these fields keep the end that `runtimeState` and `stopReason`
+tell. They get no mark in the sidebar, and a native chat that shows no recorded
+start is never called interrupted.
+
+`runEnd` is part of a chat (`GET /api/sessions/:id`) and of the items of
+`GET /api/threads` (`state` and `reason` only). It is missing while the run
+works, here or in another process.
+
 ## Manual `/continue`
 
 `/continue` (no arguments) in a chat whose last saved message is not an

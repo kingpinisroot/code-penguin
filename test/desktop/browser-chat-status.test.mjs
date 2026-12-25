@@ -99,16 +99,20 @@ test("discarding a message that was not sent brings back the state of the last t
     assert.deepEqual(await look("Done"), { row: "", beacon: "idle", status: "Completed", alert: false });
   }
 
-  // A turn that was really stopped keeps its mark when a later failure is discarded, and vice versa.
-  await turn("Stop me", { code: 1, stopped: true });
+  // A turn that really failed keeps its mark when a later failure is discarded, and vice versa.
+  await turn("Fail once", { code: 1, stopped: false });
   assert.equal((await look("Done")).row, "error");
   await failSend("Too late");
   await evaluate('act("Too late", "Discard")');
-  assert.deepEqual(await look("Done"), { row: "error", beacon: "error", status: "Cancelled", alert: false });
+  assert.deepEqual(await look("Done"), { row: "error", beacon: "error", status: "Run failed", alert: false });
   await failSend("Left over");
-  await turn("Stop again", { code: 1, stopped: true });
+  await turn("Fail again", { code: 1, stopped: false });
   await evaluate('act("Left over", "Discard")');
-  assert.deepEqual(await look("Done"), { row: "error", beacon: "error", status: "Cancelled", alert: false });
+  assert.deepEqual(await look("Done"), { row: "error", beacon: "error", status: "Run failed", alert: false });
+
+  // Stopping a turn is the user's own choice, not a failure.
+  await turn("Stop me", { code: 1, stopped: true });
+  assert.deepEqual(await look("Done"), { row: "", beacon: "idle", status: "Cancelled", alert: false });
   await until('!q(".send-failure")');
 });
 
@@ -120,8 +124,8 @@ test("a completed turn replaces every earlier failure mark", threadBrowser, asyn
   await turn("Next", good);
   assert.deepEqual(await look("Done"), { row: "", beacon: "idle", status: "Completed", alert: false });
 
-  await turn("Stop me", { code: 1, stopped: true });
-  assert.deepEqual(await look("Done"), { row: "error", beacon: "error", status: "Cancelled", alert: false });
+  await turn("Fail", { code: 1, stopped: false });
+  assert.deepEqual(await look("Done"), { row: "error", beacon: "error", status: "Run failed", alert: false });
   await turn("Again", good);
   assert.deepEqual(await look("Done"), { row: "", beacon: "idle", status: "Completed", alert: false });
 
@@ -146,7 +150,7 @@ test("a failed message in a new chat leaves nothing behind when discarded", thre
 test("deleting a chat with a failure clears the title bar", threadBrowser, async t => {
   const { evaluate, until, show, turn, look, browse, submit } = await open(t, { Done: "completed", Other: "completed" });
   await show("Done");
-  await turn("Stop me", { code: 1, stopped: true });
+  await turn("Fail", { code: 1, stopped: false });
   await show("Other");
   assert.equal((await look("Other")).beacon, "error");
   await browse("Done");
@@ -176,7 +180,7 @@ test("a run this window lost is judged by how it really ended", threadBrowser, a
 
   // Until the window knows how the run ended, the chat counts as running. Nothing can bring the old mark back later.
   await evaluate("window.lost = undefined");
-  await turn("Stop me", { code: 1, stopped: true });
+  await turn("Fail", { code: 1, stopped: false });
   assert.equal((await look("Done")).row, "error");
   await lose({ code: 0, stopped: false }, true);
   await until("lost.release");

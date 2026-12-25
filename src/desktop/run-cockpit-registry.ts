@@ -179,7 +179,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     // This window lost the run and remembers it as failed, but what counts is how it really ended.
     // Ask while the chat still counts as running: no new turn starts and no failure is discarded meanwhile.
     const remembered = view.sessionId ? deps.outcomes.get(view.sessionId) : undefined;
-    const failed = remembered !== undefined && remembered.status !== "Completed";
+    const failed = remembered !== undefined && remembered.end.state !== "completed";
     let outcome = view.outcome;
     if (failed && !outcome && !view.stopping && view.sessionId !== state.stopDeleting) outcome = await askOutcome(view);
     if (runs.get(view.id!) !== view) return;

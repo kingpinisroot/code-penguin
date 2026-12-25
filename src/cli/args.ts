@@ -142,6 +142,8 @@ export interface MainOptions {
     /** Readable reasoning as appended deltas; preferred over cumulative onReasoning snapshots. */
     onReasoningDelta?: (turn: number, delta: string) => void;
     onVariant?: (eventIndex: number) => void;
+    /** How the run ended, as recorded in the chat. */
+    onRunEnd?: (end: import("../sessions/run-end.js").RunEnd) => void;
     onPreviewMessage?: (event: SessionEvent, turn: number) => void;
     command?: SessionEvent["command"];
     /** Arguments typed after a skill's slash command; expanded into $ARGUMENTS. */

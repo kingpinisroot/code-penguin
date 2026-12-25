@@ -13,6 +13,7 @@ import type { ReasoningControl, ReasoningMode } from "../llm/reasoning.js";
 import type { InstalledPlugin, PluginManifest } from "../plugins/index.js";
 import type { RuntimeDescriptor as RuntimeAdapterDescriptor, RuntimeId, RuntimeLink, RuntimeModel } from "../runtime/agent.js";
 import type { ChatSettings, Session, SessionEvent, SessionTokenUsage, SessionWorktree } from "../sessions/index.js";
+import type { RunEnd } from "../sessions/run-end.js";
 import type { ThreadSummary } from "../sessions/threads-query.js";
 import type { CodexSkill } from "../skills/codex.js";
 import type { SourceReference } from "../sources.js";
@@ -324,6 +325,8 @@ export interface PendingHandoff {
  */
 export interface SessionSummary extends Pick<ThreadSummary, "id">, Partial<Omit<ThreadSummary, "id" | "updatedAt">> {
   updatedAt: string | number;
+  /** How the last run ended, when that is known and no run is active. */
+  runEnd?: Pick<RunEnd, "state" | "reason">;
 }
 
 export type MessageAction = "copy" | "edit" | "fork" | "regenerate";
@@ -386,6 +389,8 @@ export interface SessionDetail extends Pick<Session, "id" | "title" | "projectId
   runtimeSegments?: RuntimeSegment[];
   timeline?: TimelineMessage[];
   activity?: ConversationActivity;
+  /** How the last run ended. Absent while one is active, also in another process, and when the chat does not tell. */
+  runEnd?: RunEnd;
   tokenUsage?: SessionTokenUsage;
   /** Folder that runs use. It differs from `workspace` when a worktree is missing. */
   workspaceFolder?: string;

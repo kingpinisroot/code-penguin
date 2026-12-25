@@ -8,6 +8,7 @@ import type { ChangeArtifact } from "../core/changes.js";
 import type { BackgroundMarker } from "../core/guidance.js";
 import type { ToolDisplay, ToolDisplayOutput } from "../core/tool-display.js";
 import type { SessionEvent } from "../sessions/index.js";
+import type { RunEnd } from "../sessions/run-end.js";
 import type { responseVariants as ResponseVariants } from "../sessions/variants.js";
 import type { SourceReference } from "../sources.js";
 import type { TurnRecord } from "./activity-panel.js";
@@ -21,7 +22,7 @@ import type {
   ButtonFn, ChoiceOption, ContextDraft, DraftState, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, PermissionPreset, ProjectRecord,
   RuntimeId,
 } from "./renderer-types.js";
-import type { ActivityModel as ConversationActivity, CockpitLimit, CockpitView, RunOutcomeRecord } from "./run-cockpit-ui.js";
+import type { ActivityModel as ConversationActivity, CockpitView, RunOutcomeRecord } from "./run-cockpit-ui.js";
 import type { mountTurnRail } from "./turn-rail.js";
 
 // ---- Elements -------------------------------------------------------------
@@ -122,6 +123,7 @@ export interface ChatSession {
   events: ChatEvent[];
   timeline?: TimelineItem[];
   activity?: SavedConversationActivity;
+  runEnd?: RunEnd;
   runtimeSegments?: Array<{ startEventIndex: number; label: string; settings: DividerSettings }>;
 }
 
@@ -302,7 +304,6 @@ export interface ChatRendererDeps {
   responseVariants: typeof ResponseVariants;
   guidanceQueue: typeof guidanceQueue;
 
-  formatModelName(name: string): string;
   latestModel(events: readonly ChatEvent[]): ResponseModel | null;
   displayResponseIdentity(model: ResponseModel): string;
   modelOptions(provider: string): ChoiceOption[];
@@ -312,7 +313,6 @@ export interface ChatRendererDeps {
   runtimeNames: Record<string, string>;
   activeRuntime(): string;
   runtimeInfo(): { features: { regenerate?: boolean; commands?: boolean } } | undefined;
-  segmentStart(): number;
   runtimeLogo(runtime?: string): SVGSVGElement;
   modelFamilyLogo(model: string | undefined, name: string | undefined, fallback: string): string;
   syncControls(): void;
@@ -325,7 +325,7 @@ export interface ChatRendererDeps {
   renderHelperStrip(helpers: readonly HelperAgent[]): void;
   stopHelper(id?: string): Promise<void>;
   restoredStatus(view: ConversationView): void;
-  resultLimit(result: ChatEvent, runtime: string): CockpitLimit | null;
+  endNote(end: RunEnd | undefined, runtime: string): Pick<CockpitView, "limit" | "paused" | "loopGuard">;
   runCommand(text: string): void;
   renderRunNote(): void;
   renderBranchOrigin(): void;

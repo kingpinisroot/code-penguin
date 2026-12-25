@@ -1,4 +1,5 @@
-import { backoffRetry, isBackoff, keepsRetry, requestRetry, resultLimit } from "./run-cockpit-status.js";
+import { describeRunEnd, nativeRunEnd, terminalRunEnd, type RunEnd } from "../sessions/run-end.js";
+import { backoffRetry, endNote, isBackoff, keepsRetry, requestRetry, resultLimit } from "./run-cockpit-status.js";
 import type { LiveModel, SessionDetail } from "./renderer-types.js";
 import type { RunRegistryUi } from "./run-cockpit-registry.js";
 import type { RunStatusUi } from "./run-cockpit-status.js";
@@ -276,24 +277,21 @@ export function createRunEvents(
     } else if (type === "finished") {
       view.finished = run.finished = true;
       const stopped = run.stopped = data.stopped || lastStopReason === "aborted";
-      if (stopped) {
-        view.paused = null;
-        view.loopGuard = false;
-      } else if (data.paused || lastStopReason === "paused") {
-        view.paused ??= { turns: view.turn, skippedToolCalls: 0 };
-      }
+      // The server sends the recorded end of a failed run. The other ends follow from the fields.
+      const end: RunEnd = view.end = data.end ?? (view.loopGuard && !stopped ? nativeRunEnd({ stopReason: lastStopReason }) : terminalRunEnd({
+        state: stopped ? "cancelled" : runFailed || data.code !== 0 || lastStopReason === "failed" ? "failed" : "completed",
+        limit: view.limit ?? undefined, error: view.error,
+        ...(data.paused || view.paused ? { stopReason: "paused" } : {}),
+      }));
+      const { paused, limit, loopGuard } = endNote(end, runtime);
+      Object.assign(view, { limit, loopGuard, paused: paused && (view.paused ?? { ...paused, turns: paused.turns ?? view.turn }) });
       view.pauseRequested = false;
-      view.completed = !stopped && !runFailed && data.code === 0 && lastStopReason !== "failed";
+      view.completed = end.state === "completed" || end.state === "paused";
       view.steer = false;
       clearInterval(run.tick);
       clearPending();
-      status.textContent = stopped ? "Cancelled"
-        : view.paused ? "Paused safely" : view.loopGuard ? "Repeated tool errors"
-        : view.limit?.kind === "context" ? "Context limit reached"
-        : view.limit?.kind === "turns" || lastStopReason === "max-turns" ? "Turn limit reached"
-        : view.limit?.kind === "output" || lastStopReason === "truncated" ? "Response truncated"
-        : runFailed || data.code !== 0 || lastStopReason === "failed" ? "Run failed" : "Completed";
-      deps.announceResponse(view, status.textContent === "Completed" ? "Response complete" : status.textContent);
+      status.textContent = describeRunEnd(end).status;
+      deps.announceResponse(view, end.state === "completed" ? "Response complete" : status.textContent);
       // Prefer the loop's measurement; fall back to the client-observed span
       // (which includes request and retry time) when the run failed early.
       const metrics: typeof lastRunTiming = lastRunTiming ?? (runStartedAt !== undefined ? { durationMs: at! - runStartedAt } : undefined);
