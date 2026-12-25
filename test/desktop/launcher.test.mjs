@@ -67,3 +67,24 @@ const { fileURLToPath } = require("node:url");
   assert.doesNotMatch(stdout, /#[a-f0-9]{64}/);
   await assert.rejects(stat(result.file), { code: "ENOENT" });
 });
+
+test("Ctrl+C, a stop request and a closed terminal end the server with a clean exit", { timeout: 20_000 }, async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-launcher-signal-"));
+  const launcher = fileURLToPath(new URL("../../bin/penguin-desktop.js", import.meta.url));
+  const children = [];
+  t.after(async () => {
+    for (const child of children) child.kill("SIGKILL");
+    await rm(temp, { recursive: true, force: true });
+  });
+  // An exit code instead of a signal: only then do the exit handlers run that end the CLIs of running chats.
+  await Promise.all(Object.entries({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }).map(async ([signal, code]) => {
+    const child = spawn(process.execPath, [launcher, "--no-open", "--cwd", temp], {
+      stdio: ["ignore", "pipe", "ignore"], env: { ...killableEnv(), PENGUIN_HOME: join(temp, signal) },
+    });
+    children.push(child);
+    const exited = once(child, "exit");
+    for await (const chunk of child.stdout) if (String(chunk).includes("Press Ctrl+C")) break;
+    child.kill(signal);
+    assert.deepEqual(await exited, [code, null], signal);
+  }));
+});

@@ -5,6 +5,7 @@ import { isLoopbackHostname } from "../util/loopback.js";
 // PENGUIN: dependency-free MCP client for stdio and Streamable HTTP servers.
 // Protocol: JSON-RPC 2.0, MCP 2025-06-18. Stdio uses one JSON object per line.
 import { StringDecoder } from "node:string_decoder";
+import { signalProcessGroup } from "../util/processGroup.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerDef } from "./index.js";
 import type { ToolSpec } from "../tools/types.js";
@@ -519,26 +520,12 @@ export class StdioMcpClient extends BaseMcpClient {
     this.child = undefined;
     if (!child || this.exited) return;
     child.stdin.end();
-    this.signal(child, "SIGTERM");
+    signalProcessGroup(child, "SIGTERM");
     await Promise.race([
       new Promise<void>((resolve) => child.once("exit", () => resolve())),
       new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
     ]);
-    if (!this.exited) this.signal(child, "SIGKILL");
-  }
-
-  private signal(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
-    if (!child?.pid) return;
-    try {
-      if (process.platform !== "win32") process.kill(-child.pid, signal);
-      else child.kill(signal);
-    } catch {
-      try {
-        child.kill(signal);
-      } catch {
-        // Process already exited.
-      }
-    }
+    if (!this.exited) signalProcessGroup(child, "SIGKILL");
   }
 
   private requireChild(): ChildProcessWithoutNullStreams {
@@ -554,7 +541,7 @@ export class StdioMcpClient extends BaseMcpClient {
       );
       this.connected = false;
       this.rejectAll(error);
-      if (this.child) this.signal(this.child, "SIGKILL");
+      if (this.child) signalProcessGroup(this.child, "SIGKILL");
       this.stdoutBuffer = "";
       return;
     }
