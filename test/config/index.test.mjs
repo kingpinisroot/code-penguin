@@ -475,7 +475,7 @@ test("project trust persists owner-only, matches folders and parents, and treats
   const realFolder = await fs.realpath(folder);
   const before = await projectTrust(home, folder, { env: {} });
   assert.deepEqual(before, {
-    workspace: realFolder, trusted: false, source: null, folder: null, environment: false, canRevoke: false,
+    workspace: realFolder, trusted: false, source: null, folder: null, trustedAt: null, environment: false, canRevoke: false,
   });
   assert.deepEqual(await readTrustedProjects(home), []);
 
@@ -493,11 +493,11 @@ test("project trust persists owner-only, matches folders and parents, and treats
   assert.equal(again[0].path, realFolder);
 
   assert.deepEqual(await projectTrust(home, folder, { env: {} }), {
-    workspace: realFolder, trusted: true, source: "folder", folder: realFolder, environment: false, canRevoke: true,
+    workspace: realFolder, trusted: true, source: "folder", folder: realFolder, trustedAt: again[0].trustedAt, environment: false, canRevoke: true,
   });
   const nestedReal = await fs.realpath(nested);
   assert.deepEqual(await projectTrust(home, nested, { env: {} }), {
-    workspace: nestedReal, trusted: true, source: "parent", folder: realFolder, environment: false, canRevoke: true,
+    workspace: nestedReal, trusted: true, source: "parent", folder: realFolder, trustedAt: again[0].trustedAt, environment: false, canRevoke: true,
   });
   const siblingReal = await fs.realpath(sibling);
   assert.equal((await projectTrust(home, sibling, { env: {} })).trusted, false);
