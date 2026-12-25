@@ -72,6 +72,13 @@
 #next-run-note { padding-block: 6px; color: var(--text); background: var(--accent-surface); }
 #next-run-note .icon-svg { flex: none; color: var(--accent); }
 #trust-banner button { margin-left: auto; color: inherit; white-space: nowrap; font-size: inherit; }
+#trust-review-files { display: grid; gap: 8px; max-height: min(50vh, 460px); overflow: auto; }
+.trust-file summary { cursor: pointer; overflow-wrap: anywhere; }
+.trust-file summary small { margin-left: 8px; }
+.trust-diff { margin: 6px 0 0; max-height: 260px; overflow: auto; font: 12px/1.5 var(--font-mono); }
+.trust-diff .code-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.5em; }
+#trust-review-files ~ button { justify-self: start; padding-inline: 0; }
+#dialog:has(#trust-review-files) { width: min(760px, calc(100vw - 24px)); }
 #run-cockpit {
   position: fixed;
   inset: 52px 12px auto auto;

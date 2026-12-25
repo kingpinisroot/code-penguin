@@ -332,7 +332,9 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
           " conversations can run at once. Stop one or wait." : runtimeError(runtime, (error as RunApiError).message);
         report(message);
         view.info = message;
-        status.textContent = (error as RunApiError).code === "run_limit" ? "Run limit reached" : "Run interrupted";
+        const review = (error as RunApiError).code === "trust_review_required";
+        status.textContent = (error as RunApiError).code === "run_limit" ? "Run limit reached" : review ? "Waiting for your review" : "Run interrupted";
+        if (review && visible()) void deps.reviewRefusedRun(previous?.id ? { session: previous.id } : { projectId });
         deps.announceResponse(view, status.textContent);
       }
     } finally {

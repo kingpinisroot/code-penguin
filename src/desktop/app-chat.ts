@@ -156,7 +156,7 @@ export function mountAppChat(deps: AppChatDeps) {
       vendorSelection, vendorModes, vendorModels, loadRuntimeModels, runtimeError, syncControls, syncDraft, runtimeLogo, modelFamilyLogo,
       describeDisabled,
     } = deps.runtimePicker;
-    const { activePermissionPreset, permissionShell, defaultPermissionPreset, fullAccessWarning, openChatPermissions } = deps.permissions;
+    const { activePermissionPreset, permissionShell, defaultPermissionPreset, fullAccessWarning, openChatPermissions, reviewRefusedRun } = deps.permissions;
     const { loadCommands } = deps.keyboard;
     const { renderSources, refreshMemory } = deps.sources;
     cockpit = mountRunCockpit({
@@ -172,7 +172,7 @@ export function mountAppChat(deps: AppChatDeps) {
       restorePrompt, focusComposer, submitDraft, promptStashes, updateBeacon, renderSessions,
       refreshSessions, openSession, newChat, changeProject, vendorSelection, vendorModes, vendorModels,
       loadRuntimeModels, runtimeError, syncControls, syncDraft, activePermissionPreset, permissionShell,
-      defaultPermissionPreset, fullAccessWarning, openChatPermissions, runs: runs as CockpitDeps["runs"], outcomes, autoDrafts,
+      defaultPermissionPreset, fullAccessWarning, openChatPermissions, reviewRefusedRun, runs: runs as CockpitDeps["runs"], outcomes, autoDrafts,
       guidanceCards, loadCommands, modal, field, renderSources, refreshMemory, syncReasoningControls,
       toolArgsLabel, savedChatModel, renderModel, downloadSession,
       get modelSave() { return deps.modelSave; },

@@ -1,9 +1,14 @@
-import type { ProjectTrustState } from "../config/trust.js";
+import type { TrustReview } from "../config/trust-review.js";
+import type { ProjectTrustState as FolderTrustState } from "../config/trust.js";
 import type { ApiRequest } from "./api-client.js";
 import type { ApprovalMode, PermissionPreset, ShellMode } from "./permissions.js";
 import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn } from "./renderer-types.js";
+import { mountTrustReview, type TrustReviewScope } from "./trust-review-ui.js";
 
 type PresetRow = [id: PermissionPreset, label: string, symbol: string, description: string];
+
+/** The folder's trust, and whether changed project settings wait for a review (true in the policy view). */
+type ProjectTrustState = FolderTrustState & { review?: TrustReview | true | null };
 
 interface TrustDetails extends ProjectTrustState {
   trustedFolders: { path: string; projectIds?: string[] }[];
@@ -232,26 +237,44 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
   function trustDescription(trust?: ProjectTrustState | null): string {
     if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled. " +
       "Claude Code also skips the project’s CLAUDE.md, and Codex its AGENTS.md.";
+    if (trust.review) return "This project’s hooks, tools or permission settings changed since you trusted it. No agent starts here until you review them.";
     const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
       : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
     return source + " Project hooks, MCP servers, skills, providers and security policies can run or override your settings.";
   }
 
   function renderTrust(trust?: ProjectTrustState | null) {
-    $("trust-banner").hidden = !trust || trust.trusted;
+    $("trust-banner").hidden = !trust || (trust.trusted && !trust.review);
+    $("trust-banner").querySelector("span")!.textContent = trust?.review ? "Project settings changed · Agents wait for your review."
+      : "Untrusted workspace · Project settings are restricted.";
+    $("review-trust").textContent = trust?.review ? "Review changes" : "Review trust";
     $("settings-trust").textContent = trustDescription(trust);
-    $("project-trust").textContent = trust?.trusted ? "Trusted" : "Review trust";
-    $("project-trust").dataset.trusted = String(Boolean(trust?.trusted));
+    $("project-trust").textContent = trust?.review ? "Review changes" : trust?.trusted ? "Trusted" : "Review trust";
+    $("project-trust").dataset.trusted = String(Boolean(trust?.trusted && !trust.review));
     $("project-trust").title = trustDescription(trust);
   }
 
-  async function manageTrust(): Promise<void> {
+  const { reviewTrust } = mountTrustReview({ $, el, button, modal, notice, request, reloadBoot, manageFolders: () => manageFolders() });
+
+  /** Changed project settings first; otherwise the trusted folders. */
+  const manageTrust = () => manageFolders(true);
+
+  /** After a refused send: shows what changed in the folder this chat works in. */
+  async function reviewRefusedRun(scope: TrustReviewScope): Promise<void> {
+    try {
+      await reloadBoot();
+      if (!$<HTMLDialogElement>("dialog").open) await reviewTrust(scope);
+    } catch (error) { notice((error as Error).message); }
+  }
+
+  async function manageFolders(reviewFirst = false): Promise<void> {
     const project = activeProject();
     const scope = project?.workspace ? "?projectId=" + encodeURIComponent(project.id) : "";
     try {
       const trust = await request<TrustDetails>("/api/trust" + scope);
       if (project?.id !== activeProject()?.id || $<HTMLDialogElement>("dialog").open) return;
       renderTrust(trust);
+      if (reviewFirst && trust.review && await reviewTrust(project?.workspace ? { projectId: project.id } : {})) return;
       const workspace = el("strong", trust.workspace);
       workspace.id = "trust-workspace";
       const folders = el("div");
@@ -289,7 +312,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
             await reloadBoot();
             if (folders.isConnected && $<HTMLDialogElement>("dialog").open) {
               $<HTMLDialogElement>("dialog").close();
-              await manageTrust();
+              await manageFolders();
             }
           } catch (error) {
             $("dialog-error").textContent = (error as Error).message;
@@ -312,7 +335,8 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
     } catch (error) { notice((error as Error).message); }
   }
 
-  $("review-trust").onclick = $("manage-trust").onclick = manageTrust;
+  $("review-trust").onclick = manageTrust;
+  $("manage-trust").onclick = () => manageFolders();
 
   function renderSettingsDanger() {
     const zones = ([["security-danger", []], ["advanced-danger", []]] as [string, HTMLElement[]][]).map(([id, rows]): [HTMLElement, HTMLElement[]] => [$(id), rows]);
@@ -522,7 +546,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
 
   return {
     permissionPresets, defaultPermissionPreset, activePermissionPreset, permissionShell,
-    fullAccessWarning, trustDescription, renderTrust, manageTrust, renderSettingsDanger,
+    fullAccessWarning, trustDescription, renderTrust, manageTrust, reviewRefusedRun, renderSettingsDanger,
     openChatPermissions, loadEffectivePolicy, renderPermission,
   };
 }

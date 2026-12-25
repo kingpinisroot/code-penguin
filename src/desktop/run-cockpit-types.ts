@@ -449,6 +449,8 @@ export interface RunCockpitDeps extends SharedDeps {
   defaultPermissionPreset(): PermissionPreset;
   fullAccessWarning(): string;
   openChatPermissions(): void;
+  /** Shows the changed project settings that stopped a run (409 trust_review_required). */
+  reviewRefusedRun(scope: { session?: string; projectId?: string }): Promise<void>;
 
   // Composer
   composerKey(): string;

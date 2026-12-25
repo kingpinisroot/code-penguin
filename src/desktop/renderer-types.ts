@@ -3,6 +3,7 @@
 // backend module that owns them. A type is declared here only when the wire
 // payload or the renderer's copy differs from the backend's own type.
 import type { TrustedFolder, ProjectTrustState } from "../config/trust.js";
+import type { TrustReview } from "../config/trust-review.js";
 import type { McpServerConfig, PermissionsConfig, SkillConfig } from "../config/types.js";
 import type { ChangeArtifact } from "../core/changes.js";
 import type { BackgroundMarker } from "../core/guidance.js";
@@ -244,6 +245,8 @@ export interface TrustRecord extends ProjectTrustState {
   projectId: string | null;
   trustedFolders: Array<TrustedFolder & { projectIds: string[] }>;
   projectSettings: { present: boolean; requiresTrust: string[] };
+  /** Changed project settings that wait for the user's review (src/config/trust-review.ts). */
+  review: TrustReview | null;
   /** What trust enables, such as "hooks" or "mcpServers". */
   unlocks: string[];
 }
