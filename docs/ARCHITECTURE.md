@@ -266,8 +266,8 @@ trusted when its real path is a listed folder or lies inside one. A missing or
 damaged file trusts nothing. `PENGUIN_TRUST_PROJECT=1` and the launcher's
 `trustProject` option still trust every workspace and cannot be revoked from
 the app. Granting trust over HTTP needs `confirm: true`; the root and home
-folders cannot be trusted. Runs read trust when they start, so a change applies
-from each conversation's next run. External runtimes get the same decision as
+folders cannot be trusted. An already-running agent keeps its current access, while
+every external CLI or model list started afterwards reads the current trust. External runtimes get the same decision as
 `trusted` with every turn and model list (`src/runtime/agent.ts`); an adapter
 that receives none treats the project as untrusted.
 

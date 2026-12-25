@@ -15,7 +15,14 @@ app_pid=""
 # shellcheck disable=SC2329 # Called by the trap.
 cleanup() {
   if [[ -n "$app_pid" ]]; then
-    # The group holds the display and the app. Right after the start there may be only the process itself.
+    # Let Xvfb and the app exit cleanly on SIGTERM so display locks are removed.
+    kill -TERM -- "-$app_pid" 2>/dev/null || kill -TERM "$app_pid" 2>/dev/null || true
+    for (( i = 0; i < 20; i++ )); do
+      if ! ps -o stat= -g "$app_pid" 2>/dev/null | awk '$1 !~ /^Z/ { found = 1 } END { exit !found }'; then
+        break
+      fi
+      sleep 0.1
+    done
     kill -KILL -- "-$app_pid" 2>/dev/null || kill -KILL "$app_pid" 2>/dev/null || true
     wait "$app_pid" 2>/dev/null || true
   fi

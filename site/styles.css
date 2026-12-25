@@ -1,6 +1,6 @@
 /* Code Penguin landing page.
    Color tokens below are the resolved output of themeColors() in
-   src/desktop/theme.ts (0.6.0), so this page uses the app's real palettes. */
+   src/desktop/theme.ts (0.6.1), so this page uses the app's real palettes. */
 @font-face { font-family: Geist; src: url("./assets/geist.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url("./assets/geist-mono.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 
