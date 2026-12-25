@@ -14,6 +14,8 @@ import { isInside } from "../util/pathContainment.js";
 import { trustedProjectSettings } from "./index.js";
 import type { PenguinConfig } from "./types.js";
 
+const ANTIGRAVITY_ROOTS = [".agents", ".agent", "_agents", "_agent"];
+
 /**
  * Files and folders in each control root, as each program reads them itself. A folder counts with everything below it.
  * Left out on purpose: files the CLIs write while they run (Claude Code's worktrees, scheduled tasks and agent memory,
@@ -22,14 +24,16 @@ import type { PenguinConfig } from "./types.js";
 const CONTROL_FILES = [
   ".mcp.json", ".claude/settings.json", ".claude/settings.local.json",
   "opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc", ".opencode/package.json",
-  ".agents/skills.json", ".agents/hooks.json", ".agents/mcp_config.json", ".gemini/settings.json",
+  ".gemini/settings.json",
+  ...ANTIGRAVITY_ROOTS.flatMap((root) => ["agents", "hooks", "mcp_config", "plugins", "rules", "skills", "workflows"]
+    .map((name) => `${root}/${name}.json`)),
 ];
 const CONTROL_FOLDERS = [
   ".claude/agents", ".claude/commands", ".claude/hooks", ".claude/skills", ".claude/workflows",
   ".codex",
   ...["agent", "agents", "command", "commands", "mode", "modes", "plugin", "plugins", "tool", "tools", "skill", "skills"]
     .map((name) => `.opencode/${name}`),
-  ".agents/agents", ".agents/hooks", ".agents/plugins", ".agents/skills", ".agents/workflows",
+  ...ANTIGRAVITY_ROOTS.flatMap((root) => ["agents", "hooks", "plugins", "skills", "workflows"].map((name) => `${root}/${name}`)),
 ];
 /** Installed packages and caches below a control folder. */
 const SKIPPED = new Set(["node_modules", ".git", ".venv", "venv", "__pycache__", ".DS_Store"]);

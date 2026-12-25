@@ -65,7 +65,7 @@ The review shows the changes file by file. **Trust changes** approves exactly th
 | Claude Code | `.mcp.json`, `.claude/settings.json`, `.claude/settings.local.json`, and the folders `agents`, `commands`, `hooks`, `skills` and `workflows` in `.claude` |
 | Codex | Everything in `.codex` |
 | OpenCode | `opencode.json`, `opencode.jsonc`, the same names and `package.json` in `.opencode`, and its agent, command, mode, plugin, skill and tool folders |
-| Antigravity | `.gemini/settings.json`, `.agents/skills.json`, `.agents/hooks.json`, `.agents/mcp_config.json`, and the folders `agents`, `hooks`, `plugins`, `skills` and `workflows` in `.agents` |
+| Antigravity | `.gemini/settings.json`, plus the manifests `agents.json`, `hooks.json`, `mcp_config.json`, `plugins.json`, `rules.json`, `skills.json`, `workflows.json` and the folders `agents`, `hooks`, `plugins`, `skills` and `workflows` under `.agents`, `.agent`, `_agents` or `_agent` |
 
 Files in the project folder count, and those in the folders above it up to the repository’s top folder or the trusted folder, but never those in your home folder. Links count with their target. A chat in its own worktree has its own files; content you approved in the project counts as approved there too. Projects trusted before this check existed are taken over when none of these files was touched since; otherwise Penguin asks once.
 

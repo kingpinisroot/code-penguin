@@ -248,3 +248,18 @@ test("forced trust is the user's decision for every project and is not reviewed"
   const trust = await projectTrust(home, project, { forced: true, env: {} });
   assert.deepEqual(await checkTrust({ penguinHome: home, workspace: project, trust }), { held: [] });
 });
+
+test("every Antigravity customization root counts manifests and folders but skips teamwork", async (t) => {
+  const { grant, put, review } = await setup(t);
+  await grant();
+  const expected = [];
+  for (const root of [".agents", ".agent", "_agents", "_agent"]) {
+    await put(`${root}/teamwork/state.json`, "{}");
+    for (const file of ["agents.json", "hooks.json", "mcp_config.json", "plugins.json", "rules.json", "skills.json", "workflows.json",
+      "agents/a.md", "hooks/start", "plugins/p/hooks.json", "skills/s/SKILL.md", "workflows/w.md"]) {
+      await put(`${root}/${file}`, "{}");
+      expected.push(`added ${root}/${file}`);
+    }
+  }
+  assert.deepEqual(names(await review()), expected.sort());
+});
