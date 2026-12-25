@@ -2,6 +2,7 @@ import type { RunLimit, RuntimeTerminal } from "../runtime/agent.js";
 import { FAILURE_KINDS, plainErrorText, type ProviderFailure } from "../llm/errors.js";
 import type { SessionEvent } from "./index.js";
 import { redactSecretsInString } from "./redaction.js";
+import { responseVariants } from "./variants.js";
 
 // How a run ended: one record, one writer, one reader and one text for the chat file, the server and the window.
 // Also bundled into the window, so nothing here may need Node. Contract: src/desktop/TURN_LIMIT_CONTRACT.md.
@@ -137,14 +138,39 @@ export const isRunLifecycleMeta = (event: SessionEvent): boolean =>
   !event.chatSettings && !event.review && !event.checkpointRestore && !event.compaction && !event.runtimeSegments &&
   !event.runtimeHandoff && !event.variantSelection;
 
-/** The last run of the chat's current runtime, or undefined when the events do not tell. `events` exclude the file header. */
+/** Alternatives of an answer are saved behind everything else, wherever that answer is. */
+const belongsToVariant = (event: SessionEvent) => Boolean(event.responseVariant || event.variantSelection);
+
+/**
+ * The end of the alternative that is shown as the last answer of the run which ended at `ended`. Undefined when that run left
+ * no answer or its own is shown.
+ */
+function shownVariantEnd(events: readonly SessionEvent[], ended: number, from: number): LastRun | undefined {
+  for (let index = ended - 1; index >= from; index--) {
+    const event = events[index];
+    if (event.reverted || belongsToVariant(event)) continue;
+    if (event.type === "user" || event.runStart || recordedEnd(event)) return undefined;
+    if (event.type !== "assistant") continue;
+    const { alternatives, selected } = responseVariants(events).get(index) ?? {};
+    if (!selected || !alternatives?.has(selected)) return undefined;
+    // The first selection of an alternative came with its run. Later ones only choose it again.
+    const run = events.find((item) => item.variantSelection?.eventIndex === index && item.variantSelection.id === selected && recordedEnd(item));
+    return run && { end: recordedEnd(run), legacy: !readRunEnd(run.runEnd) };
+  }
+  return undefined;
+}
+
+/**
+ * The last run of the chat's current runtime, or undefined when the events do not tell. `events` exclude the file header.
+ * A regenerated answer counts only while it is shown as the answer of that run: an older turn changes nothing.
+ */
 export function lastRun(events: readonly SessionEvent[], sessionId: string, from = 0): LastRun | undefined {
   let startedAt: number | undefined;
   for (let index = events.length - 1; index >= from; index--) {
     const event = events[index];
-    if (event.reverted) continue;
+    if (event.reverted || belongsToVariant(event)) continue;
     const end = recordedEnd(event);
-    if (end && startedAt === undefined) return { end, legacy: !readRunEnd(event.runEnd) };
+    if (end && startedAt === undefined) return shownVariantEnd(events, index, from) ?? { end, legacy: !readRunEnd(event.runEnd) };
     if (end) break;
     if (event.runtimeState === "running") startedAt = index;
     // An undone message takes its run with it, and a fork copies messages without the end of their run.

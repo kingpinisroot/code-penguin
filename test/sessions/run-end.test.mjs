@@ -7,7 +7,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { chatRunEnd, listedRunEnd } from "../../src/application/runEnds.ts";
 import { claimSessionRun } from "../../src/application/sessionRunLease.ts";
-import { appendSessionEvent, createSession, createSessionBranch, editSessionMessage, loadSession, readSessionHeader, revertSessionTurn } from "../../src/sessions/index.ts";
+import {
+  appendResponseVariant, appendSessionEvent, createSession, createSessionBranch, editSessionMessage, loadSession, readSessionHeader,
+  revertSessionTurn, selectResponseVariant,
+} from "../../src/sessions/index.ts";
 import {
   describeRunEnd, lastRun, nativeRunEnd, readRunEnd, readRunEndSummary, runEndFields, runNeedsLook, runStartFields, terminalRunEnd,
 } from "../../src/sessions/run-end.ts";
@@ -248,6 +251,64 @@ test("undoing a turn reverts its run-end and continue start markers without hidi
   assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "interrupted" });
   await revertThread(session, (await loadSession({ id: session.id, penguinHome })).events.length - 4);
   assert.deepEqual(await listedRunEnd(penguinHome, session.id), { state: "completed" });
+});
+
+test("a regenerated answer counts as the end of the last run only while it is that run's shown answer", async (t) => {
+  const penguinHome = await home(t);
+  const session = await createSession({ penguinHome, workspace: penguinHome, model: "test" });
+  const ended = (end) => ({ type: "meta", timestamp: new Date().toISOString(), ...runEndFields(end) });
+  const regenerate = (index, end = { state: "completed" }) =>
+    appendResponseVariant(session, index, [{ ...answer, timestamp: new Date().toISOString() }], ended(end));
+  const look = async () => {
+    const [chat, listed] = [await chatRunEnd(penguinHome, await loadSession({ id: session.id, penguinHome })), await listedRunEnd(penguinHome, session.id)];
+    assert.deepEqual(listed, chat && { state: chat.state, ...(chat.reason ? { reason: chat.reason } : {}) }, "the list says the same");
+    return chat;
+  };
+  const cut = { state: "failed", reason: "output", limit: output };
+  const done = { state: "completed" };
+  // Turn 1 completed. Turn 2 was cut off in its second answer, after a tool call.
+  for (const event of [user(session.id), answer, ended(done), user(session.id), answer, { type: "tool", role: "tool", content: "ok" }, answer, ended(cut)]) {
+    await appendSessionEvent(session, event);
+  }
+  assert.deepEqual(await look(), cut);
+
+  await regenerate(1);
+  assert.deepEqual(await look(), cut, "the older turn was answered again");
+  await regenerate(4);
+  assert.deepEqual(await look(), cut, "the cut-off answer is still the last one shown");
+
+  await regenerate(6);
+  assert.deepEqual(await look(), done, "the last answer was replaced by a complete one");
+  assert.equal(await selectResponseVariant(session, 6, 1), true);
+  assert.deepEqual(await look(), cut, "back to the original");
+  assert.equal(await selectResponseVariant(session, 6, 2), true);
+  assert.deepEqual(await look(), done, "and to the complete one again");
+  // An older turn does not matter here either, whichever answer it shows.
+  assert.equal(await selectResponseVariant(session, 1, 1), true);
+  assert.deepEqual(await look(), done);
+
+  // A failed alternative keeps its own end, and undoing the turn takes all of them back.
+  const { limit: _limit, ...stuck } = { ...cut, reason: "loop-guard" };
+  await regenerate(6, stuck);
+  assert.deepEqual(await look(), stuck);
+  await selectResponseVariant(session, 6, 2);
+  assert.deepEqual(await look(), done);
+  await selectResponseVariant(session, 6, 3);
+  assert.deepEqual(await look(), stuck);
+  await revertSessionTurn(session, "undo");
+  assert.deepEqual(await look(), done);
+  await revertSessionTurn(session, "redo");
+  assert.deepEqual(await look(), stuck);
+
+  // A new run is the last one, also while it is cut off and when it failed before it answered.
+  await appendSessionEvent(session, { type: "meta", ...runStartFields(session.id) });
+  assert.deepEqual(await look(), { state: "interrupted" });
+  await regenerate(1);
+  assert.deepEqual(await look(), { state: "interrupted" });
+  await appendSessionEvent(session, ended({ state: "failed", reason: "context", limit: context }));
+  assert.deepEqual(await look(), { state: "failed", reason: "context", limit: context });
+  await selectResponseVariant(session, 6, 2);
+  assert.deepEqual(await look(), { state: "failed", reason: "context", limit: context });
 });
 
 test("the list ignores a record that an older version has overtaken, and old chats have none", async (t) => {
