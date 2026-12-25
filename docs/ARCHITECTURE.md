@@ -40,9 +40,11 @@ The descriptor supplies model discovery, capability ownership, MCP routing,
 steering and session features. The request planner validates the workspace,
 preset and model selection. Only active connections can unlock credentials.
 
-All three adapters implement `AgentRuntime.run`. Penguin delegates to the CLI
+Penguin and the four external adapters (`codex`, `antigravity`, `opencode`,
+`claude`) implement `AgentRuntime.run`. Penguin delegates to the CLI
 and its existing loop, tool security and transactional response variants.
-Codex owns App Server threads and Antigravity owns ACP sessions. The shared
+Codex owns App Server threads, Antigravity and OpenCode own ACP sessions, and
+Claude Code owns the session of its CLI. The shared
 desktop mirror translates normalized session, text, reasoning, activity,
 usage and terminal events into the existing NDJSON stream. Native commits
 are forwarded with their real event indexes. The mirror writes vendor
@@ -359,6 +361,7 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | Module | Responsibility |
 | --- | --- |
 | `src/cli.ts` | Commands, argument parsing, layered config, approvals, REPL, JSON mode |
+| `src/application/` | What the CLI, the terminal UI and the desktop share around a chat: the run lease, how a run ended, saved access limits, provider selection, session actions, and the terminal UI's backend host |
 | `src/core/loop.ts` | Agent loop, history validation, compaction, permission/sandbox integration |
 | `src/llm/provider.ts` | Normalized messages/tool calls/responses and provider contract |
 | `src/llm/openaiCompatible.ts` | OpenAI-compatible HTTP provider, retries, redacted errors |

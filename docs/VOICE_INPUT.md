@@ -2,6 +2,8 @@
 
 Dictate a message in the composer. Speech is recognized on this computer; the transcript goes into the draft and is never sent by itself.
 
+Voice input is part of the desktop app from the Debian package. npm and `install.sh` do not include the speech engine, so dictation is unavailable in the `penguin-desktop` browser preview. See [Installation](INSTALL.md).
+
 ## Use
 
 - Select the microphone or press `Ctrl+Shift+D` to start, and again to insert the text at the caret. Hold either one to talk and let go to finish.

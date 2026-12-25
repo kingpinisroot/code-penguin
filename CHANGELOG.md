@@ -2,20 +2,31 @@
 
 Each section lists what changed in that release. Releases go up in steps of 0.0.1.
 
-## Unreleased
-
-- Agents can no longer change Git metadata or hooks with file edits either. This covers `.git`, bare and separate Git folders, the hooks folder Git really uses (also Husky's scripts) and project files your Git configuration includes. It applies to Penguin's own tools and to edits by Claude Code, Codex, OpenCode and Antigravity in Read Only and Workspace Write. Full Access is unchanged.
-- When Penguin's agent commits, the project's Git hooks now run in the sandbox instead of directly on your computer. If a hook needs more, for example a tool in your home folder, the agent has to ask, and the card names the hooks. Push cards name the project's push hooks too. Your own global hooks, Full Access and commits in the Git panel work as before.
-- Trusting a project now covers the hooks, skills, MCP servers and permission settings it has at that moment. When a pull, a merge or an agent's command changes them, Penguin shows what changed and starts no agent in the project until you trust the change or stop trusting the project. This also covers the files Claude Code, Codex, OpenCode and Antigravity read themselves. A project you trusted earlier can ask once after the update.
-
 ## 0.6.1
 
+- A project you have not trusted can no longer bring its own setup into the other agents either. Claude Code, Codex and OpenCode leave out its hooks, settings, MCP servers, skills and instruction files, in every permission preset including Full Access. Antigravity is the exception: its CLI has no switch for this and decides itself what it loads from the project. Penguin lists its models only once you trust the project, and the window warns you while Antigravity is selected.
+- Trusting a project now covers the hooks, skills, MCP servers and permission settings it has at that moment. When a pull, a merge or an agent's command changes them, Penguin shows what changed and starts no agent in the project until you trust the change or stop trusting the project. This also covers the files Claude Code, Codex, OpenCode and Antigravity read themselves. A project you trusted earlier can ask once after the update.
+- Agents can no longer change Git metadata or hooks with file edits either. This covers `.git`, bare and separate Git folders, the hooks folder Git really uses (also Husky's scripts) and project files your Git configuration includes. It applies to Penguin's own tools and to edits by Claude Code, Codex, OpenCode and Antigravity in Read Only and Workspace Write. Full Access is unchanged.
+- When Penguin's agent commits, the project's Git hooks now run in the sandbox instead of directly on your computer. If a hook needs more, for example a tool in your home folder, the agent has to ask, and the card names the hooks. Push cards name the project's push hooks too. Your own global hooks, Full Access and commits in the Git panel work as before.
+- The terminal and the app no longer work in the same chat at the same time. `penguin run --continue`, `resume`, `plan` and `session delete` hold the chat while they use it, and a chat in use is refused with the reason. A chat set to Read Only or Workspace Write keeps that limit when you resume it in the terminal.
 - Chats with Claude Code, Codex, OpenCode and Antigravity take files from outside the project, such as HTML, ZIP, images, videos and GIFs, and also pasted images. Each chat gets its own copies in `.penguin/attachments`, which Git ignores and which go away with the chat. Protected files such as `.env` are refused by name.
+- The window no longer freezes at the end of a turn in chats with many thinking blocks. A long chat opens quickly with its latest 50 turns, and earlier ones appear as you scroll up. Search, the chat minimap and checkpoints still cover the whole chat.
+- When a provider refuses a request, the chat says why in one sentence: a rejected key, denied access, missing credit, a rate limit with its reset time, provider problems or no connection. For a rejected key or denied access, a button leads to Models & Providers.
+- An error in the middle of an answer keeps the provider's own message. Penguin no longer retries once part of the answer is on the screen, so nothing appears twice.
+- After a crash, a chat says that its last turn was interrupted instead of completed. The app, the sidebar and the terminal now show the same end of a run and the same reason, also after a restart.
+- Anthropic models use prompt caching, and the instructions of folders an agent has worked in stay in place for the whole chat. Providers can then reuse more of a long conversation. Token totals include cache writes.
+- An MCP tool call may take 5 minutes instead of 30 seconds. Set `timeoutMs` for a server to allow 1 second to 1 hour. Progress reports extend the limit, a call that runs out of time no longer ends its server, and Penguin answers the server's pings.
+- Stop also ends an agent CLI that runs behind a wrapper script.
+- Shift+Tab in the composer goes to a waiting approval, with the focus on Deny. Without one it changes the chat's permissions as before.
+- A damaged `preferences.json` no longer keeps the app from starting. Penguin keeps what it can read, including saved keys, sets the original aside and tells you where it is. A damaged marker of a running chat no longer blocks that chat.
+- If your `penguin.json` cannot be read, Penguin stops and says why instead of going on without your permission rules.
+- Search over all chats puts titles with your exact phrase first, and AI Review opens large changes in about half the time.
+- Undo covers the file that was really written when one of your hooks redirects an edit to another path.
 - A failed or stopped message no longer leaves its mark behind. Discard brings back the state of the turn before it, and a completed turn clears every earlier mark in the sidebar and the title bar.
 - A chat warns about a shortened copy only when the answer itself was shortened. Long tool output and reasoning say so inside their details.
 - The editor, file tree, Git panel, code blocks, messages, links, chat rows and the composer have their own right-click menus.
-- Fixes: the retry notice shows again while a provider is retried, the effort buttons of a chat no longer stay locked after a change, search works without ripgrep and in a single file, a damaged `projects.json` no longer blocks the app, checkmarks in the model matrix are centered, and resizing the terminal while searching works.
-- All application code is now TypeScript, and the large modules are split into smaller ones. Nothing changes in how you use the app.
+- Fixes: the retry notice shows again while a provider is retried, the effort buttons of a chat no longer stay locked after a change, search works without ripgrep and in a single file, a damaged `projects.json` no longer blocks the app, checkmarks in the model matrix are centered, resizing the terminal while searching works, and xAI, Groq and Hugging Face tokens in a message are redacted when the chat is saved.
+- All application code is now TypeScript, and the large modules are split into smaller ones. The npm package no longer contains source maps or internal notes. Nothing changes in how you use the app.
 
 ## 0.6.0
 

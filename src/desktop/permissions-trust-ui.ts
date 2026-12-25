@@ -47,6 +47,27 @@ interface PermissionsState {
   catalog?: unknown;
 }
 
+/** What the folder's trust means. Antigravity's CLI has no switch for project files (SECURITY.md), so nothing here may promise otherwise. */
+export function trustDescription(trust?: ProjectTrustState | null): string {
+  if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled. " +
+    "Claude Code also skips the project’s CLAUDE.md, Codex and OpenCode its AGENTS.md. " +
+    "Antigravity is the exception: its CLI decides itself what it loads from the project.";
+  if (trust.review) return "This project’s hooks, tools or permission settings changed since you trusted it. No agent starts here until you review them.";
+  const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
+    : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
+  return source + " Project hooks, MCP servers, skills, providers and security policies can run or override your settings.";
+}
+
+/** The banner above the chat for the runtime its next message goes to, or nothing when no banner is needed. */
+export function trustBannerText(trust: ProjectTrustState | null | undefined, runtime: string): string {
+  if (!trust) return "";
+  if (trust.review) return "Project settings changed · Agents wait for your review.";
+  if (trust.trusted) return "";
+  return "Untrusted workspace · " + (runtime === "antigravity"
+    ? "Antigravity can still load this project’s hooks, tools and settings. Code Penguin cannot prevent that."
+    : "Project settings are restricted.");
+}
+
 interface AutosaveForm { cancel: () => unknown }
 
 interface PermissionsTrustDeps {
@@ -234,19 +255,18 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
       : `Penguin will run ${runtimeNames[activeRuntime()]} without sandbox or approval restrictions in this chat. ${permissionNote("full-access")}`;
   }
 
-  function trustDescription(trust?: ProjectTrustState | null): string {
-    if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled. " +
-      "Claude Code also skips the project’s CLAUDE.md, Codex and OpenCode its AGENTS.md.";
-    if (trust.review) return "This project’s hooks, tools or permission settings changed since you trusted it. No agent starts here until you review them.";
-    const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
-      : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
-    return source + " Project hooks, MCP servers, skills, providers and security policies can run or override your settings.";
+  let shownTrust: ProjectTrustState | null | undefined;
+
+  /** Also runs when the runtime changes, because the text depends on it. */
+  function renderTrustBanner() {
+    const text = trustBannerText(shownTrust, activeRuntime());
+    $("trust-banner").hidden = !text;
+    if (text) $("trust-banner").querySelector("span")!.textContent = text;
   }
 
   function renderTrust(trust?: ProjectTrustState | null) {
-    $("trust-banner").hidden = !trust || (trust.trusted && !trust.review);
-    $("trust-banner").querySelector("span")!.textContent = trust?.review ? "Project settings changed · Agents wait for your review."
-      : "Untrusted workspace · Project settings are restricted.";
+    shownTrust = trust;
+    renderTrustBanner();
     $("review-trust").textContent = trust?.review ? "Review changes" : "Review trust";
     $("settings-trust").textContent = trustDescription(trust);
     $("project-trust").textContent = trust?.review ? "Review changes" : trust?.trusted ? "Trusted" : "Review trust";
@@ -434,6 +454,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
   });
 
   function renderPermission() {
+    renderTrustBanner();
     const active = activePermissionPreset();
     $("ultracode-note").textContent = "Claude plans and runs several agents for larger tasks. Uses your plan limits faster." +
       (active === "read-only" ? " Ultracode stays off under Read Only." : "");

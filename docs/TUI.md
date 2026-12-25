@@ -9,10 +9,11 @@ Sessions remain in the existing $PENGUIN_HOME/sessions JSONL store. Cross-proces
 ## Linux installation
 
 The Ubuntu amd64 Debian package includes the TUI and its OpenTUI dependencies.
+npm and `install.sh` install neither `code-penguin-tui` nor the files `penguin tui` needs.
 Build it with `npm run package:deb`, then install the `.deb` from `dist/packages/`.
 Run `code-penguin-tui` with Node.js 20 or newer and Bun 1.4.5 or newer on `PATH`.
 
-The separate add-on archive targets Linux x86_64 with glibc (the project’s Ubuntu target). Build it on a matching host with Bun 1.4.5 or newer:
+To use `penguin tui` with a CLI from npm or `install.sh`, build the separate add-on archive from a source checkout. Releases on GitHub do not include it. It targets Linux x86_64 with glibc (the project’s Ubuntu target). Build it on a matching host with Bun 1.4.5 or newer:
 
 ~~~sh
 npm run build
