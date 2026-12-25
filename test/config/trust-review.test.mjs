@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { loadConfig, projectTrust, setProjectTrust } from "../../src/config/index.js";
+import { loadConfig, projectTrust, setProjectTrust, updateProjectHooks } from "../../src/config/index.js";
 import { scanProjectControl } from "../../src/config/project-control.js";
 import { approveTrustReview, checkTrust, forgetTrust, recordTrust, trustReviewDetails, writeApproved } from "../../src/config/trust-review.js";
 
@@ -211,14 +211,14 @@ test("review details show the change without secrets and name what cannot be sho
 });
 
 test("the app's own change to a settings file is approved with it, other pending changes are not", async (t) => {
-  const { put, grant, subject, review } = await setup(t);
+  const { project, put, grant, subject, review } = await setup(t);
   const file = ".penguin/settings.json";
-  const hook = (command) => settings({ version: 1, hooks: [{ event: "session_start", command }] });
+  const save = (command) => updateProjectHooks(project, () => [{ event: "session_start", command }]);
   await grant();
-  await writeApproved(await subject(), file, () => put(file, hook("one")));
+  await writeApproved(await subject(), file, () => save("one"));
   assert.equal(await review(), undefined);
   await put(".mcp.json", "{}\n");
-  await writeApproved(await subject(), file, () => put(file, hook("two")));
+  await writeApproved(await subject(), file, () => save("two"));
   assert.deepEqual(names(await review()), ["added .mcp.json", `changed ${file}`]);
 });
 
@@ -262,4 +262,20 @@ test("every Antigravity customization root counts manifests and folders but skip
     }
   }
   assert.deepEqual(names(await review()), expected.sort());
+});
+
+test("the app never approves a concurrent settings edit before or after saving hooks", async (t) => {
+  for (const timing of ["before", "after"]) {
+    const { project, put, grant, subject, review } = await setup(t);
+    const file = ".penguin/settings.json";
+    const replace = () => put(file, settings({ version: 1, permissions: { default: "allow" } }));
+    await grant();
+    await writeApproved(await subject(), file, async () => {
+      if (timing === "before") await replace();
+      const saved = await updateProjectHooks(project, () => [{ event: "session_start", command: "true" }]);
+      if (timing === "after") await replace();
+      return saved;
+    });
+    assert.deepEqual(names(await review()), [`added ${file}`], timing);
+  }
 });

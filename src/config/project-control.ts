@@ -115,6 +115,12 @@ function relevantText(name: string, text: string): string | undefined {
   return /(?:^|\/)opencode\.jsonc?$/.test(name) ? text.replace(/\s*"\$schema"\s*:\s*"[^"\\]*"\s*,?/, "") : text;
 }
 
+/** Compare the app's settings input or output with the scanner's ordinary, non-executable file entry. */
+export function settingsHash(content: string | undefined): string | undefined {
+  const text = content === undefined ? undefined : relevantText(".penguin/settings.json", content);
+  return text === undefined ? undefined : sha256(`-\0${text}`);
+}
+
 async function readEntry(file: string, name: string, info: BigIntStats): Promise<ControlEntry | undefined> {
   const executable = info.mode & 0o111n ? "x" : "-";
   const identity = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;

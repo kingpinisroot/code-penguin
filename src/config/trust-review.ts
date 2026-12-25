@@ -13,7 +13,7 @@ import path from "node:path";
 import { unifiedDiff } from "../util/diff.js";
 import { isInside } from "../util/pathContainment.js";
 import { readProjectSettings, type PenguinConfig, type ProjectTrustState } from "./index.js";
-import { CONTROL_LIMITS, ControlLimitError, fingerprintOf, scanProjectControl, type ControlEntry, type ControlSnapshot } from "./project-control.js";
+import { CONTROL_LIMITS, ControlLimitError, fingerprintOf, scanProjectControl, settingsHash, type ControlEntry, type ControlSnapshot } from "./project-control.js";
 import { limitsOf } from "./project-limits.js";
 import { isPlainObject } from "./validate.js";
 
@@ -240,13 +240,14 @@ export async function forgetTrust(penguinHome: string, folder: string): Promise<
  * Let the app change a control file for the user. When everything was approved before, the new content of this one file is
  * approved with it; any other change still needs its review.
  */
-export async function writeApproved(subject: TrustSubject, file: string, write: () => Promise<void>): Promise<void> {
+export async function writeApproved(subject: TrustSubject, file: string, write: () => Promise<{ previous: string | undefined; content: string }>): Promise<void> {
   const before = await checkTrust(subject);
-  await write();
+  const { previous, content } = await write();
   if (before.review || !subject.trust.trusted || subject.trust.environment) return;
   await serially(async () => {
     const found = await compare(subject);
-    if (found?.review && found.snapshot && found.review.fileCount === 1 && found.review.files[0]!.path === file) {
+    if (found?.review && found.snapshot && found.review.fileCount === 1 && found.review.files[0]!.path === file &&
+        found.record?.files[file]?.hash === settingsHash(previous) && found.snapshot.entries.get(file)?.hash === settingsHash(content)) {
       await approve(subject, found.snapshot);
     }
   });

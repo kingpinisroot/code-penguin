@@ -287,8 +287,8 @@ export async function loadHookLayers(workspace: string, penguinHome: string, pro
 }
 
 /** Change the `hooks` list of the project settings file; an empty list removes the key. Grants no trust. */
-export async function updateProjectHooks(workspace: string, change: (hooks: unknown[]) => unknown[]): Promise<void> {
-  await updateProjectSettings(workspace, ({ hooks, ...current }) => {
+export async function updateProjectHooks(workspace: string, change: (hooks: unknown[]) => unknown[]) {
+  return updateProjectSettings(workspace, ({ hooks, ...current }) => {
     const next = change(Array.isArray(hooks) ? hooks : []);
     return next.length ? { ...current, hooks: next } : current;
   });
@@ -298,7 +298,7 @@ export async function saveProjectContext(workspace: string, context: ProjectCont
   await updateProjectSettings(workspace, (current) => ({ ...current, projectContext: context }));
 }
 
-async function updateProjectSettings(workspace: string, change: (current: Record<string, unknown>) => Record<string, unknown>): Promise<void> {
+async function updateProjectSettings(workspace: string, change: (current: Record<string, unknown>) => Record<string, unknown>) {
   const directory = path.join(await fsPromises.realpath(workspace), PROJECT_CONFIG_DIR);
   await fsPromises.mkdir(directory, { recursive: true, mode: 0o700 });
   if (!(await fsPromises.lstat(directory)).isDirectory()) throw new Error("Project settings directory must not be a symlink.");
@@ -307,11 +307,13 @@ async function updateProjectSettings(workspace: string, change: (current: Record
     if (error.code !== "ENOENT") throw error;
   });
   if (info && (!info.isFile() || info.nlink > 1)) throw new Error("Project settings must be an ordinary, singly linked file.");
-  const current = info ? parseJsonFileForValidation(file, await fsPromises.readFile(file, "utf8")) : { version: DEFAULT_CONFIG.version };
+  const previous = info ? await fsPromises.readFile(file, "utf8") : undefined;
+  const current = previous !== undefined ? parseJsonFileForValidation(file, previous) : { version: DEFAULT_CONFIG.version };
   if (!isPlainObject(current)) throw new Error("Project settings must be a JSON object.");
   const temp = `${file}.${randomUUID()}.tmp`;
-  await fsPromises.writeFile(temp, JSON.stringify(change(current), null, 2) + "\n", { mode: 0o600, flag: "wx" });
-  try { await fsPromises.rename(temp, file); }
+  const content = JSON.stringify(change(current), null, 2) + "\n";
+  await fsPromises.writeFile(temp, content, { mode: 0o600, flag: "wx" });
+  try { await fsPromises.rename(temp, file); return { previous, content }; }
   finally { await fsPromises.rm(temp, { force: true }); }
 }
 
