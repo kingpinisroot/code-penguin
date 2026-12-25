@@ -915,3 +915,18 @@ test("leading @plugin mentions activate the plugin primary skill while inline or
   await resPlain.text();
   assert.equal(requests.at(-1).messages.at(-1).content, "@nobody hello");
 });
+
+test("history keeps portable IDs stable and pairs deterministic replacements without collisions", () => {
+  const ids = ["history-0-1", "invalid.id", "same", "same", "a".repeat(65), "ok_-9"];
+  const messages = [
+    { role: "assistant", content: "", tool_calls: ids.map(id => ({ id, name: "readFile", args: {} })) },
+    ...ids.map(id => ({ role: "tool", content: "ok", tool_call_id: id })),
+  ];
+  const [assistant, ...results] = sessionHistory(messages);
+  const sent = assistant.toolCalls.map(call => call.id);
+  assert.equal(new Set(sent).size, ids.length);
+  assert.ok(sent.every(id => /^[A-Za-z0-9_-]{1,64}$/.test(id)));
+  assert.deepEqual([sent[0], sent[2], sent[5]], [ids[0], ids[2], ids[5]]);
+  assert.deepEqual(results.map(result => result.toolCallId), sent);
+  assert.deepEqual(sessionHistory(messages), [assistant, ...results]);
+});

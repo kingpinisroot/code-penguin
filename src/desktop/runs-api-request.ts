@@ -148,7 +148,7 @@ async function readMessage(response: ServerResponse, ctx: RunRouteContext, reque
  */
 export async function planRun(request: IncomingMessage, response: ServerResponse, url: URL,
   ctx: RunRouteContext): Promise<RunPlan | undefined> {
-  const { settings, penguinHome, pluginRegistry, sessionById, chatContext, chatConfig, runFlags, memoryForProject, inventoryFor } = ctx;
+  const { settings, penguinHome, pluginRegistry, sessionById, chatContext, chatConfig, runFlags, memoryForProject, inventoryFor, assertReviewed } = ctx;
   const { pathname } = url;
   const regenerateRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/regenerate$/i);
   const isChatRun = pathname === "/api/run" || Boolean(regenerateRoute);
@@ -187,6 +187,8 @@ export async function planRun(request: IncomingMessage, response: ServerResponse
   if (handoffFrom && runWorkspace !== requestedSession!.workspace) {
     throw new RequestError(400, "Restore the original workspace before switching.");
   }
+  // Also under Full Access: that is about what the agent may do, not about what the project starts by itself.
+  await assertReviewed(runWorkspace);
   let mcpProbe: string | undefined;
   if (pathname === "/api/tools" && input.mcpServer !== undefined) {
     const config = await chatConfig(runWorkspace, runPrefs);
@@ -284,7 +286,7 @@ export async function planRun(request: IncomingMessage, response: ServerResponse
   return {
     pathname, isChatRun, clientRequestId: input.clientRequestId, message, attachments,
     requestedSession, savedChat, savedRuntime, runtime, handoffFrom, handoffSettings, regenerateAt,
-    project, projectId, runWorkspace, runPrefs, savedPrefs, config, runSettings, plugins, runMemory, capabilitiesOf, capabilityIds,
-    turn, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined, agents, tool, mcpProbe,
+    project, projectId, runWorkspace, runPrefs, savedPrefs, config, runSettings, plugins, runMemory,
+    capabilitiesOf, capabilityIds, turn, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined, agents, tool, mcpProbe,
   };
 }

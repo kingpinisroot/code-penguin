@@ -1,3 +1,4 @@
+import { shortcut } from "./commands.js";
 import type { ApiRequest } from "./api-client.js";
 import type { ApprovalRisk } from "./approval-cache.js";
 import type { ButtonFn, DomQuery, ElFn, IconFn, NoticeFn, RequestFailure } from "./renderer-types.js";
@@ -58,6 +59,16 @@ interface ApprovalArgs extends Record<string, unknown> {
   title?: string;
   body?: string;
   compareUrl?: string;
+  /** The project's Git hooks this step runs, and where (agent-git.ts). */
+  hooks?: { names: string[]; folder: string; place: "sandbox" | "host" };
+}
+
+/** What a commit or push card says about the project's Git hooks, as text and class; outside the sandbox it is a warning. */
+function hooksNote({ hooks }: ApprovalArgs): [text: string, className: string] | undefined {
+  if (!hooks || !Array.isArray(hooks.names) || !hooks.names.length) return undefined;
+  const which = `This project's Git hooks (${hooks.names.join(", ")} in ${hooks.folder})`;
+  return hooks.place === "sandbox" ? [`${which} run in the sandbox.`, "muted"]
+    : [`${which} run outside the sandbox, with your account's rights. Check them before allowing this.`, "approval-warning"];
 }
 
 /** An approval from the inbox or the run stream. Stream events carry fewer fields and the original arguments. */
@@ -242,6 +253,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
   let inboxGeneration = 0;
   let inboxAllowAfter = 0;
   let chatDecisionAfter = 0;
+  let chatAllowAfter = 0;
   const inbox = $<HTMLDialogElement>("approval-inbox");
 
   function updateApprovalMeta(panel: HTMLElement, data: ApprovalRequest) {
@@ -382,6 +394,22 @@ export function mountApprovals(deps: ApprovalsDeps) {
       $("approval-list").querySelector<HTMLFormElement>('[data-request-id="' + CSS.escape(id) + '"]')].filter(Boolean) as HTMLFormElement[];
   }
 
+  /**
+   * Moves the focus to a waiting request of the open chat: the one with this ID, otherwise the oldest.
+   * It always lands on Deny. Every card has that button and it comes first, so Enter never allows
+   * anything here. Allow also stays off for a moment, for keys that were meant for the composer.
+   */
+  function focusApproval(id?: string): boolean {
+    const waiting = runs.get(deps.currentView?.id ?? "")?.approvals ?? new Map<string, { panel: HTMLElement }>();
+    const deny = [...waiting].filter(([key]) => id === undefined || key === id)
+      .map(([, { panel }]) => panel.querySelector<HTMLElement>('[data-action="deny"]:enabled')).find(Boolean);
+    if (!deny) return false;
+    chatAllowAfter = performance.now() + 500;
+    deny.focus({ preventScroll: true });
+    deny.closest("form")!.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+
   function approve(data: ApprovalRequest, view: ApprovalOwner, expired: (id: string) => void, inInbox = false): HTMLFormElement {
     if (!inInbox && view === deps.currentView && state.view === "chat" && document.querySelector("main")!.inert) {
       // A click aimed at the drawer must not decide any newly exposed request.
@@ -439,6 +467,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
         if (!Array.isArray(args.questions) || !args.questions.length) throw new Error("Missing questions.");
         for (const q of args.questions) fields.set(q.id, questionField(panel, q));
       } else if (gitAction && !hiddenContent) {
+        const hooks = hooksNote(args);
         if (data.tool === "git_commit" && args.stat && Array.isArray(args.files)) {
           const { files, additions, deletions } = args.stat;
           if (args.branch) panel.append(el("strong", "Branch · " + args.branch));
@@ -446,6 +475,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
             el("strong", files + (files === 1 ? " file" : " files") + " · +" + additions + " / −" + deletions),
             el("pre", args.files.map(file => file.status + "  " + file.path).join("\n")));
           if (files > args.files.length) panel.append(el("small", "Showing the first " + args.files.length + " files.", "muted"));
+          if (hooks) panel.append(el("p", ...hooks));
         } else {
           if (data.tool !== "git_commit") {
             panel.append(el("p", "This shares work outside your computer. Check the destination before allowing it.", "approval-warning"));
@@ -455,6 +485,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
             const description = push ? [args.url, Number.isInteger(args.ahead) && args.ahead + (args.ahead === 1 ? " commit ahead" : " commits ahead"),
               (args.setsUpstream || args.setUpstream) && "Set upstream"] : [args.title, args.body, args.compareUrl];
             panel.append(el("pre", description.filter(Boolean).join("\n"), "approval-command"));
+            if (hooks) panel.append(el("p", ...hooks));
           }
           const details = el("details", undefined, "approval-raw");
           details.open = data.tool === "git_commit";
@@ -535,7 +566,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     failure.setAttribute("role", "alert");
     async function decide(allow: boolean, rememberChoice = remember, focusedShortcut = false) {
       if (!inInbox && performance.now() < chatDecisionAfter) return;
-      if (inInbox && allow && !focusedShortcut && performance.now() < inboxAllowAfter) return;
+      if (allow && !focusedShortcut && performance.now() < (inInbox ? inboxAllowAfter : chatAllowAfter)) return;
       if (deciding.has(data.id) || panel.hidden || allow && (!valid || !panel.reportValidity())) return;
       const payload: ApprovalDecision = { id: data.id, runId: view.id!, allow, remember: allow && Boolean(rememberChoice) };
       if (allow && (input || elicitation && !urlMode)) {
@@ -622,13 +653,14 @@ export function mountApprovals(deps: ApprovalsDeps) {
       void focusRun(target, true);
     }, "quiet-button"));
     if (deciding.has(data.id)) for (const control of controls.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = true;
-    panel.append(failure, controls, el("small", "With a decision button focused · " + ["D · " + deny.textContent, once && "A · " + once.textContent,
-      always && "Shift+A · " + always.textContent].filter(Boolean).join("   /   "), "muted"), links);
+    panel.append(failure, controls, el("small", (inInbox ? "" : "From the composer · " + shortcut("cycle") + "   /   ") +
+      "With a decision button focused · " + ["D · " + deny.textContent, once && "A · " + once.textContent,
+        always && "Shift+A · " + always.textContent].filter(Boolean).join("   /   "), "muted"), links);
     return panel;
   }
 
   return {
-    setSecretVisibility, clearPollError, pollError, inbox, refreshInbox, removeInboxItem, approve,
+    setSecretVisibility, clearPollError, pollError, inbox, refreshInbox, removeInboxItem, focusApproval, approve,
     get inboxItems() { return inboxItems; },
     set chatDecisionAfter(value: number) { chatDecisionAfter = value; },
   };

@@ -381,8 +381,8 @@ test("MCP sharing saves local proxy choices and disables them for cleartext HTTP
     keyStorage: () => false, key: async () => undefined, save: async update => {
       if (update.kind !== "mcp") return;
       updates.push(update);
-      const { name, transport, command, url, shareWithRuntimes } = update;
-      mcp[name] = { transport, command, url, shareWithRuntimes };
+      const { name, transport, command, url, shareWithRuntimes, timeoutMs } = update;
+      mcp[name] = { transport, command, url, shareWithRuntimes, ...(timeoutMs ? { timeoutMs } : {}) };
     },
   });
   await evaluate(`q("[data-view=mcp]").click(); q("#add-mcp").click();
@@ -398,8 +398,10 @@ test("MCP sharing saves local proxy choices and disables them for cleartext HTTP
   await evaluate('setField("command", "local-tool")');
   assert.ok(await evaluate('shares().every(input => input.checkVisibility() && !input.disabled)'));
   await evaluate('shares().forEach(input => input.click())');
+  await evaluate('setField("callLimit", "90")');
   await submit("Add MCP server");
   assert.equal(updates.at(-1).transport, "stdio");
+  assert.equal(updates.at(-1).timeoutMs, 90_000);
   assert.deepEqual(updates.at(-1).shareWithRuntimes, ["antigravity", "opencode"]);
   await until('q("#servers").textContent.includes("Shared with Antigravity, OpenCode")');
   await evaluate(`[...q("#servers").querySelectorAll("button")].find(b => b.textContent === "Edit").click()`);
@@ -409,8 +411,10 @@ test("MCP sharing saves local proxy choices and disables them for cleartext HTTP
     [["Share with Antigravity (HTTPS only)", false], ["Share with OpenCode (HTTPS only)", false]]);
   await evaluate('setField("url", "http://127.0.0.1/mcp")');
   assert.ok(await evaluate('shares().every(input => input.checkVisibility() && input.disabled)'));
+  assert.equal(await evaluate('const limit = q("#dialog [name=callLimit]"); const shown = limit.value; limit.value = ""; shown'), "90");
   await submit("Edit MCP server");
   assert.deepEqual(updates.at(-1).shareWithRuntimes, []);
+  assert.equal(updates.at(-1).timeoutMs, "");
   assert.ok(await evaluate('!q("#servers").textContent.includes("Shared with")'));
 });
 
@@ -1298,6 +1302,11 @@ test("shared state panels cover chat, workbench files, plugins, MCP and skills e
         sessionStorage.removeItem("uxFailBoot");
         return Promise.reject(new TypeError("Fixture boot failure"));
       }
+      if (sessionStorage.getItem("uxFailBoot") === "settings" && pathname === "/api/bootstrap") {
+        sessionStorage.removeItem("uxFailBoot");
+        return Promise.resolve(new Response(JSON.stringify({ error: "Cannot read the settings file /fixture/penguin.json.",
+          code: "config_invalid" }), { status: 409, headers: { "Content-Type": "application/json" } }));
+      }
       const queue = window.__uxRoutes[pathname];
       if (Array.isArray(queue) && queue.length) {
         const entry = queue.shift();
@@ -1418,6 +1427,15 @@ test("shared state panels cover chat, workbench files, plugins, MCP and skills e
     { state: "error", role: "alert", busy: null, title: "Could not connect to the local server",
       text: "Fixture boot failure", action: "Retry" });
   assert.equal(await evaluate('q("#empty").hidden'), true);
+
+  // A settings file the server cannot read is named instead of blaming the connection.
+  await evaluate('sessionStorage.setItem("uxFailBoot", "settings")');
+  await send("Page.reload");
+  await until('q("#boot-state") && !q("#boot-state").hidden && __statePanel("#boot-state .state-panel")?.title === "Could not load your settings"');
+  assert.deepEqual(await evaluate('__statePanel("#boot-state .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load your settings",
+      text: "Cannot read the settings file /fixture/penguin.json.", action: "Retry" });
+  assert.equal(await evaluate('q("#workspace-name").textContent'), "Settings error");
 });
 
 test("Catalog tabs, search, installed state, theme install, model setup and MCP and skill feedback", threadBrowser, async t => {

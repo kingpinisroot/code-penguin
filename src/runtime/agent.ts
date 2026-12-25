@@ -1,6 +1,7 @@
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
 import type { MainOptions } from "../cli.js";
 import type { SessionEvent } from "../sessions/index.js";
+import type { RunEnd } from "../sessions/run-end.js";
 import type { CapabilityAdapter } from "./capabilities.js";
 import type { SourceReference } from "../sources.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
@@ -61,6 +62,8 @@ export interface RuntimeTerminal {
   stopReason?: "max-turns" | "truncated" | "paused";
   /** The limit that ended the run, when one did. See src/desktop/TURN_LIMIT_CONTRACT.md. */
   limit?: RunLimit;
+  /** The same as recorded in the chat, once it is. */
+  end?: RunEnd;
 }
 
 /**
@@ -99,6 +102,8 @@ export type RuntimeEvent =
       /** Structured item fields (web search query or opened page, MCP server/tool/arguments/result). */
       details?: RuntimeActivityDetails;
       nativeEvent?: { type: string; data: unknown } }
+  /** A native tool call before its hooks run, for the turn checkpoint only. Raw arguments: never sent to a client. */
+  | { type: "tool_prepare"; id: string; name: string; args: Record<string, unknown> }
   | { type: "configuration"; configuration: RuntimeConfiguration }
   | { type: "usage"; metadata: ResponseMetadata };
 
@@ -140,8 +145,19 @@ export interface RuntimeOrchestrator {
   readonly tools?: RuntimeToolset;
 }
 
+/**
+ * What a runtime asks `canEdit` about: "write" (the default) also refuses Git metadata, hooks and included Git
+ * configuration; "read" only requires a place in the workspace that is not denied.
+ */
+export type PathAccess = "read" | "write";
+
 export interface RuntimeTurn {
   cwd: string;
+  /**
+   * The user trusts this project in Penguin (projectTrust in src/config/trust.ts). Adapters only read it: without
+   * `true`, the CLI must not start commands the project brings along (hooks, MCP servers, plugins), under any policy.
+   */
+  trusted?: boolean;
   threadId?: string;
   previousTurnId?: string;
   /** A handoff must be able to reopen this thread on the next turn. */
@@ -168,13 +184,21 @@ export interface RuntimeTurn {
   signal: AbortSignal;
   onThread(threadId: string): Promise<void>;
   onEvent(event: RuntimeEvent): void;
-  canEdit(file: string): Promise<boolean>;
+  canEdit(file: string, access?: PathAccess): Promise<boolean>;
   approve(request: ToolApprovalRequest): Promise<boolean>;
   /**
    * The adapter registers a mid-turn input handler when the runtime supports
    * steering, and clears it when the turn no longer accepts input.
    */
   onSteer(handler: ((text: string) => Promise<boolean>) | undefined): void;
+}
+
+/** What a model list depends on besides the folder. */
+export interface RuntimeModelContext {
+  /** See RuntimeTurn.trusted: listing models can start a project's commands too. */
+  trusted?: boolean;
+  configuration?: RuntimeConfiguration;
+  providers?(): Promise<RuntimeModel[]>;
 }
 
 export interface RuntimeDescriptor {
@@ -203,14 +227,16 @@ export interface RuntimeDescriptor {
     commands: boolean;
     regenerate: boolean;
   };
-  models(cwd: string, context?: {
-    configuration?: RuntimeConfiguration;
-    providers(): Promise<RuntimeModel[]>;
-  }): Promise<RuntimeModel[]>;
+  models(cwd: string, context?: RuntimeModelContext): Promise<RuntimeModel[]>;
 }
 
+/**
+ * A runtime as the application calls it. Every caller has to state the project's trust, so a forgotten one does not
+ * compile; an adapter that still receives none treats the project as untrusted.
+ */
 export interface AgentRuntime extends RuntimeDescriptor {
-  run(turn: RuntimeTurn): Promise<RuntimeTerminal>;
+  models(cwd: string, context: RuntimeModelContext & { trusted: boolean }): Promise<RuntimeModel[]>;
+  run(turn: RuntimeTurn & { trusted: boolean }): Promise<RuntimeTerminal>;
 }
 
 export function defineRuntime(adapter: RuntimeDescriptor & {

@@ -407,6 +407,12 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
     if (prefix === "/") groups.push(["Skills and commands", actions.filter(item => item.id.startsWith("action:/"))]);
     if (prefix === ":") groups.push(["Settings", actions.filter(item => item.id.startsWith("action:settings:"))]);
     if (!prefix || prefix === ">") groups.push(["Commands", prefix ? actions : actions.slice(0, 6)]);
+    if (!prefix && query) {
+      // A waiting approval runs out after a few minutes, so it comes first. Otherwise commands stay on top.
+      const live = rank(liveActions());
+      const waiting = live.some(item => item.id.startsWith("approval:"));
+      groups.splice(waiting ? 0 : groups.length, 0, ["Runs and approvals", live]);
+    }
     if (!prefix || prefix === "#") groups.push(["Chats", rank(chats).slice(0, prefix ? 40 : 6)]);
     const projectId = activeProject()?.id;
     const kinds: Record<string, string> = { "@": "files", "#": "threads", ">": "commands", "/": "commands,integrations", ":": "settings" };

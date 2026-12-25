@@ -1,3 +1,4 @@
+import { limitToChat } from "../application/chatAccess.js";
 import { SubagentTranscriptStore, type SubagentTranscript } from "../subagents/transcript.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,9 +10,11 @@ import { runAgentLoop, type CompactionInfo, type LoopResult, type ResponseMetada
 import { compactionBoundary, COMPACTION_SUMMARY_LIMIT, type CompactionBoundary } from "../sessions/threads.js";
 import { resolveTelemetry, telemetryRequested } from "../telemetry/otel.js";
 import { DEFAULT_REPO_MAP_TOKENS, MAX_REPO_MAP_TOKENS } from "../context/repomap.js";
+import { isContextLimitError, providerFailure } from "../llm/errors.js";
 import type { ChatMessage } from "../llm/provider.js";
 import { readRuntimeSettings } from "../runtime/settings.js";
 import { appendResponseVariant, appendSessionEvent, chatSettings, redactSecretsInString, type Session, type SessionEvent } from "../sessions/index.js";
+import { nativeRunEnd, runEndFields, runStartFields, terminalRunEnd, type RunEnd } from "../sessions/run-end.js";
 import { createCheckpointStore, type CheckpointMeta } from "../checkpoints/index.js";
 import { McpManager } from "../mcp/client.js";
 import { SubagentManager } from "../subagents/manager.js";
@@ -19,7 +22,7 @@ import { DEFAULT_SUBAGENTS } from "../subagents/index.js";
 import { expandSkillArguments } from "../plugins/markdown.js";
 import type { ChangeArtifact } from "../core/changes.js";
 import { boolFlag, expandHome, jsonLine, line, maxTokensFlag, parseIntegerFlag, stringFlag, type Ctx } from "./args.js";
-import { askLine, buildSecurity, connectConfiguredMcp, makeApprover, makeUi, prepareProvider, readConfig, runtimePlugins, trustsProject } from "./runtime.js";
+import { askLine, buildSecurity, connectConfiguredMcp, makeApprover, makeUi, prepareProvider, providerSpec, readConfig, runtimePlugins, sandboxMode, trustsProject } from "./runtime.js";
 import { boundedChanges, resolveSession, sessionEventFor } from "./sessions.js";
 import { desktopToolCommand } from "./desktop-tool.js";
 
@@ -137,21 +140,23 @@ function printRunResult(
 
 
 export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
+  // What the run must give back however it ends, also when it fails before its first turn.
+  const cleanup: Array<() => unknown> = [];
+  try {
+    return await runAgent(ctx, options, cleanup);
+  } finally {
+    // A lease that cannot be removed here is free as soon as this process ends.
+    for (const step of cleanup.reverse()) await Promise.resolve(step()).catch(() => undefined);
+  }
+}
+
+async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unknown>): Promise<number> {
   const config = await readConfig(ctx);
   if (ctx.desktop?.tool || ctx.desktop?.listTools) {
     return desktopToolCommand(ctx, config);
   }
-  const prepared = await prepareProvider(ctx, config);
   const runtime = readRuntimeSettings(config.agent, config.projectContext);
   const plugins = await runtimePlugins(ctx);
-  const security = await buildSecurity(
-    ctx,
-    config,
-    options.planOnly ? "plan" : undefined,
-    plugins.hooks,
-    plugins.pluginRoots,
-  );
-
   let prompt = collectPrompt(ctx);
   const messageAttachments = ctx.desktop?.messageAttachments;
   const hasInput = () => Boolean(prompt || messageAttachments?.length || ctx.desktop?.continueSession);
@@ -163,8 +168,45 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
     throw new Error("no prompt supplied (pass a prompt or pipe one on stdin)");
   }
 
-  const sessionCtx = await resolveSession(ctx, prepared.model, prompt);
+  // Before the chat is held, so that Ctrl-C always ends in the cleanup.
+  const controller = new AbortController();
+  const signal = ctx.desktop?.signal ?? controller.signal;
+  const onSigint = (): void => controller.abort();
+  if (!ctx.desktop) {
+    process.on("SIGINT", onSigint);
+    cleanup.push(() => process.off("SIGINT", onSigint));
+  }
+  // Validate a new run before creating its chat. For resume, wait for the
+  // lease and the saved settings before selecting a provider or sandbox.
+  const prepareRun = async () => ({
+    prepared: await prepareProvider(ctx, config),
+    security: await buildSecurity(ctx, config, options.planOnly ? "plan" : undefined, plugins.hooks, plugins.pluginRoots),
+  });
+  let setup: ReturnType<typeof prepareRun> | undefined;
+  const sessionCtx = await resolveSession(ctx, async () => {
+    setup = prepareRun();
+    return (await setup).prepared.model;
+  }, prompt, cleanup);
   const savedChat = chatSettings(sessionCtx.session?.events ?? []);
+  // A saved preset can narrow terminal access, never grant new permissions.
+  // The desktop has already resolved its own live selection for this turn.
+  if (!ctx.desktop || ctx.desktop.terminalSession) {
+    const limit = limitToChat(sandboxMode(ctx, config), savedChat.permissionPreset);
+    if (limit.notice) {
+      ctx = { ...ctx, flags: { ...ctx.flags, sandbox: limit.mode } };
+      if (ctx.desktop) ctx.desktop.onNotice?.(limit.notice);
+      else line(ctx.stderr, limit.notice);
+    }
+    const saved = savedChat.model;
+    if (!ctx.desktop && saved && !["provider", "base-url", "profile"].some(name => stringFlag(ctx.flags, name))) {
+      // A connection ID belongs to the desktop credential store. Never send its chat to another endpoint silently.
+      if (saved.connection || saved.provider !== providerSpec(ctx, config).provider) {
+        throw new Error("This chat uses another provider connection. Resume it in the desktop app or explicitly select a terminal provider with --provider.");
+      }
+      if (!stringFlag(ctx.flags, "model")) ctx = { ...ctx, flags: { ...ctx.flags, model: saved.model } };
+    }
+  }
+  const { prepared, security } = await (setup ?? prepareRun());
   if (sessionCtx.session) {
     await ctx.desktop?.onSession?.(sessionCtx.session.id);
     const reasoning = ctx.desktop?.reasoning;
@@ -206,12 +248,8 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
   const approver = ctx.desktop?.approveTool ?? makeApprover(ctx, security);
   const subagents = options.planOnly ? undefined : new SubagentManager();
   const defs = [...DEFAULT_SUBAGENTS, ...plugins.agents].filter((def) => ctx.desktop?.agents?.includes(def.name) ?? true);
-  const controller = new AbortController();
-  const signal = ctx.desktop?.signal ?? controller.signal;
-  const onSigint = (): void => controller.abort();
-  if (!ctx.desktop) process.on("SIGINT", onSigint);
 
-  let history = sessionCtx.history;
+  let { history, activePaths } = sessionCtx;
   let checkpoint: CheckpointMeta | undefined;
   let mcp: McpManager | undefined;
   try {
@@ -258,6 +296,12 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
       const readOnlyCommand = desktop?.command?.name === "review" || desktop?.command?.name === "plan";
       const recoverable = !options.planOnly && !readOnlyCommand;
       if (desktop?.command?.skillId && !selectedSkill) throw new Error("The selected skill is no longer enabled.");
+      // A run that changes the chat marks its start, so that a chat left without an end shows that the run was cut off.
+      let marksStart = Boolean(sessionCtx.session) && desktop?.regenerateAt === undefined;
+      if (marksStart && !task && !messageAttachments?.length) {
+        marksStart = false;
+        await appendSessionEvent(sessionCtx.session!, { type: "meta", ...runStartFields(sessionCtx.session!.id) });
+      }
       // Event index of each message saved by this run, to place an in-run compaction boundary.
       const savedIndexes = new WeakMap<ChatMessage, number>();
       const onCompaction = async (info: CompactionInfo) => {
@@ -289,7 +333,11 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
         }
         if (message.role === "user" && response?.guidance) event.guidance = { id: response.guidance.id };
         else if (message.role === "user" && response?.background) event.background = response.background;
-        else if (message.role === "user" && desktop?.command) event.command = desktop.command;
+        else if (message.role === "user") {
+          if (desktop?.command) event.command = desktop.command;
+          if (marksStart) Object.assign(event, runStartFields(sessionCtx.session.id));
+          marksStart = false;
+        }
         if (desktop?.regenerateAt !== undefined) {
           const preview = { ...event, timestamp: new Date().toISOString() } as SessionEvent;
           variantMessages.push(preview);
@@ -323,6 +371,7 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
         penguinHome: ctx.penguinHome,
         conversations: { penguinHome: ctx.penguinHome, projectId: ctx.desktop?.projectId ?? sessionCtx.session?.projectId, sessionId: sessionCtx.session?.id },
         history,
+        activePaths,
         provider: prepared.provider,
         model: prepared.model,
         sources: ctx.desktop?.sources,
@@ -371,6 +420,7 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
         signal,
         onMessage,
         onAssistantStart: desktop?.onAssistantStart,
+        onToolPrepare: desktop?.onToolPrepare,
         onDelta: desktop?.onDelta,
         onReasoning: desktop?.onReasoning,
         onReasoningDelta: desktop?.onReasoningDelta,
@@ -397,61 +447,68 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
       });
     };
 
-    let result: LoopResult;
-    if (hasInput()) {
+    /** Every run leaves its end in the chat, so a reload shows how the turn ended. A regenerated answer counts once it is complete. */
+    const saveEnd = async (end: RunEnd, details: Record<string, unknown>): Promise<void> => {
+      const { session } = sessionCtx;
+      const regenerateAt = ctx.desktop?.regenerateAt;
+      const event: SessionEvent = { type: "meta", timestamp: new Date().toISOString(), ...details, ...runEndFields(end), runtime: "penguin" };
+      if (session && regenerateAt === undefined) await appendSessionEvent(session, event);
+      else if (session && regenerateAt !== undefined && end.state === "completed") {
+        await appendResponseVariant(session, regenerateAt, variantMessages, event);
+        ctx.desktop?.onVariant?.(regenerateAt);
+      }
+      ctx.desktop?.onRunEnd?.(end);
+    };
+    const usageDetails = (result: LoopResult) => ({
+      runUsage: result.usage,
+      runUsageDetails: result.usageDetails,
+      model: result.requestedModel ?? prepared.model,
+      provider: result.providerId,
+      providerName: result.providerName ?? ctx.desktop?.providerName ?? result.providerId,
+      providerProfileId: result.providerProfileId,
+      actualModel: result.actualModel,
+      modelSource: result.modelSource,
+      contextWindow: result.contextWindow,
+      contextTokens: result.contextTokens,
+      contextTokensSource: result.contextTokensSource,
+      finishReason: result.finishReason,
+      truncated: result.truncated,
+      runDurationMs: result.durationMs,
+      firstTokenMs: result.firstTokenMs,
+      runTiming: result.timing,
+      turns: result.turns,
+      stopReason: result.stopReason,
+      ...(result.turnLimit.autoContinued || result.turnLimit.reached ? { turnLimit: result.turnLimit } : {}),
+      runCache: result.cache,
+      runCost: result.cost,
+      runAttribution: result.attribution,
+      ...(result.turnUsage.length ? { turnUsage: result.turnUsage.slice(-100) } : {}),
+      ...(result.compaction.passes ? { runCompaction: result.compaction } : {}),
+      ...(Object.values(result.recovery).some(Boolean) ? { runRecovery: result.recovery } : {}),
+      ...(result.activeRules.length ? { activeRules: result.activeRules } : {}),
+      ...(result.rateLimits ? { rateLimits: result.rateLimits } : {}),
+    });
+    const runTask = async (task: string): Promise<LoopResult> => {
+      let result: LoopResult;
       try {
-        result = await runOnce(prompt);
+        result = await runOnce(task);
       } catch (error) {
-        // A run that throws still leaves its end in the chat, so a reload shows the turn failed or was stopped.
-        if (ctx.desktop && sessionCtx.session && ctx.desktop.regenerateAt === undefined) {
-          await appendSessionEvent(sessionCtx.session, { type: "meta", timestamp: new Date().toISOString(),
-            runtimeState: signal.aborted ? "cancelled" : "failed", stopReason: signal.aborted ? "aborted" : "error", runtime: "penguin" })
-            .catch(() => undefined);
-        }
+        const { aborted } = signal;
+        const limit = isContextLimitError(error) ? { kind: "context", source: "provider", continuable: false } as const : undefined;
+        await saveEnd(terminalRunEnd({ state: aborted ? "cancelled" : "failed", limit, error: error instanceof Error ? error.message : String(error) },
+          providerFailure(error)),
+          { stopReason: aborted ? "aborted" : "error" }).catch(() => undefined);
         throw error;
       }
-      if (ctx.desktop && sessionCtx.session) {
-        const usage: SessionEvent = {
-          type: "meta", timestamp: new Date().toISOString(),
-          // A safe pause is a clean, resumable stop.
-          runtimeState: result.stopReason === "complete" || result.stopReason === "paused" ? "completed"
-            : result.stopReason === "aborted" ? "cancelled" : "failed",
-          runUsage: result.usage,
-          runUsageDetails: result.usageDetails,
-          model: result.requestedModel ?? prepared.model,
-          provider: result.providerId,
-          providerName: result.providerName ?? ctx.desktop?.providerName ?? result.providerId,
-          providerProfileId: result.providerProfileId,
-          actualModel: result.actualModel,
-          modelSource: result.modelSource,
-          contextWindow: result.contextWindow,
-          contextTokens: result.contextTokens,
-          contextTokensSource: result.contextTokensSource,
-          finishReason: result.finishReason,
-          truncated: result.truncated,
-          runDurationMs: result.durationMs,
-          firstTokenMs: result.firstTokenMs,
-          runTiming: result.timing,
-          turns: result.turns,
-          stopReason: result.stopReason,
-          ...(result.turnLimit.autoContinued || result.turnLimit.reached ? { turnLimit: result.turnLimit } : {}),
-          runtime: "penguin",
-          runCache: result.cache,
-          runCost: result.cost,
-          runAttribution: result.attribution,
-          ...(result.turnUsage.length ? { turnUsage: result.turnUsage.slice(-100) } : {}),
-          ...(result.compaction.passes ? { runCompaction: result.compaction } : {}),
-          ...(Object.values(result.recovery).some(Boolean) ? { runRecovery: result.recovery } : {}),
-          ...(result.activeRules.length ? { activeRules: result.activeRules } : {}),
-          ...(result.rateLimits ? { rateLimits: result.rateLimits } : {}),
-        };
-        if (ctx.desktop.regenerateAt === undefined) {
-          await appendSessionEvent(sessionCtx.session, usage);
-        } else if (result.stopReason === "complete" && !signal.aborted) {
-          await appendResponseVariant(sessionCtx.session, ctx.desktop.regenerateAt, variantMessages, usage);
-          ctx.desktop.onVariant?.(ctx.desktop.regenerateAt);
-        }
-      }
+      // Usage is counted for runs of the app only.
+      await saveEnd(signal.aborted ? { state: "cancelled" } : nativeRunEnd(result), ctx.desktop ? usageDetails(result)
+        : { stopReason: result.stopReason, ...(result.turnLimit.reached ? { turnLimit: result.turnLimit } : {}) });
+      return result;
+    };
+
+    let result: LoopResult;
+    if (hasInput()) {
+      result = await runTask(prompt);
       history = result.messages.filter((message) => message.role !== "system");
       printRunResult(ctx, result, prepared.model, sessionCtx.session);
       if (result.stopReason === "aborted") return 130;
@@ -473,8 +530,9 @@ export async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<nu
       }
       if (!task) continue;
       if (task === "/exit" || task === "/quit") break;
-      result = await runOnce(task);
+      result = await runTask(task);
       history = result.messages.filter((message) => message.role !== "system");
+      activePaths = result.activePaths;
       printRunResult(ctx, result, prepared.model, sessionCtx.session);
       if (result.stopReason === "aborted") return 130;
     }

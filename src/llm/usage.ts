@@ -115,6 +115,12 @@ export function parseRateLimitHeaders(headers: Pick<Headers, "get"> | undefined,
   return buckets.length ? { source: "provider-headers", observedAt: new Date(now).toISOString(), buckets } : undefined;
 }
 
+/** When the rate limits that are used up reset, or undefined when the provider names none. */
+export function rateLimitReset(headers: Pick<Headers, "get">): string | undefined {
+  const { buckets = [] } = parseRateLimitHeaders(headers) ?? {};
+  return buckets.flatMap(({ remaining, resetAt }) => remaining === 0 && resetAt ? [resetAt] : []).sort().at(-1);
+}
+
 export function withRateLimits(response: ProviderResponse, rateLimits: RateLimitSnapshot | undefined): ProviderResponse {
   return rateLimits ? { ...response, rateLimits } : response;
 }

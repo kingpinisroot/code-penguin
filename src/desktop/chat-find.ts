@@ -4,7 +4,8 @@ export interface ChatFind {
   open(query?: string, target?: Node): void;
 }
 
-export function mountChatFind(bar: HTMLElement, viewport: HTMLElement): ChatFind {
+/** `drawAll` draws the turns that are still missing, because only drawn text can be found and marked. */
+export function mountChatFind(bar: HTMLElement, viewport: HTMLElement, drawAll: () => void): ChatFind {
   const input = bar.querySelector("input")!;
   const count = bar.querySelector("output")!;
   const [previous, next, dismiss] = bar.querySelectorAll("button");
@@ -119,6 +120,7 @@ export function mountChatFind(bar: HTMLElement, viewport: HTMLElement): ChatFind
         native = CSS.highlights && window.Highlight;
         restore = document.activeElement as HTMLElement | null;
         bar.hidden = false;
+        drawAll();
       }
       if (query !== undefined) input.value = query;
       if (opening || query !== undefined) search(true, target);

@@ -21,7 +21,7 @@ const keymap: Record<CommandKey, KeyBinding> = {
   alternate: ["Mod+Enter", "Switch between Queue and Steer for this message"],
   after: ["Alt+Enter", "Queue after run"],
   newline: ["Shift+Enter", "Insert a line break"],
-  cycle: ["Shift+Tab", "Cycle chat permissions in the composer"],
+  cycle: ["Shift+Tab", "Cycle chat permissions, or go to a waiting approval, in the composer"],
   history: ["Mod+r", "Search prompt history", "prompt-history"],
   older: ["ArrowUp", "Recall an earlier prompt on the first line"],
   newer: ["ArrowDown", "Recall a newer prompt on the last line"],

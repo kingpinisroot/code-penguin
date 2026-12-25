@@ -11,6 +11,7 @@ import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, Sandb
 import { SandboxFailure } from "./contract.js";
 import { nativeFs as fs } from "./native-fs.js";
 import { isInside as inside } from "../util/pathContainment.js";
+import { gitExecution, hookScriptsFolder, isGitFolder, realOf } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -229,12 +230,15 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   await bindRoot(workspace, VISIBLE_WORKSPACE, workspaceInfo, options.mode === "workspace-write");
 
   let entries = 0;
+  const checkouts = new Set([workspace]);
   const gitFolders: Array<{ relative: string; names: string[] }> = [];
   const writableGit = options.mode === "workspace-write";
   const hardlinks = new Map<string, { links: number; paths: string[] }>();
   const directories = new Map<string, string[]>();
+  const masked = new Map<string, boolean>();
   function mask(relative: string, directory: boolean) {
     if (inside(path.join(workspace, relative), cwd)) throw new Error("The command working directory is protected.");
+    masked.set(relative, directory);
     const mount = path.join(VISIBLE_WORKSPACE, relative);
     if (directory) args.push("--tmpfs", mount, "--remount-ro", mount);
     else args.push("--ro-bind", "/dev/null", mount);
@@ -289,6 +293,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
           }
           // A .git file names the real Git folder; it stays as it is.
           if (writableGit && name === ".git" && info.isFile() && !denied) {
+            if (info.nlink > 1n) throw new Error("Git metadata in the project has multiple hard links.");
+            checkouts.add(path.join(workspace, directory));
             await bindRoot(path.join(workspace, relative), path.join(VISIBLE_WORKSPACE, relative), info);
             continue;
           }
@@ -328,8 +334,14 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   }) : [];
   // A linked worktree (such as a worktree chat) needs its repository's Git folder, which lies outside the project.
   protectedGit.push(...await mountLinkedGit(workspace, options, readRoots, bindRoot, args));
-  if (protectedGit.length) {
-    await protectGitMetadata(workspace, protectedGit, options.mode === "workspace-write", bindRoot, args, data, handles, options.signal);
+  // A read-only folder mounted over the project shows the host's files again: hide the denied ones in it once more.
+  const bindProtected: BindRoot = async (source, destination, expected, writable) => {
+    await bindRoot(source, destination, expected, writable);
+    if (writable || !expected.isDirectory() || !inside(workspace, source)) return;
+    for (const [relative, directory] of [...masked]) if (inside(source, path.join(workspace, relative))) mask(relative, directory);
+  };
+  if (protectedGit.length || writableGit) {
+    await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, options.mode === "workspace-write", bindProtected, args, data, handles, options.signal);
   }
   const currentWorkspace = await fs.lstat(workspace, { bigint: true });
   if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
@@ -369,16 +381,8 @@ type BindRoot = (source: string, destination: string, expected: BigIntStats, wri
 const MAX_GIT_FOLDERS = 128;
 const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
 
-/** A repository folder: a .git folder, a bare or separate repository, or a linked worktree's admin folder. */
-function isGitFolder(relative: string, names: string[]) {
-  if (!names.includes("HEAD")) return false;
-  if (names.includes("commondir") && names.includes("gitdir")) return true;
-  return names.includes("objects") && names.includes("refs") &&
-    (names.includes("config") || relative.split("/").includes(".git"));
-}
-
 /** Config text read without following links; undefined when the file does not exist. */
-async function readGitConfig(file: string, relative: string): Promise<Buffer | undefined> {
+async function readGitConfig(file: string, relative: string, writable = false): Promise<Buffer | undefined> {
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
     if (error.code === "ELOOP") throw new Error(`Git configuration in the project is a link: ${relative}`);
@@ -388,6 +392,7 @@ async function readGitConfig(file: string, relative: string): Promise<Buffer | u
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw new Error(`Git configuration in the project is not a regular file: ${relative}`);
+    if (writable && info.nlink > 1) throw new Error("Git metadata in the project has multiple hard links.");
     if (info.size > MAX_GIT_CONFIG_BYTES) throw new Error(`Git configuration in the project is too large: ${relative}`);
     return await handle.readFile();
   } finally {
@@ -485,9 +490,11 @@ async function refuseGitLinks(folder: string, label: string) {
   }
 }
 
-async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitFolder>, writable: boolean,
+async function protectGitMetadata(workspace: string, checkouts: Set<string>,
+  hardlinks: ReadonlyMap<string, { links: number; paths: string[] }>, folders: ReadonlyArray<GitFolder>, writable: boolean,
   bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
   const contents: Array<[string, string]> = [];
+  const covered: string[] = [];
   const visibleOf = (host: string) => inside(workspace, host) ? path.join(VISIBLE_WORKSPACE, path.relative(workspace, host)) : host;
   const protect = async (host: string, directory: boolean) => {
     const info = await fs.lstat(host, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
@@ -501,6 +508,9 @@ async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitF
     }
     if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) {
       throw new Error(`Git metadata in the project is a link or has an unexpected type: ${path.relative(workspace, host)}`);
+    }
+    if (writable && !directory && info.nlink > 1n) {
+      throw new Error("Git metadata in the project has multiple hard links.");
     }
     await bindRoot(host, visible, info);
   };
@@ -526,7 +536,7 @@ async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitF
     }
     // A missing file is mounted empty, so it cannot be created during the command either.
     for (const name of common ? ["config", "config.worktree"] : ["config.worktree"]) {
-      const content = await readGitConfig(path.join(folder, name), `${relative}/${name}`);
+      const content = await readGitConfig(path.join(folder, name), `${relative}/${name}`, writable);
       if (!content) {
         contents.push(["", visibleOf(path.join(folder, name))]);
         continue;
@@ -540,18 +550,58 @@ async function protectGitMetadata(workspace: string, folders: ReadonlyArray<GitF
       }
       const hooksPath = configured ? path.resolve(top ?? "/", configured) : undefined;
       if (hooksPath && inside(workspace, hooksPath)) {
-        await protect(hooksPath, true);
+        // Husky's wrappers run the scripts one level up; those are protected with them.
+        const scripts = hookScriptsFolder(hooksPath, top ?? workspace);
+        await protect(scripts, true);
+        covered.push(scripts);
         entries = [...entries, ["core.hookspath", path.join(VISIBLE_WORKSPACE, path.relative(workspace, hooksPath))]];
       }
       contents.push([serializeConfig(entries), visibleOf(path.join(folder, name))]);
     }
     if (common) {
+      covered.push(path.join(folder, "hooks"), path.join(folder, "info"));
       await protect(path.join(folder, "hooks"), true);
       // info/attributes can switch on filters from the host configuration, so the whole folder is read-only.
       await protect(path.join(folder, "info"), true);
     }
     for (const name of ["gitdir", "commondir"]) {
       if (names.includes(name)) await protect(path.join(folder, name), false);
+    }
+  }
+  if (writable) {
+    // What the host's Git uses beyond these config files: a hooks folder from the user's own configuration, one of a
+    // repository that contains the project, and included configuration files.
+    for (const { top, host } of folders) checkouts.add(top ?? host);
+    if (checkouts.size > 2 * MAX_GIT_FOLDERS + 1) throw new Error("Too many Git checkouts to protect.");
+    const executions = [...checkouts].map(gitExecution);
+    const includes = executions.flatMap((entry) => entry.includes);
+    const { sharedHooksPath } = gitExecution(workspace);
+    const more = [...executions.flatMap(({ hooks }) => hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
+      ...(sharedHooksPath ? folders.map(({ top, host }) => hookScriptsFolder(path.resolve(top ?? host, sharedHooksPath), top ?? host)) : [])];
+    for (const folder of more) {
+      // The project itself lies in a hooks folder: nothing in it may change. The mounts inside it stay.
+      if (inside(folder, workspace)) args.push("--remount-ro", VISIBLE_WORKSPACE);
+      if (inside(folder, workspace) || !inside(workspace, folder) || covered.some((done) => inside(done, folder))) continue;
+      await protect(folder, true);
+      covered.push(folder);
+    }
+    for (const file of new Set(includes)) {
+      const present = inside(workspace, file) && !covered.some((done) => inside(done, file)) &&
+        await fs.lstat(file).then(() => true, () => false);
+      if (present) await protect(file, false);
+    }
+    if (covered.length && hardlinks.size) {
+      // A read-only mount protects a name, not another link to its inode. Refuse multiply-linked files
+      // under any protected hooks or info folder (including configured core.hooksPath and nested repos).
+      const coveredReal = covered.map((folder) => realOf(folder));
+      for (const { paths } of hardlinks.values()) {
+        if (paths.some((relative) => {
+          const host = path.join(workspace, relative);
+          return covered.some((folder) => inside(folder, host)) || coveredReal.some((folder) => inside(folder, host));
+        })) {
+          throw new Error("Git metadata in the project has multiple hard links.");
+        }
+      }
     }
   }
   // The data descriptors follow every opened handle; nothing opens a handle after this point.

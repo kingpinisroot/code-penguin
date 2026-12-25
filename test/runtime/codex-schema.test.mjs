@@ -3,10 +3,10 @@ import { execFile, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CODEX_PROFILES, codexInstallRoot, codexNativeExecutable, codexPermissionProfile, codexRuntime } from "../../src/runtime/codex.ts";
+import { CODEX_PROFILES, codexInstallRoot, codexNativeExecutable, codexPermissionProfile, codexRuntime, codexUntrustedProjects } from "../../src/runtime/codex.ts";
 import { codexRequest } from "../../src/runtime/codex-interactions.ts";
 import { ORCHESTRATOR_TOOL_SPECS } from "../../src/runtime/orchestrator-tools.ts";
 import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
@@ -15,11 +15,14 @@ import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const execFileAsync = promisify(execFile);
 const codexAvailable = spawnSync("codex", ["--version"], { stdio: "ignore" }).status === 0;
+// The scheduled schema workflow sets this: a missing Codex CLI is a failure there, never a skip.
+const requireCodex = process.env.PENGUIN_REQUIRE_CODEX === "1";
 
 // Generate the protocol from the installed Codex version instead of trusting
 // the hand-written fixture. The output goes to a temporary directory only.
 test("the Codex adapter uses methods and fields present in the official App Server schema",
-  { skip: !codexAvailable && "codex is not installed", timeout: 60_000 }, async (t) => {
+  { skip: !codexAvailable && !requireCodex && "codex is not installed", timeout: 60_000 }, async (t) => {
+    assert.ok(codexAvailable, "codex is not installed");
     const directory = await mkdtemp(join(tmpdir(), "penguin-codex-schema-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
     await execFileAsync("codex", ["app-server", "generate-ts", "--out", directory]);
@@ -333,6 +336,65 @@ test("Read Only and Workspace Write run Codex under Penguin's profiles, which hi
   await assert.rejects(readFile(join(cwd, "turn.json")), { code: "ENOENT" }, "the prompt was not sent");
 });
 
+test("Codex is told not to trust a project Penguin does not trust, in every preset and on resume", async (t) => {
+  const cwd = await codexFixture(t);
+  const started = async (extra) => {
+    const result = await codexRuntime.run(codexTurn(cwd, "start", extra));
+    assert.equal(result.state, "completed", result.error);
+    return JSON.parse((await readFile(join(cwd, "thread-options.jsonl"), "utf8")).trim().split("\n").at(-1));
+  };
+  for (const policy of ["read-only", "workspace-write", "full-access"]) {
+    const trusted = await started({ policy, trusted: true });
+    assert.equal(trusted.config?.projects, undefined, `${policy}: a trusted project leaves the decision to Codex`);
+    if (policy === "full-access") assert.equal(trusted.config, undefined);
+    // A caller that names no trust gets the safe answer.
+    for (const extra of [{ trusted: false }, {}, { trusted: false, threadId: "thread" }]) {
+      const thread = await started({ policy, ...extra });
+      assert.equal(thread.method, extra.threadId ? "thread/resume" : "thread/start");
+      assert.deepEqual(thread.config.projects[await realpath(cwd)], { trust_level: "untrusted" }, `${policy} ${JSON.stringify(extra)}`);
+      assert.deepEqual(thread.config.permissions, trusted.config?.permissions, "the permission profile stays as it was");
+    }
+  }
+});
+
+test("the untrusted folders cover every one Codex could have saved as trusted", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-codex-trust-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (cwd, ...args) => execFileAsync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd });
+  const main = join(root, "main");
+  const nested = join(main, "a", "b");
+  await mkdir(nested, { recursive: true });
+  await writeFile(join(nested, "file"), "x");
+  await git(main, "init", "-q");
+  await git(main, "add", ".");
+  await git(main, "commit", "-qm", "x");
+  const linked = join(root, "elsewhere", "linked");
+  await git(main, "worktree", "add", "-q", linked);
+  await symlink(nested, join(root, "shortcut"));
+
+  const untrusted = async (cwd) => {
+    const projects = await codexUntrustedProjects(cwd);
+    for (const entry of Object.values(projects)) assert.deepEqual(entry, { trust_level: "untrusted" });
+    return Object.keys(projects);
+  };
+  const parents = (folder) => dirname(folder) === folder ? [folder] : [folder, ...parents(dirname(folder))];
+  // The folder, the folders between it and the Git root, the Git root, and anything above.
+  assert.deepEqual(await untrusted(nested), parents(nested));
+  assert.deepEqual(await untrusted(join(root, "shortcut")), parents(nested), "by real path");
+  // A linked worktree shares the trust of its main repository, wherever that is.
+  assert.deepEqual((await untrusted(join(linked, "a", "b"))).sort(), [...parents(join(linked, "a", "b")), main].sort());
+  // Git can write that pointer as a relative path.
+  await writeFile(join(linked, ".git"), "gitdir: ../../main/.git/worktrees/linked\n");
+  assert.ok((await untrusted(linked)).includes(main));
+  // Other `.git` files, such as a submodule's or a damaged one, name no further folder.
+  for (const pointer of ["gitdir: ../../main/.git/modules/linked\n", "gitdir:\n", ""]) {
+    await writeFile(join(linked, ".git"), pointer);
+    assert.deepEqual(await untrusted(linked), parents(linked), JSON.stringify(pointer));
+  }
+  // A folder that is gone still gets an answer.
+  assert.deepEqual(await untrusted(join(root, "missing")), parents(join(root, "missing")));
+});
+
 test("the Codex install stays readable inside the profile, but never the home folder", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "penguin-codex-install-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -351,6 +413,10 @@ test("the Codex install stays readable inside the profile, but never the home fo
   assert.equal(await codexInstallRoot(join(home, "codex"), home), undefined, "the home folder itself");
   assert.equal(await codexInstallRoot(join(root, "missing"), home), undefined);
   assert.deepEqual(codexPermissionProfile("workspace-write", { installRoot: packageRoot }).filesystem[packageRoot], "read");
+
+  const guarded = { readOnly: ["/work/.husky"] };
+  assert.equal(codexPermissionProfile("workspace-write", guarded).filesystem["/work/.husky"], "read");
+  assert.equal(codexPermissionProfile("read-only", guarded).filesystem["/work/.husky"], undefined, "read-only already covers it");
 
   // The native executable of an npm install, wherever npm or pnpm put the platform package: its vendor/<target> folder.
   const target = join(root, "store", "@openai", "codex-linux-x64", "vendor", "x86_64-unknown-linux-musl");

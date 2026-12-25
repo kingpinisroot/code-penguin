@@ -10,7 +10,7 @@ const MEMORY_NAMES = new Set<string>(MEMORY_FILES);
 const MAX_MEMORY_BYTES = 128 * 1024;
 /** All project instruction files of one prompt together: the workspace's own, its parents' and nested ones. */
 const MAX_PROJECT_INSTRUCTION_BYTES = 256 * 1024;
-/** Nested folders whose instruction files one prompt may include. */
+/** Nested folders with instruction files that one prompt may include. */
 const MAX_NESTED_DIRECTORIES = 16;
 const BRAIN_NAME = /^[a-z0-9][a-z0-9-]{0,62}\.md$/;
 
@@ -23,6 +23,9 @@ export class MemoryFileManager {
    * workspace itself (keyed `AGENTS.md`), and the folders of `activePaths`
    * below it (keyed `src/AGENTS.md`), most general first. A folder without
    * PENGUIN.md or AGENTS.md contributes CLAUDE.md, else GEMINI.md.
+   *
+   * `activePaths` lists the oldest path first. When the nested folders exceed
+   * a limit, those of the newest paths are kept and `omitted` is true.
    */
   async loadPromptFiles(projectPath: string, penguinHome?: string, readProject = true, readUser = true,
     activePaths: readonly string[] = [], isPathDenied?: (file: string) => boolean) {
@@ -34,18 +37,33 @@ export class MemoryFileManager {
       const userFile = readUser && directory ? await this.tryReadFile(path.join(directory, name)) : null;
       if (userFile !== null) user[name] = userFile;
     }
-    if (!readProject) return { project, user };
+    let omitted = false;
+    if (!readProject) return { project, user, omitted };
     const workspace = path.resolve(projectPath);
     let budget = MAX_PROJECT_INSTRUCTION_BYTES;
-    for (const folder of [...await parentFolders(workspace), workspace, ...nestedFolders(workspace, activePaths)]) {
+    const load = async (folder: string) => {
+      const kept: Array<[string, string]> = [];
       for (const [name, text] of await this.folderInstructions(folder, isPathDenied)) {
         const size = Buffer.byteLength(text, "utf8");
-        if (size > budget) continue;
+        if (size > budget) { omitted = true; continue; }
         budget -= size;
-        project[path.relative(workspace, path.join(folder, name)).split(path.sep).join("/")] = text;
+        kept.push([path.relative(workspace, path.join(folder, name)).split(path.sep).join("/"), text]);
       }
+      return kept;
+    };
+    for (const folder of [...await parentFolders(workspace), workspace]) Object.assign(project, Object.fromEntries(await load(folder)));
+    const nested = new Map<string, Array<[string, string]>>();
+    for (const folder of nestedFolders(workspace, activePaths)) {
+      const files = await load(folder);
+      if (!files.length) continue;
+      if (nested.size === MAX_NESTED_DIRECTORIES) { omitted = true; break; }
+      nested.set(folder, files);
     }
-    return { project, user };
+    const depth = (folder: string) => folder.split(path.sep).length;
+    for (const [, files] of [...nested].sort(([a], [b]) => depth(a) - depth(b) || a.localeCompare(b))) {
+      Object.assign(project, Object.fromEntries(files));
+    }
+    return { project, user, omitted };
   }
 
   /** The instruction files of one folder, in prompt order. */
@@ -248,15 +266,14 @@ async function parentFolders(workspace: string): Promise<string[]> {
   }
 }
 
-/** Folders between the workspace (exclusive) and each active path's folder (inclusive), shallowest first. */
+/** Folders between the workspace (exclusive) and each active path's folder (inclusive): the newest path's first, deepest first. */
 function nestedFolders(workspace: string, activePaths: readonly string[]): string[] {
   const folders = new Set<string>();
-  for (const item of activePaths) {
+  for (const item of [...activePaths].reverse()) {
     const relative = relativeInside(workspace, path.resolve(workspace, item));
     if (!relative) continue;
     const parts = path.dirname(relative).split(path.sep).filter((part) => part && part !== ".");
-    for (let index = 1; index <= parts.length; index++) folders.add(path.join(workspace, ...parts.slice(0, index)));
+    for (let index = parts.length; index > 0; index--) folders.add(path.join(workspace, ...parts.slice(0, index)));
   }
-  return [...folders].sort((a, b) => a.split(path.sep).length - b.split(path.sep).length || a.localeCompare(b))
-    .slice(0, MAX_NESTED_DIRECTORIES);
+  return [...folders];
 }

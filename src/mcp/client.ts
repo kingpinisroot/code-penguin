@@ -5,17 +5,22 @@ import { isLoopbackHostname } from "../util/loopback.js";
 // PENGUIN: dependency-free MCP client for stdio and Streamable HTTP servers.
 // Protocol: JSON-RPC 2.0, MCP 2025-06-18. Stdio uses one JSON object per line.
 import { StringDecoder } from "node:string_decoder";
+import { signalProcessGroup } from "../util/processGroup.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerDef } from "./index.js";
 import type { ToolSpec } from "../tools/types.js";
 import { VERSION } from "../version.js";
 import type { SandboxManager } from "../sandbox/manager.js";
 import type { EnforcementReport } from "../sandbox/contract.js";
-import { requestSignal } from "../llm/stream.js";
+import { DEFAULT_MCP_CALL_LIMIT_MS, isMcpCallLimit, MAX_MCP_CALL_LIMIT_MS, MCP_REQUEST_LIMIT_MS, startDeadline, type Deadline } from "./limits.js";
 
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_HTTP_BODY_BYTES = 8 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 30_000;
+/** The requests that run a tool. They get the server's own limit; everything else keeps the short one. */
+const CALL_METHODS = new Set(["tools/call", "resources/read"]);
+/** JSON-RPC code of the MCP SDKs for a request the client gave up on. Like every code, it means that the connection is still good. */
+const REQUEST_STOPPED = -32001;
+const METHOD_NOT_FOUND = -32601;
 const MAX_RESOURCE_PAGES = 4;
 const MAX_RESOURCE_RESULTS = 100;
 const SECRET_ENV_NAME_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
@@ -52,15 +57,19 @@ export interface McpClient {
   readonly enforcement: EnforcementReport;
   connected: boolean;
   initialize(): Promise<void>;
+  /** A tool call is open. A server that does one thing at a time answers nothing else until it ends. */
+  readonly busy: boolean;
   ping(): Promise<void>;
   readResource(uri: string): Promise<McpToolResult>;
   listTools(): Promise<ToolSpec[]>;
   listResources(): Promise<{ resources: McpResource[]; truncated: boolean }>;
-  callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
+  /** `signal` stops this one call; the connection stays. */
+  callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpToolResult>;
   disconnect(): Promise<void>;
 }
 
 export interface McpClientOptions {
+  /** Limit of every request, except calls to a server with its own `timeoutMs`. */
   timeoutMs?: number;
   healthIntervalMs?: number;
   env?: NodeJS.ProcessEnv;
@@ -84,7 +93,8 @@ type RpcId = number | string;
 interface Pending {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
-  timer: NodeJS.Timeout;
+  /** Stop watching the time limit. */
+  release: () => void;
 }
 interface RpcEnvelope {
   jsonrpc?: string;
@@ -111,15 +121,25 @@ abstract class BaseMcpClient implements McpClient {
   private resources: McpResource[] = [];
   private loading?: Promise<void>;
   protected readonly timeoutMs: number;
+  private readonly callTimeoutMs: number;
+  /** Open tool calls by request ID, which is also their progress token. */
+  private readonly calls = new Map<unknown, Deadline>();
+  /** A call ran out of time, and the server has not shown since that it still answers. */
+  private overdue = false;
+  private replies: Promise<unknown> = Promise.resolve();
   protected readonly clientVersion: string;
   private readonly secrets: string[];
   private closing?: Promise<void>;
 
+  readonly serverName: string;
+
   constructor(
-    readonly serverName: string,
+    protected readonly server: McpServerDef,
     protected readonly options: McpClientOptions = {},
   ) {
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.serverName = server.name;
+    this.timeoutMs = options.timeoutMs ?? MCP_REQUEST_LIMIT_MS;
+    this.callTimeoutMs = isMcpCallLimit(server.timeoutMs) ? server.timeoutMs : options.timeoutMs ?? DEFAULT_MCP_CALL_LIMIT_MS;
     this.clientVersion = options.clientVersion ?? VERSION;
     this.enforcement = options.sandbox?.enforcement() ?? {
       provider: "none", status: "unavailable", mode: "workspace-write", network: "blocked",
@@ -132,9 +152,14 @@ abstract class BaseMcpClient implements McpClient {
       .map(([, value]) => value!));
   }
 
-  protected abstract sendRequest(method: string, params: unknown): Promise<unknown>;
-  protected abstract sendNotification(method: string, params?: unknown): Promise<void>;
+  protected abstract sendRequest(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+  /** Send a message that has no response: a notification, or the answer to a request of the server. */
+  protected abstract send(message: Record<string, unknown>): Promise<void>;
   protected abstract closeTransport(): Promise<void>;
+
+  get busy(): boolean {
+    return this.calls.size > 0;
+  }
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
@@ -155,7 +180,7 @@ abstract class BaseMcpClient implements McpClient {
       this.protocolVersion = info.protocolVersion;
       this.supportsResources = Boolean(asRecord(asRecord(info.capabilities)?.resources));
       this.supportsTools = !this.supportsResources || Boolean(asRecord(asRecord(info.capabilities)?.tools));
-      await this.sendNotification("notifications/initialized");
+      await this.send({ method: "notifications/initialized" });
       this.connected = true;
       this.initialized = true;
       await this.listTools();
@@ -178,6 +203,7 @@ abstract class BaseMcpClient implements McpClient {
   async ping() {
     this.requireConnected();
     await this.sendRequest("ping", {});
+    this.overdue = false;
   }
 
   private async refresh(revision: number) {
@@ -242,9 +268,16 @@ abstract class BaseMcpClient implements McpClient {
     return resourceResult(uri, result?.contents, (text) => this.redactText(text));
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
+  async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpToolResult> {
     this.requireConnected();
     if (this.loadedRevision !== this.revision) await this.listTools();
+    // A server that hangs fails here, instead of using up the full limit of another call. The caller then reconnects.
+    if (this.overdue && !this.busy) {
+      await this.ping().catch((error: unknown) => {
+        if (!(error instanceof McpProtocolError) || error.code === undefined) throw error;
+      });
+    }
+    if (signal?.aborted) throw new McpProtocolError(`MCP request stopped (${this.serverName})`, REQUEST_STOPPED);
     if (name === RESOURCE_TOOL && this.supportsResources) {
       const match = this.resources.find(({ uri }) => resourceHandle(uri) === args.id);
       if (!match || Object.keys(args).length !== 1) throw new McpProtocolError("Resource is not allowlisted.", -32602);
@@ -253,7 +286,7 @@ abstract class BaseMcpClient implements McpClient {
     if (!Object.prototype.hasOwnProperty.call(toToolMap(this.tools), name)) {
       throw new McpProtocolError(`Unknown MCP tool "${name}" on server "${this.serverName}"`, -32602);
     }
-    const raw = await this.sendRequest("tools/call", { name, arguments: args });
+    const raw = await this.sendRequest("tools/call", { name, arguments: args }, signal);
     return this.redactValue(normalizeToolResult(raw, this.serverName));
   }
 
@@ -278,18 +311,27 @@ abstract class BaseMcpClient implements McpClient {
   protected handleMessage(message: unknown): void {
     const envelope = asRecord(message) as RpcEnvelope | undefined;
     if (!envelope) return;
-    if (envelope.id === undefined) {
-      if (["notifications/tools/list_changed", "notifications/resources/list_changed"].includes(envelope.method ?? "")) {
+    const { id, method } = envelope;
+    // The server numbers its own requests, so their IDs can equal those of open calls. Only a message without a method is a response.
+    if (method !== undefined) {
+      if (typeof id === "number" || typeof id === "string") {
+        const answer = method === "ping" ? { result: {} } : { error: { code: METHOD_NOT_FOUND, message: "Method not found" } };
+        // One at a time, so a flood of requests cannot open a flood of connections.
+        this.replies = this.replies.then(() => this.send({ id, ...answer })).catch(() => undefined);
+      } else if (method === "notifications/progress") {
+        this.calls.get(asRecord(envelope.params)?.progressToken)?.extend();
+      } else if (["notifications/tools/list_changed", "notifications/resources/list_changed"].includes(method)) {
         this.revision++;
         this.tools = [];
         this.resources = [];
       }
       return;
     }
-    const pending = this.pending.get(envelope.id);
+    if (id === undefined) return;
+    const pending = this.pending.get(id);
     if (!pending) return;
-    this.pending.delete(envelope.id);
-    clearTimeout(pending.timer);
+    this.pending.delete(id);
+    pending.release();
     if (envelope.error) {
       pending.reject(
         new McpProtocolError(
@@ -303,19 +345,46 @@ abstract class BaseMcpClient implements McpClient {
     pending.resolve(this.redactValue(envelope.result));
   }
 
-  protected trackRequest(id: RpcId): Promise<unknown> {
-    return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new McpProtocolError(`MCP request timed out after ${this.timeoutMs}ms (${this.serverName})`));
-      }, this.timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+  /** The request as sent. Only a tool call asks for progress, because only its limit can be extended. */
+  protected requestMessage(id: number, method: string, params: Record<string, unknown>) {
+    return { jsonrpc: "2.0", id, method, params: CALL_METHODS.has(method) ? { ...params, _meta: { progressToken: id } } : params };
+  }
+
+  /**
+   * Watch the time limit of one request until the returned function is called.
+   * A request that runs out of time, or whose `signal` aborts, is cancelled at
+   * the server and passed to `stop`. The server and its other calls go on.
+   */
+  protected watchRequest(id: number, method: string, stop: (error: McpProtocolError) => void, signal?: AbortSignal): () => void {
+    const call = CALL_METHODS.has(method);
+    const limitMs = call ? this.callTimeoutMs : this.timeoutMs;
+    const cancel = (reason: string, hint = "") => {
+      release();
+      // The protocol does not allow cancelling the handshake.
+      if (method !== "initialize") {
+        void this.send({ method: "notifications/cancelled", params: { requestId: id, reason } }).catch(() => undefined);
+      }
+      // Without a code the caller gives the connection up. A busy server may answer discovery later.
+      stop(new McpProtocolError(`MCP request ${reason} (${this.serverName})${hint}`, call || this.busy ? REQUEST_STOPPED : undefined));
+    };
+    const deadline = startDeadline(limitMs, call ? MAX_MCP_CALL_LIMIT_MS : limitMs, (ms) => {
+      cancel(`timed out after ${ms}ms`, call && ms < MAX_MCP_CALL_LIMIT_MS ? ". A longer timeoutMs for this server allows more time." : "");
+      if (call) this.overdue = true;
     });
+    const abort = () => cancel("stopped");
+    const release = () => {
+      deadline.clear();
+      this.calls.delete(id);
+      signal?.removeEventListener("abort", abort);
+    };
+    if (call) this.calls.set(id, deadline);
+    signal?.addEventListener("abort", abort, { once: true });
+    return release;
   }
 
   protected rejectAll(error: Error): void {
     for (const pending of this.pending.values()) {
-      clearTimeout(pending.timer);
+      pending.release();
       pending.reject(error);
     }
     this.pending.clear();
@@ -381,13 +450,6 @@ export class StdioMcpClient extends BaseMcpClient {
   private stderrBuffer = "";
   private exited = false;
 
-  constructor(server: McpServerDef, options: McpClientOptions = {}) {
-    super(server.name, options);
-    this.server = server;
-  }
-
-  private readonly server: McpServerDef;
-
   async initialize(): Promise<void> {
     const { server, options } = this;
     options.signal?.throwIfAborted();
@@ -435,17 +497,22 @@ export class StdioMcpClient extends BaseMcpClient {
     return super.initialize();
   }
 
-  protected sendRequest(method: string, params: unknown): Promise<unknown> {
+  protected sendRequest(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     const child = this.requireChild();
     const id = this.nextId++;
-    const promise = this.trackRequest(id);
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    const promise = new Promise<unknown>((resolve, reject) => {
+      const release = this.watchRequest(id, method, (error) => {
+        this.pending.delete(id);
+        reject(error);
+      }, signal);
+      this.pending.set(id, { resolve, reject, release });
+    });
+    child.stdin.write(JSON.stringify(this.requestMessage(id, method, params)) + "\n");
     return promise;
   }
 
-  protected async sendNotification(method: string, params?: unknown): Promise<void> {
-    const child = this.requireChild();
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  protected async send(message: Record<string, unknown>): Promise<void> {
+    this.requireChild().stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
   }
 
   protected async closeTransport(): Promise<void> {
@@ -453,26 +520,12 @@ export class StdioMcpClient extends BaseMcpClient {
     this.child = undefined;
     if (!child || this.exited) return;
     child.stdin.end();
-    this.signal(child, "SIGTERM");
+    signalProcessGroup(child, "SIGTERM");
     await Promise.race([
       new Promise<void>((resolve) => child.once("exit", () => resolve())),
       new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
     ]);
-    if (!this.exited) this.signal(child, "SIGKILL");
-  }
-
-  private signal(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
-    if (!child?.pid) return;
-    try {
-      if (process.platform !== "win32") process.kill(-child.pid, signal);
-      else child.kill(signal);
-    } catch {
-      try {
-        child.kill(signal);
-      } catch {
-        // Process already exited.
-      }
-    }
+    if (!this.exited) signalProcessGroup(child, "SIGKILL");
   }
 
   private requireChild(): ChildProcessWithoutNullStreams {
@@ -488,7 +541,7 @@ export class StdioMcpClient extends BaseMcpClient {
       );
       this.connected = false;
       this.rejectAll(error);
-      if (this.child) this.signal(this.child, "SIGKILL");
+      if (this.child) signalProcessGroup(this.child, "SIGKILL");
       this.stdoutBuffer = "";
       return;
     }
@@ -512,11 +565,8 @@ export class HttpMcpClient extends BaseMcpClient {
   private sessionId?: string;
   private readonly shutdown = new AbortController();
 
-  constructor(
-    private readonly server: McpServerDef,
-    options: McpClientOptions = {},
-  ) {
-    super(server.name, options);
+  constructor(server: McpServerDef, options: McpClientOptions = {}) {
+    super(server, options);
     if (!options.sandbox) throw new McpProtocolError("MCP execution requires an explicit sandbox context.");
     if (!options.sandbox.permitsExternalMcp()) throw new McpProtocolError("MCP is disabled by the sandbox policy.");
     if (!server.url) throw new McpProtocolError(`MCP HTTP server "${server.name}" requires a url`);
@@ -549,9 +599,15 @@ export class HttpMcpClient extends BaseMcpClient {
     this.enforcement = options.sandbox?.applicationNetworkEnforcement() ?? this.enforcement;
   }
 
-  protected async sendRequest(method: string, params: unknown): Promise<unknown> {
+  protected async sendRequest(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     const id = this.nextId++;
-    const response = await this.post({ jsonrpc: "2.0", id, method, params });
+    const stopped = new AbortController();
+    const release = this.watchRequest(id, method, (error) => stopped.abort(error), signal);
+    let response: unknown;
+    try { response = await this.post(this.requestMessage(id, method, params), stopped.signal); }
+    // The limit can end the request before, or while, its response is read.
+    catch (error) { throw stopped.signal.aborted ? stopped.signal.reason : error; }
+    finally { release(); }
     const envelope = response as RpcEnvelope;
     if (!envelope || envelope.id !== id) throw new McpProtocolError("Missing or mismatched MCP response id.");
     if (envelope.error) {
@@ -564,15 +620,15 @@ export class HttpMcpClient extends BaseMcpClient {
     return this.redactValue(envelope.result);
   }
 
-  protected async sendNotification(method: string, params?: unknown): Promise<void> {
-    await this.post({ jsonrpc: "2.0", method, params });
+  protected async send(message: Record<string, unknown>): Promise<void> {
+    await this.post({ jsonrpc: "2.0", ...message }, AbortSignal.timeout(this.timeoutMs));
   }
 
   protected async closeTransport(): Promise<void> {
     this.shutdown.abort();
   }
 
-  private async post(payload: Record<string, unknown>): Promise<unknown> {
+  private async post(payload: Record<string, unknown>, limit: AbortSignal): Promise<unknown> {
     this.options.signal?.throwIfAborted();
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -595,8 +651,7 @@ export class HttpMcpClient extends BaseMcpClient {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
-        signal: requestSignal(this.timeoutMs, this.options.signal
-          ? AbortSignal.any([this.shutdown.signal, this.options.signal]) : this.shutdown.signal),
+        signal: AbortSignal.any([limit, this.shutdown.signal, ...(this.options.signal ? [this.options.signal] : [])]),
         redirect: "error",
       });
     } catch (error) {
@@ -624,7 +679,7 @@ export class HttpMcpClient extends BaseMcpClient {
     // Read events incrementally and stop at the matching JSON-RPC id instead
     // of waiting for the server to close the stream.
     if (response.headers.get("content-type")?.includes("text/event-stream")) {
-      return this.readSseResponse(response, payload.id);
+      return this.readSseResponse(response, payload.method === undefined ? undefined : payload.id);
     }
     const text = await readBoundedHttpBody(response, this.serverName);
     // A notification may legitimately return 202/204 with an empty body.
@@ -636,7 +691,7 @@ export class HttpMcpClient extends BaseMcpClient {
   private async readSseResponse(response: Response, id: unknown): Promise<unknown> {
     if (!response.body) throw new McpProtocolError(`MCP HTTP server "${this.serverName}" returned an empty stream`);
     if (id === undefined) {
-      // A notification needs no response; do not hold the stream open.
+      // Notifications and answers need no response; do not hold the stream open.
       await response.body.cancel().catch(() => undefined);
       return undefined;
     }
@@ -665,7 +720,10 @@ export class HttpMcpClient extends BaseMcpClient {
             throw new McpProtocolError(`MCP HTTP server "${this.serverName}" sent an invalid stream event`);
           }
           const envelope = asRecord(parsed) as RpcEnvelope | undefined;
-          if (envelope?.method && envelope.id === undefined) this.handleMessage(envelope);
+          if (envelope?.method !== undefined) {
+            this.handleMessage(envelope);
+            continue;
+          }
           if (!envelope || envelope.id !== id) continue;
           // The caller expects a complete JSON-RPC envelope, exactly as the
           // non-streaming transport returns it.
@@ -787,9 +845,10 @@ export class McpManager {
     try {
       await Promise.all([...this.servers.keys()].map(async (name) => {
         const client = this.clients.get(name);
-        if (client?.connected) {
+        // An open call has its own limit, and its server may not answer before it ends.
+        if (client?.connected && !client.busy) {
           try { await client.ping(); }
-          catch { await this.invalidate(name, client); }
+          catch { if (!client.busy) await this.invalidate(name, client); }
         }
         await this.ensureConnected(name);
       }));
@@ -837,7 +896,11 @@ export class McpManager {
       if (!client.connected) continue;
       let tools: ToolSpec[];
       try { tools = await client.listTools(); }
-      catch { await this.invalidate(server, client); continue; }
+      catch {
+        // Discovery is repeated at the next turn; ending the server would end its open calls too.
+        if (!client.connected || !client.busy) await this.invalidate(server, client);
+        continue;
+      }
       for (const tool of tools) {
         const name = qualifyMcpTool(server, tool.name);
         if (ambiguous.has(name)) continue;

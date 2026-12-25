@@ -43,7 +43,7 @@ export interface McpCatalogData {
 
 type CredentialSource = "keyring" | "environment" | "required" | "configured" | "none";
 
-export interface McpServer extends Pick<McpServerConfig, "transport" | "catalogId" | "url" | "authType" | "authHeaderName" | "command" | "args" | "authEnv"> {
+export interface McpServer extends Pick<McpServerConfig, "transport" | "catalogId" | "url" | "authType" | "authHeaderName" | "command" | "args" | "authEnv" | "timeoutMs"> {
   name: string;
   disabled: boolean;
   /** Saved in the desktop app, not in penguin.json. */

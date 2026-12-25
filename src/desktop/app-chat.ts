@@ -28,7 +28,7 @@ type QueueDeps = Parameters<typeof guidanceQueue>[0];
 type WorkbenchDeps = Parameters<typeof mountWorkbench>[0];
 
 type AppChatDeps = Pick<AppContext,
-  "state" | "request" | "stream" | "readEvents" | "notice" | "modal" | "prependPluginIcon" | "chatFind" | "activeProject" | "modelSave" |
+  "state" | "request" | "stream" | "readEvents" | "notice" | "modal" | "prependPluginIcon" | "chatFind" | "activeProject" | "settings" | "modelSave" |
   "permissionSave" | "pluginChange" | "catalogRequest" | "navigation" | "models" | "keyboard" | "sources" | "composer" | "sidebar" |
   "runtimePicker" | "permissions" | "plugins" | "palettes" | "dictation" | "mcp" | "approvals" | "threads" | "workbench" | "onboarding">;
 
@@ -156,7 +156,7 @@ export function mountAppChat(deps: AppChatDeps) {
       vendorSelection, vendorModes, vendorModels, loadRuntimeModels, runtimeError, syncControls, syncDraft, runtimeLogo, modelFamilyLogo,
       describeDisabled,
     } = deps.runtimePicker;
-    const { activePermissionPreset, permissionShell, defaultPermissionPreset, fullAccessWarning, openChatPermissions } = deps.permissions;
+    const { activePermissionPreset, permissionShell, defaultPermissionPreset, fullAccessWarning, openChatPermissions, reviewRefusedRun } = deps.permissions;
     const { loadCommands } = deps.keyboard;
     const { renderSources, refreshMemory } = deps.sources;
     cockpit = mountRunCockpit({
@@ -172,7 +172,7 @@ export function mountAppChat(deps: AppChatDeps) {
       restorePrompt, focusComposer, submitDraft, promptStashes, updateBeacon, renderSessions,
       refreshSessions, openSession, newChat, changeProject, vendorSelection, vendorModes, vendorModels,
       loadRuntimeModels, runtimeError, syncControls, syncDraft, activePermissionPreset, permissionShell,
-      defaultPermissionPreset, fullAccessWarning, openChatPermissions, runs: runs as CockpitDeps["runs"], outcomes, autoDrafts,
+      defaultPermissionPreset, fullAccessWarning, openChatPermissions, reviewRefusedRun, runs: runs as CockpitDeps["runs"], outcomes, autoDrafts,
       guidanceCards, loadCommands, modal, field, renderSources, refreshMemory, syncReasoningControls,
       toolArgsLabel, savedChatModel, renderModel, downloadSession,
       get modelSave() { return deps.modelSave; },
@@ -197,7 +197,6 @@ export function mountAppChat(deps: AppChatDeps) {
       get reasoningState() { return renderer.reasoningState as CockpitDeps["reasoningState"]; },
       get runtimeActivity() { return renderer.runtimeActivity; },
       get activityKey() { return renderer.activityKey as CockpitDeps["activityKey"]; },
-      get storageNotice() { return renderer.storageNotice; },
       get placeResponse() { return renderer.placeResponse; },
       get restoreReasoning() { return renderer.restoreReasoning; },
       get recoveryNotice() { return renderer.recoveryNotice; },
@@ -258,14 +257,14 @@ export function mountAppChat(deps: AppChatDeps) {
       responseDiff, sourceLink,
       startActivity, testSummary, toolLifecycle, responseVariants,
       guidanceQueue: guidanceQueue, marked, hljs, displayText,
-      formatModelName, latestModel: latestModel,
+      latestModel: latestModel,
       createChatMarkdown: createChatMarkdown, codeOnly, prependPluginIcon, pretty,
-      chatFind, show,
-      activeProject, runtimeNames, activeRuntime, runtimeInfo, segmentStart, runtimeLogo, modelFamilyLogo,
+      chatFind, show, openSettings: section => { show("settings"); deps.settings.selectSettings(section); }, runtimeError,
+      activeProject, runtimeNames, activeRuntime, runtimeInfo, runtimeLogo, modelFamilyLogo,
       describeDisabled, syncControls, syncDraft, outcomes: outcomes as ChatDeps["outcomes"], autoDrafts,
       guidanceCards: guidanceCards as ChatDeps["guidanceCards"], runFor: runFor as ChatDeps["runFor"],
       renderHelperStrip: cockpit.renderHelperStrip as ChatDeps["renderHelperStrip"], stopHelper: cockpit.stopHelper,
-      restoredStatus: cockpit.restoredStatus, resultLimit: cockpit.resultLimit, runCommand: cockpit.runCommand, renderRunNote: cockpit.renderRunNote,
+      restoredStatus: cockpit.restoredStatus, endNote: cockpit.endNote as ChatDeps["endNote"], runCommand: cockpit.runCommand, renderRunNote: cockpit.renderRunNote,
       renderBranchOrigin, revertMessage, editMessage, modal, field, composerKey, contextFiles: contextFiles as ChatDeps["contextFiles"],
       snapshotPrompt, discardUnusedPastes, restorePrompt, focusComposer, attachmentItem,
       displayResponseIdentity, modelOptions, choices, renderModel, activePermissionPreset, runChat: cockpit.runChat,

@@ -13,6 +13,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -24,6 +25,13 @@ jobs:
           version=$(node -p "require('./package.json').version")
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$GITHUB_REF_NAME" = "v$version"
+      - name: Verify the release tag is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Release tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main."
+            exit 1
+          fi
       - name: Enable the Bubblewrap sandbox for the tests
         # Ubuntu 24.04 blocks unprivileged user namespaces, which Bubblewrap needs.
         run: |
@@ -39,7 +47,20 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test -- --test-reporter=dot
+      - name: Check the terminal interface
+        working-directory: tui
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
       - run: npm run package:deb
+      - name: Smoke-test the Debian package
+        # Installs the package's own dependencies, not the package. Electron's sandbox uses the user namespaces enabled above.
+        run: |
+          package="dist/packages/code-penguin-desktop_${GITHUB_REF_NAME#v}_amd64.deb"
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+          sudo apt-get satisfy -y --no-install-recommends "$(dpkg-deb -f "$package" Depends)"
+          bash scripts/smoke-deb.sh "$package"
       - name: Generate the SBOM
         # Includes devDependencies, because Electron and the bundled libraries are listed there.
         run: |

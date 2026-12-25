@@ -111,6 +111,15 @@ test("repository config that runs programs, signing and unfinished operations ar
   await assert.rejects(gitCommit(scope, { message: "x" }), code("detached_head"));
 });
 
+test("unsafe settings in the repository worktree config are refused", async (t) => {
+  const { dir, scope } = await repo(t);
+  await writeFile(join(dir, "a.txt"), "one\n");
+  sh(dir, "config", "extensions.worktreeConfig", "true");
+  sh(dir, "config", "--worktree", "core.hooksPath", "/tmp/elsewhere");
+  await assert.rejects(gitStage(scope, { paths: ["a.txt"] }), (error) => error.code === "unsafe_repository_config" &&
+    error.details.keys.includes("core.hookspath"));
+});
+
 test("push previews first, sets the upstream once, never forces and reports a rejection", async (t) => {
   const { root, dir, scope } = await repo(t);
   const remote = join(root, "remote.git");

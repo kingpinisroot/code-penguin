@@ -7,10 +7,22 @@ installs the result into a user-owned prefix. It never uses `sudo` or changes
 your global npm configuration. The default prefix is user-owned; if you choose
 a custom system prefix, that is your responsibility.
 
+## What each installation contains
+
+| | Debian package | npm or `install.sh` |
+| --- | --- | --- |
+| Desktop app in its own window | Yes | No. `penguin-desktop` opens a preview in your browser, and its settings are read-only |
+| Terminal, embedded browser and voice input in the app | Yes | No |
+| Terminal UI | Yes, as `code-penguin-tui` | No |
+| `penguin` command | Bundled, but not on `PATH` | Yes |
+
+You can install both. They share the chats and projects in `~/.penguin`.
+
 ## Supported platform
 
 - Linux x86_64 (Ubuntu and compatible distributions)
-- Node.js >= 20 and the npm version bundled with it
+- Node.js >= 20 and the npm version bundled with it for the CLI. Building the
+  [desktop package](#desktop-package) needs Node.js >= 22.12 and Bun >= 1.4.5.
 - No root privileges for the CLI installer
 - Distribution Bubblewrap for protected shell execution. See the [sandbox guide](SANDBOX.md).
 
@@ -78,7 +90,7 @@ penguin doctor
 Expected version output:
 
 ```text
-penguin version 0.6.0
+penguin version 0.6.1
 ```
 
 `penguin doctor` prints the environment report. It exits with status 1 only when
@@ -92,10 +104,11 @@ from the same [GitHub release](https://github.com/kingpinisroot/code-penguin/rel
 In the download directory, run `sha256sum --check --ignore-missing SHA256SUMS` before installing
 the matching file with `sudo apt install ./code-penguin-desktop_<version>_amd64.deb`.
 
-For maintainers, pushing a tag such as `v0.6.0` that matches the version in
-`package.json` starts the release workflow. It typechecks, tests, builds the
-package and publishes it with checksums and generated notes. Ordinary branch
-pushes do not publish releases.
+For maintainers, pushing a tag such as `v0.6.1` that matches the version in
+`package.json` starts the release workflow. It typechecks, tests the app and the
+terminal UI, builds the package, starts the app from it once
+(`scripts/smoke-deb.sh`) and publishes it with checksums and generated notes.
+Ordinary branch pushes do not publish releases.
 
 The Debian package bundles Electron, the CLI and the terminal UI. Building it
 needs Node.js 22.12 or newer and Bun 1.4.5 or newer:
@@ -108,10 +121,14 @@ sudo apt install ./dist/packages/code-penguin-desktop_<version>_amd64.deb
 
 Open **Code Penguin** from Applications. The package also provides
 `code-penguin-tui`, which needs Node.js 20+ and Bun 1.4.5+ on `PATH`. Remove the
-package with `sudo apt remove code-penguin-desktop`; saved sessions and settings
-in `~/.penguin` are kept.
+package with `sudo apt remove code-penguin-desktop`; [your data](#updating) is
+kept.
 
 ## npm global route
+
+This installs the same files as `install.sh`: the CLI and the `penguin-desktop`
+browser preview, without Electron, Terminal, voice input or the terminal UI. For
+those, install the [desktop package](#desktop-package).
 
 If the package is available from your npm registry:
 
@@ -140,7 +157,8 @@ Check npm's effective global prefix with `npm prefix -g` if you install without
 
 ## Release tarball route
 
-Release artifacts are built with:
+This tarball carries the CLI to a machine without network access. GitHub releases
+do not include it; build it from a local checkout:
 
 ```sh
 ./scripts/build-release.sh
@@ -167,6 +185,25 @@ PENGUIN_SKIP_BUILD=1 ./install.sh
 
 Pass `PENGUIN_PREFIX=...` to choose a different install location.
 
+## Updating
+
+Code Penguin does not look for updates itself. New versions are listed on the
+[releases page](https://github.com/kingpinisroot/code-penguin/releases) and in the
+[changelog](../CHANGELOG.md).
+
+- **Debian package:** quit Code Penguin, also from the tray. Download the new
+  package, check it as described under [Desktop package](#desktop-package) and
+  install it over the old one with
+  `sudo apt install ./code-penguin-desktop_<version>_amd64.deb`.
+- **`install.sh`:** run `git pull`, `npm ci` and `./install.sh` in the checkout, with
+  the same `PENGUIN_PREFIX` as before.
+- **npm:** run `npm install -g penguin-agent-harness@latest`, or install the new
+  tarball into the same prefix.
+
+Updating and uninstalling keep your data. Chats, projects, trusted folders and CLI
+settings are in `~/.penguin` (or `PENGUIN_HOME`). The desktop app keeps its
+providers, encrypted keys and preferences in `~/.config/Code Penguin`.
+
 ## Uninstall
 
 ```sh
@@ -182,7 +219,8 @@ PENGUIN_PREFIX="$HOME/penguin" ./uninstall.sh
 Only these paths are removed:
 
 - `<prefix>/bin/penguin`
-- `<prefix>/bin/code-penguin` (only when it is the package's npm alias)
+- `<prefix>/bin/code-penguin` and `<prefix>/bin/penguin-desktop` (only when they
+  are links to the package)
 - `<prefix>/lib/node_modules/penguin-agent-harness`
 - `<prefix>/lib64/node_modules/penguin-agent-harness` (only if present)
 
@@ -193,7 +231,15 @@ instead, use `npm uninstall -g penguin-agent-harness`, or point
 
 ## Troubleshooting
 
-- `Node.js >= 20 is required`: install Node.js 20 or newer and retry.
+- `Node.js >= 20 is required`: the CLI needs Node.js 20 or newer. Install it and
+  retry.
+- `EBADENGINE` warnings or a failed `npm run package:deb`: building the desktop
+  package needs Node.js 22.12 or newer and Bun 1.4.5 or newer.
+- `TUI files are missing`: npm and `install.sh` do not include the terminal UI. Use
+  `code-penguin-tui` from the Debian package, or build the
+  [add-on](TUI.md#linux-installation) from a checkout.
+- `Open the installed desktop application to save settings`: `penguin-desktop` is a
+  read-only preview. Install the [desktop package](#desktop-package).
 - `dependencies are not installed`: run `npm ci` in the checkout.
 - `npm pack failed`: make sure the checkout is complete and writable.
 - `command not found: penguin`: update `PATH` as shown above.

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -8,6 +10,8 @@ import { test } from "node:test";
 
 import { testProvider } from "../fixtures/providerServer.mjs";
 import { main, parseArgs } from "../../src/cli.ts";
+import { loadSession } from "../../src/sessions/index.ts";
+import { compactThreadIdle } from "../../src/sessions/threads.ts";
 
 async function invoke(argv, { input = "" } = {}) {
   const stdin = new PassThrough();
@@ -126,6 +130,51 @@ test("a run emits one JSON result and persists a resumable session", async (t) =
     session.messages.map((message) => message.role),
     ["user", "assistant", "user", "assistant"],
   );
+});
+
+test("a resumed chat keeps its folder instructions, also when compaction dropped the calls that needed them", async (t) => {
+  const root = await workspace(t);
+  await mkdir(join(root, "lib"));
+  await writeFile(join(root, "lib", "AGENTS.md"), "Lib rule: keep functions pure.");
+  await writeFile(join(root, "lib", "math.ts"), "export const one = 1;\n");
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()).messages);
+    const message = requests.length === 1
+      ? { content: "", tool_calls: [{ id: "r1", type: "function", function: { name: "readFile", arguments: JSON.stringify({ path: "lib/math.ts" }) } }] }
+      : { content: "Done." };
+    response.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ choices: [{ message, finish_reason: requests.length === 1 ? "tool_calls" : "stop" }] }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const original = process.env.PENGUIN_OPENAI_BASE_URL;
+  process.env.PENGUIN_OPENAI_BASE_URL = `http://127.0.0.1:${server.address().port}/v1`;
+  t.after(() => {
+    if (original === undefined) delete process.env.PENGUIN_OPENAI_BASE_URL;
+    else process.env.PENGUIN_OPENAI_BASE_URL = original;
+  });
+  const chat = async (...args) => {
+    const run = await invoke([...args, "--cwd", root, "--provider", "openai-compatible", "--json", "Go on"]);
+    assert.equal(run.code, 0, run.stderr);
+    return JSON.parse(run.stdout).sessionId;
+  };
+
+  const id = await chat("run");
+  const system = requests[1][0].content;
+  assert.match(system, /Lib rule/);
+  await chat("resume", id);
+  assert.equal(requests[2][0].content, system, "the next message sends the same system prompt");
+
+  const penguinHome = process.env.PENGUIN_HOME;
+  const compacted = await compactThreadIdle(await loadSession({ id, penguinHome }), { penguinHome, keepMessages: 2, force: true });
+  assert.equal(compacted.status, "compacted");
+  await chat("resume", id);
+  assert.doesNotMatch(JSON.stringify(requests[3].slice(1)), /lib\/math\.ts/, "the call is no longer in the history");
+  assert.equal(requests[3][0].content, system);
 });
 
 test("the agent can create a workspace file through approved writeFile", async (t) => {
@@ -282,6 +331,20 @@ test("checkpoint create and rewind restore a workspace file", async (t) => {
   assert.equal(await readFile(join(root, "data.txt"), "utf8"), "version-one\n");
 });
 
+test("a run and a settings change stop when penguin.json cannot be read", async (t) => {
+  const root = await workspace(t, true);
+  const file = join(process.env.PENGUIN_HOME, "penguin.json");
+  await mkdir(file, { recursive: true });
+  for (const args of [["run", "--provider", "openai-compatible", "say hello"], ["config", "set", "maxTurns", "5"], ["config", "show"]]) {
+    const result = await invoke([...args, "--cwd", root]);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.ok(result.stderr.startsWith(`penguin: Cannot read the settings file ${file}: it is a folder.`), result.stderr);
+  }
+  // Where the file is can still be asked.
+  assert.match((await invoke(["config", "path", "--cwd", root])).stdout, /penguin\.json/);
+});
+
 test("manual and run checkpoints both apply configured deny paths", async (t) => {
   const root = await workspace(t, true);
   await mkdir(process.env.PENGUIN_HOME);
@@ -308,4 +371,42 @@ test("mcp list is readable with no configured servers", async (t) => {
   const listed = await invoke(["mcp", "list", "--cwd", root, "--json"]);
   assert.equal(listed.code, 0, listed.stderr);
   assert.deepEqual(JSON.parse(listed.stdout), []);
+});
+
+test("terminal resume intersects saved access with the terminal sandbox", async t => {
+  const root = await workspace(t, true);
+  const { createSession, appendSessionEvent } = await import("../../src/sessions/store.ts");
+  for (const [preset, sandbox, writes] of [
+    ["read-only", "off", false], ["workspace-write", "read-only", false],
+    ["full-access", "read-only", false], ["full-access", "off", true],
+  ]) {
+    const session = await createSession({ workspace: root, model: "fixture" });
+    await appendSessionEvent(session, { type: "meta", chatSettings: { permissionPreset: preset } });
+    const target = preset + "-" + sandbox + ".txt";
+    const result = await invoke(["run", "--cwd", root, "--session", session.id, "--provider", "openai-compatible",
+      "--sandbox", sandbox, "--yes", "--json", 'write to "' + target + '" with test']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(existsSync(join(root, target)), writes, target);
+    if (preset === "read-only") assert.match(result.stderr, /This chat is set to Read Only/);
+  }
+});
+
+test("terminal resume uses the saved model only on a matching connection and honors an explicit selection", async t => {
+  const root = await workspace(t, true);
+  const { createSession, appendSessionEvent } = await import("../../src/sessions/store.ts");
+  const session = await createSession({ workspace: root, model: "fixture" });
+  await writeFile(join(root, "home", "penguin.json"), JSON.stringify({
+    version: 1, model: { provider: "openai-compatible", name: "default-model", baseUrl: process.env.PENGUIN_OPENAI_BASE_URL },
+  }));
+  const model = { provider: "openai-compatible", model: "saved-model" };
+  await appendSessionEvent(session, { type: "meta", chatSettings: { model } });
+  const resume = (...args) => invoke(["run", "--cwd", root, "--session", session.id, "--json", ...args, "hello"]);
+  const saved = await resume();
+  assert.equal(saved.code, 0, saved.stderr);
+  assert.equal(JSON.parse(saved.stdout).model, "saved-model");
+  assert.equal(JSON.parse((await resume("--model", "manual")).stdout).model, "manual");
+  await appendSessionEvent(session, { type: "meta", chatSettings: { model: { ...model, connection: "desktop" } } });
+  const mismatch = await resume();
+  assert.notEqual(mismatch.code, 0);
+  assert.match(mismatch.stderr, /another provider connection/);
 });

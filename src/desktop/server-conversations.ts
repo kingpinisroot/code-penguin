@@ -1,6 +1,7 @@
 // PENGUIN: Conversations as the API serves them: the payload the renderer opens a chat with, the model that answers for a chat
 // (reviews, handoffs), forks with a handoff, and the built-in slash commands that need no model turn.
 import { ApplicationProviders } from "../application/providers.js";
+import { chatRunEnd } from "../application/runEnds.js";
 import { DEFAULT_SUBAGENTS } from "../cli.js";
 import { ConfigError, type PenguinConfig } from "../config/index.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
@@ -32,8 +33,8 @@ export const worktreeView = (worktree: SessionWorktree, runWorkspace: string) =>
 });
 
 export function createConversations(desktop: DesktopWindow, { chatContext }: Pick<RequestScope, "chatContext">) {
-  const { settings, penguinHome, pluginRegistry, subagentTranscripts, chatConfig } = desktop;
-  const sessionPayload = (session: Session) => {
+  const { settings, penguinHome, pluginRegistry, subagentTranscripts, chatConfig, settingsTrusted, assertReviewed } = desktop;
+  const sessionPayload = async (session: Session, idle = false) => {
     const { filePath: _filePath, ...data } = session;
     const source = data.events.filter((event) => !(event.type === "meta" && event.id === session.id));
     const segments = session.runtimeSegments;
@@ -48,8 +49,9 @@ export function createConversations(desktop: DesktopWindow, { chatContext }: Pic
       const owner = newestFirst.find((segment) => segment.startEventIndex <= item.eventIndex)!;
       return segmentMessage(item, events[item.eventIndex], owner.runtime, segments.length > 1, owner !== current);
     });
+    const runEnd = await chatRunEnd(penguinHome, session, idle);
     return {
-      ...data, runtime: current.runtime, events, settings: chosen,
+      ...data, runtime: current.runtime, events, settings: chosen, ...(runEnd ? { runEnd } : {}),
       // The chat's model was disabled after it was chosen: still usable here, with the model to switch to.
       ...(disabledModel ? { disabledModel } : {}),
       runtimeSegments: segments.map(({ threadId: _private, ...segment }, index) => ({
@@ -88,7 +90,8 @@ export function createConversations(desktop: DesktopWindow, { chatContext }: Pic
     const chat = desktopChatSettings(source.events, runPrefs);
     const runtime = runtimeFor(runtimeLink(source.events)?.runtime ?? defaultRuntime.id);
     if (!requested && runtime && runtime.id !== defaultRuntime.id) {
-      return { external: externalReviewer(runtime, runWorkspace,
+      await assertReviewed(runWorkspace);
+      return { external: externalReviewer(runtime, runWorkspace, await settingsTrusted(runWorkspace),
         // Fast mode and Ultracode belong to the chat's messages; a review uses its model and effort only.
         chat.runtimeSelection ? { model: chat.runtimeSelection.model, effort: chat.runtimeSelection.effort } : undefined) };
     }
@@ -112,10 +115,10 @@ export function createConversations(desktop: DesktopWindow, { chatContext }: Pic
     return routeOf(target, config, runPrefs);
   };
   /** One read-only turn of a chat's external runtime: no edits, approvals, MCP servers or delegation. */
-  const externalReviewer = (runtime: AgentRuntime, cwd: string, selection?: RuntimeSelection): ExternalReviewer => ({
+  const externalReviewer = (runtime: AgentRuntime, cwd: string, trusted: boolean, selection?: RuntimeSelection): ExternalReviewer => ({
     runtime: runtime.id, ...(selection?.model ? { model: selection.model } : {}),
     run: ({ prompt, signal, onText, onTool, onUsage }) => runtime.run({
-      cwd, policy: "read-only", prompt, attachments: [], mcpServers: [], signal, ...(selection ? { selection } : {}),
+      cwd, trusted, policy: "read-only", prompt, attachments: [], mcpServers: [], signal, ...(selection ? { selection } : {}),
       canEdit: async () => false, approve: async () => false, interact: async () => ({ allow: false }),
       // The review's vendor session is not linked to the chat.
       async onThread() {},

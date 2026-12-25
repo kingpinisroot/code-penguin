@@ -87,7 +87,7 @@ const state: DesktopState = {
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
 };
 
-const chatFind = mountChatFind($("chat-find"), $("scroll"));
+const chatFind = mountChatFind($("chat-find"), $("scroll"), () => chat.renderer.drawEarlier(0));
 const previewLinks = draftPreview($("draft-links"), icon);
 
 function sessionInProject(project: ProjectRecord | undefined) {

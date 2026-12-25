@@ -138,10 +138,14 @@ export interface MainOptions {
     onSession?: (id: string) => void | Promise<void>;
     onMessage?: (message: { event: SessionEvent; eventIndex: number; hasPreviousUser: boolean; turn?: number }) => void;
     onAssistantStart?: (turn: number) => void;
+    /** A tool call before its hooks run (AgentLoopOptions.onToolPrepare). */
+    onToolPrepare?: (call: ProviderToolCall) => void;
     onReasoning?: (turn: number, text: string) => void;
     /** Readable reasoning as appended deltas; preferred over cumulative onReasoning snapshots. */
     onReasoningDelta?: (turn: number, delta: string) => void;
     onVariant?: (eventIndex: number) => void;
+    /** How the run ended, as recorded in the chat. */
+    onRunEnd?: (end: import("../sessions/run-end.js").RunEnd) => void;
     onPreviewMessage?: (event: SessionEvent, turn: number) => void;
     command?: SessionEvent["command"];
     /** Arguments typed after a skill's slash command; expanded into $ARGUMENTS. */
@@ -153,6 +157,8 @@ export interface MainOptions {
     onMcpConnection?: (name: string, status: "connected" | "unavailable" | "blocked") => void;
     onMcpResources?: (name: string, result: { resources: Array<Omit<McpResource, "uri">>; truncated: boolean }) => void;
     continueSession?: boolean;
+    /** The terminal UI shares desktop callbacks but follows terminal access settings. */
+    terminalSession?: boolean;
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
     /** Context window saved or discovered for the chosen model, in tokens. */
@@ -162,6 +168,8 @@ export interface MainOptions {
     persistModel?: { provider: string; model: string };
     /** Desktop permission preset to record on this chat. */
     permissionPreset?: "read-only" | "workspace-write" | "full-access" | "custom";
+    /** One line the user should read about this run. */
+    onNotice?: (text: string) => void;
     initialTool?: ProviderToolCall;
     regenerateAt?: number;
     onDelta?: (content: string, turn: number) => void;

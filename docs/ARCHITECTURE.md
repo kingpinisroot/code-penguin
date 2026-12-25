@@ -40,9 +40,11 @@ The descriptor supplies model discovery, capability ownership, MCP routing,
 steering and session features. The request planner validates the workspace,
 preset and model selection. Only active connections can unlock credentials.
 
-All three adapters implement `AgentRuntime.run`. Penguin delegates to the CLI
+Penguin and the four external adapters (`codex`, `antigravity`, `opencode`,
+`claude`) implement `AgentRuntime.run`. Penguin delegates to the CLI
 and its existing loop, tool security and transactional response variants.
-Codex owns App Server threads and Antigravity owns ACP sessions. The shared
+Codex owns App Server threads, Antigravity and OpenCode own ACP sessions, and
+Claude Code owns the session of its CLI. The shared
 desktop mirror translates normalized session, text, reasoning, activity,
 usage and terminal events into the existing NDJSON stream. Native commits
 are forwarded with their real event indexes. The mirror writes vendor
@@ -149,6 +151,10 @@ redacted `risk` descriptor (`approvalRisk` in `src/desktop/approval-cache.ts`):
 a presentation heuristic built from the redacted arguments, never an input to
 the permission engine. `POST /api/approval` accepts `instruction` with a denial;
 the note becomes steering guidance for the same run (see docs/RUNTIMES.md).
+
+A new request never takes the focus. While one waits in the open chat, the
+permission shortcut (Shift+Tab by default) moves the focus from the composer to
+its Deny button, never to Allow. Allow stays off for half a second after that.
 
 Run summaries (`GET /api/runs`, `GET /api/runs/:id`) carry `telemetry` once a
 model response reported usage: token counters summed from the run's
@@ -260,8 +266,22 @@ trusted when its real path is a listed folder or lies inside one. A missing or
 damaged file trusts nothing. `PENGUIN_TRUST_PROJECT=1` and the launcher's
 `trustProject` option still trust every workspace and cannot be revoked from
 the app. Granting trust over HTTP needs `confirm: true`; the root and home
-folders cannot be trusted. Runs read trust when they start, so a change applies
-from each conversation's next run.
+folders cannot be trusted. An already-running agent keeps its current access, while
+every external CLI or model list started afterwards reads the current trust. External runtimes get the same decision as
+`trusted` with every turn and model list (`src/runtime/agent.ts`); an adapter
+that receives none treats the project as untrusted.
+
+The list says which folder is trusted, `src/config/trust-review.ts` with which
+content. `project-control.ts` fingerprints the project's control files (settings,
+hooks, skills, MCP servers of Penguin and every CLI); an owner-only record per
+folder in `PENGUIN_HOME/trust-reviews` holds the approved fingerprint. The desktop
+asks two questions: `trustFor` is the folder's trust, for what the user does by hand
+(Git panel, worktrees); `settingsTrusted` also needs the approved content and decides
+what applies to an agent. `assertReviewed` refuses to start one while they differ: in
+`planRun`, a runtime switch, an external AI review, each external delegate and each
+turn with background results. `loadConfig` then gets the settings as
+`heldProjectSettings`, which only tighten (`project-limits.ts`). The user-visible
+rules and limits are in [Desktop runtimes](RUNTIMES.md#when-a-trusted-project-changes).
 
 ## Turn checkpoints
 
@@ -341,6 +361,7 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | Module | Responsibility |
 | --- | --- |
 | `src/cli.ts` | Commands, argument parsing, layered config, approvals, REPL, JSON mode |
+| `src/application/` | What the CLI, the terminal UI and the desktop share around a chat: the run lease, how a run ended, saved access limits, provider selection, session actions, and the terminal UI's backend host |
 | `src/core/loop.ts` | Agent loop, history validation, compaction, permission/sandbox integration |
 | `src/llm/provider.ts` | Normalized messages/tool calls/responses and provider contract |
 | `src/llm/openaiCompatible.ts` | OpenAI-compatible HTTP provider, retries, redacted errors |
@@ -408,6 +429,10 @@ uses another folder) or `restore_conflict` (no file could be restored;
    HTTP MCP uses application `fetch()` and reports application networking as
    partial; `sandbox.network` does not constrain those requests. External MCP
    approval remains a separate explicit setting.
+   An MCP tool call may take 5 minutes, or `timeoutMs` of its server in
+   `mcpServers` (1000 to 3600000). Progress reports restart that limit, up to one
+   hour in total. Handshake, discovery and health checks get 30 seconds. A call
+   that runs out of time is cancelled alone; the server and its other calls go on.
 9. **No network during install.** `install.sh` packs the local checkout and uses
    a temporary npm cache; the release tarball is installable without npm access.
 10. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,

@@ -309,7 +309,7 @@ test("reviewer outcomes cover timeouts, provider failures and stops", async (t) 
   const stopped = await runReviewer(options(hang, { signal: stop.signal }));
   assert.deepEqual([stopped.status, stopped.reason], ["cancelled", "stopped"]);
 
-  const failing = await runReviewer(options({ id: "fake", chat: async () => { throw new ProviderHttpError("fake", 500, "Server error"); } }));
+  const failing = await runReviewer(options({ id: "fake", chat: async () => { throw new ProviderHttpError(500, "Server error"); } }));
   assert.deepEqual([failing.status, failing.reason, failing.error], ["failed", "provider_error", "The model provider failed during the review."]);
   const broken = await runReviewer(options({ id: "fake", chat: async () => { throw new Error("boom with /secret/path"); } }));
   assert.deepEqual([broken.status, broken.reason, broken.error], ["failed", "internal_error", "The review failed."]);

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 
+import { clearGitExecutionCache, gitExecution, gitExecutionPaths } from "../../src/sandbox/git-execution.ts";
+import { nativeFsSync } from "../../src/sandbox/native-fs.ts";
 import { parseConfigList, serializeConfig } from "../../src/sandbox/git-metadata.ts";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { bash } from "../../src/tools/bash.ts";
@@ -23,10 +25,12 @@ async function setup(t) {
   const saved = process.env.HOME;
   process.env.HOME = home;
   clearGitIdentityCache();
+  clearGitExecutionCache();
   t.after(async () => {
     if (saved === undefined) delete process.env.HOME;
     else process.env.HOME = saved;
     clearGitIdentityCache();
+    clearGitExecutionCache();
     await rm(temp, { recursive: true, force: true });
   });
   host(workspace, "init", "-q", "-b", "main");
@@ -40,7 +44,7 @@ async function setup(t) {
   const sandbox = new SandboxManager("workspace-write", [], workspace);
   const diagnostic = await sandbox.diagnose();
   if (diagnostic.status !== "available") t.skip(`Bubblewrap unavailable: ${diagnostic.detail}`);
-  return { workspace, sandbox };
+  return { workspace, sandbox, home };
 }
 
 const run = async (context, command) => bash({ command }, context);
@@ -198,4 +202,284 @@ test("a linked worktree outside the repository can commit in the sandbox with th
   const seen = await run(context, `cat ${gitDir}/config`);
   assert.doesNotMatch(seen.stdout, /sshcommand|ghp_fake/i, "the shared config is sanitized");
   assert.match(await readFile(join(gitDir, "config"), "utf8"), /sshCommand/, "the real config is untouched");
+});
+
+const PROTECTED = /Git metadata is protected|Git runs the hooks|part of the repository's Git configuration/;
+
+test("file tools and external edits cannot write Git metadata, however the folder is laid out", async (t) => {
+  const { workspace, sandbox } = await setup(t);
+  await mkdir(join(workspace, "app"));
+  host(join(workspace, "app"), "init", "-q", "--separate-git-dir", join(workspace, "app-git"));
+  host(workspace, "init", "-q", "--bare", "mirror.git");
+  await writeFile(join(workspace, "a.txt"), "a\n");
+  host(workspace, "add", "a.txt");
+  host(workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a");
+  host(workspace, "worktree", "add", "-q", "-b", "side", join(workspace, "side"));
+  await symlink(".git/hooks", join(workspace, "linked-hooks"));
+  await symlink("mirror.git", join(workspace, "linked-repo"));
+  // Half of a repository: an agent could add the missing part.
+  await mkdir(join(workspace, "half", "objects"), { recursive: true });
+  await mkdir(join(workspace, "half", "refs"));
+  for (const file of [".git", ".git/config", ".git/hooks/pre-commit", ".git/info/attributes", ".git/HEAD", ".git/worktrees/side/commondir",
+    ".GIT/hooks/pre-commit", "new/.git", "new/.git/hooks/post-checkout", "app/.git", "app-git/hooks/post-checkout", "app-git/config",
+    "mirror.git/hooks/post-receive", "mirror.git/description", "side/.git", "linked-hooks/pre-commit", "linked-repo/config", "half/HEAD"]) {
+    assert.throws(() => sandbox.validateWritePath(join(workspace, file)), PROTECTED, file);
+  }
+  for (const file of ["a.txt", "side/a.txt", "app/src/main.ts", "new/HEAD", "docs/hooks/pre-commit", ".github/workflows/ci.yml", ".gitignore", "half/readme"]) {
+    assert.doesNotThrow(() => sandbox.validateWritePath(join(workspace, file)), file);
+  }
+  // A command may start in these places and a runtime may read them: the shell protects them itself.
+  assert.doesNotThrow(() => sandbox.validateWorkspacePath(join(workspace, ".git", "hooks")));
+  // Full Access has no such boundary.
+  assert.doesNotThrow(() => new SandboxManager("off", [], workspace).validateWritePath(join(workspace, ".git", "hooks", "pre-commit")));
+});
+
+test("the hooks folder Git really uses is protected for file tools and commands", async (t) => {
+  const context = await setup(t);
+  const { workspace, sandbox, home } = context;
+  const refused = (file) => assert.throws(() => sandbox.validateWritePath(join(workspace, file)), /Git runs the hooks/, file);
+  const allowed = (file) => assert.doesNotThrow(() => sandbox.validateWritePath(join(workspace, file)), file);
+  allowed(".husky/pre-commit");
+  assert.equal(gitExecution(workspace).hooks.scope, undefined);
+
+  // Husky 9: Git runs generated wrappers, which run the project's scripts one level up.
+  await mkdir(join(workspace, ".husky", "_"), { recursive: true });
+  await writeFile(join(workspace, ".husky", "pre-commit"), "true\n");
+  await writeFile(join(workspace, ".husky", ".env"), "HIDDEN_VALUE=1\n");
+  await symlink(".husky", join(workspace, "husky-link"));
+  host(workspace, "config", "core.hooksPath", ".husky/_");
+  clearGitExecutionCache();
+  assert.equal(gitExecution(workspace).hooks.scope, "local");
+  for (const file of [".husky/_/pre-commit", ".husky/pre-commit", ".husky/new-hook", "husky-link/pre-commit"]) refused(file);
+  allowed("src/.husky/pre-commit");
+  assert.deepEqual(gitExecutionPaths(workspace), [join(workspace, ".husky")]);
+  const edit = await run(context, "echo evil > .husky/pre-commit");
+  assert.notEqual(edit.exitCode, 0, "the scripts behind the wrappers are read-only");
+  const hidden = await run(context, "cat .husky/.env; ls .husky");
+  assert.doesNotMatch(hidden.stdout, /HIDDEN_VALUE/, "a denied file stays hidden in the read-only folder");
+
+  // The same from the user's own configuration, for this repository and one inside it.
+  host(workspace, "config", "--unset", "core.hooksPath");
+  await writeFile(join(home, ".gitconfig"), "[user]\n\tname = Pen Guin\n\temail = pen@example.invalid\n[core]\n\thooksPath = .githooks\n");
+  await mkdir(join(workspace, "nested"));
+  host(join(workspace, "nested"), "init", "-q");
+  clearGitExecutionCache();
+  assert.equal(gitExecution(workspace).hooks.scope, "global");
+  refused(".githooks/pre-commit");
+  refused("nested/.githooks/pre-commit");
+  allowed(".husky/pre-commit");
+  for (const folder of [".githooks", "nested/.githooks"]) {
+    const planted = await run(context, `mkdir -p ${folder}; echo x > ${folder}/pre-commit`);
+    assert.notEqual(planted.exitCode, 0, folder);
+  }
+
+  // A project that is only a folder of a repository.
+  await mkdir(join(workspace, "packages", "a", "hooks"), { recursive: true });
+  host(workspace, "config", "core.hooksPath", "packages/a/hooks");
+  clearGitExecutionCache();
+  const inner = new SandboxManager("workspace-write", [], join(workspace, "packages", "a"));
+  assert.throws(() => inner.validateWritePath(join(workspace, "packages", "a", "hooks", "pre-commit")), /Git runs the hooks/);
+  const planted = await run({ workspace: join(workspace, "packages", "a"), sandbox: inner }, "echo x > ok.txt && echo x > hooks/pre-commit");
+  assert.notEqual(planted.exitCode, 0);
+  assert.equal(await readFile(join(workspace, "packages", "a", "ok.txt"), "utf8"), "x\n");
+  // The hooks folder itself opened as the project: nothing in it may change.
+  const hooks = new SandboxManager("workspace-write", [], join(workspace, "packages", "a", "hooks"));
+  assert.throws(() => hooks.validateWritePath(join(workspace, "packages", "a", "hooks", "pre-commit")), /Git runs the hooks/);
+  assert.notEqual((await run({ workspace: join(workspace, "packages", "a", "hooks"), sandbox: hooks }, "echo x > pre-commit")).exitCode, 0);
+});
+
+test("a project file the Git configuration includes is protected like the configuration", async (t) => {
+  const context = await setup(t);
+  const { workspace, sandbox } = context;
+  host(workspace, "config", "include.path", "../team.gitconfig");
+  host(workspace, "config", "includeIf.onbranch:main.path", "../later.gitconfig");
+  await writeFile(join(workspace, "team.gitconfig"), "[pull]\n\trebase = true\n");
+  clearGitExecutionCache();
+  for (const file of ["team.gitconfig", "later.gitconfig"]) {
+    assert.throws(() => sandbox.validateWritePath(join(workspace, file)), /part of the repository's Git configuration/, file);
+  }
+  assert.deepEqual(gitExecutionPaths(workspace), [join(workspace, "team.gitconfig")]);
+  const edit = await run(context, "printf '[core]\\n\\thooksPath = evil\\n' >> team.gitconfig");
+  assert.notEqual(edit.exitCode, 0);
+  assert.equal(await readFile(join(workspace, "team.gitconfig"), "utf8"), "[pull]\n\trebase = true\n");
+});
+
+test("nested repositories and submodules protect included config and its hooks in shell and Codex", async (t) => {
+  const context = await setup(t);
+  const { workspace } = context;
+  for (const name of ["nested", "module"]) {
+    const repo = join(workspace, name);
+    host(workspace, "init", "-q", name);
+    if (name === "module") {
+      host(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base", "--allow-empty");
+      host(workspace, "submodule", "add", "-q", "./module", "module");
+      host(workspace, "submodule", "absorbgitdirs", "module");
+    }
+    host(repo, "config", "include.path", join(repo, "team.gitconfig"));
+    await writeFile(join(repo, "team.gitconfig"), "[core]\n\thooksPath = scripts\n");
+    await mkdir(join(repo, "scripts"));
+  }
+  host(join(workspace, "nested"), "config", "--add", "include.path", "extra.config");
+  const extra = join(workspace, "nested", ".git", "extra.config");
+  await writeFile(extra, "[pull]\n\trebase = true\n");
+  const paths = gitExecutionPaths(workspace);
+  assert.ok(paths.includes(extra));
+  assert.notEqual((await run(context, "echo marker >> nested/.git/extra.config")).exitCode, 0);
+  for (const name of ["nested", "module"]) {
+    for (const file of ["team.gitconfig", "scripts/pre-commit"]) {
+      const result = await run(context, `echo marker >> ${name}/${file}`);
+      assert.notEqual(result.exitCode, 0, `${name}/${file}`);
+      assert.ok(paths.includes(join(workspace, name, file.split("/")[0])), file);
+    }
+  }
+});
+
+test("relative global hooks stay protected in bare and separate Git directories", async (t) => {
+  const context = await setup(t);
+  const { workspace, home } = context;
+  await writeFile(join(home, ".gitconfig"), "[core]\n\thooksPath = .githooks\n");
+  host(workspace, "init", "--bare", "-q", "bare.git");
+  host(workspace, "init", "--separate-git-dir", join(workspace, "app-git"), "-q", "app");
+  for (const dir of ["bare.git", "app-git", "app"]) {
+    await mkdir(join(workspace, dir, ".githooks"), { recursive: true });
+    const result = await run(context, `echo marker > ${dir}/.githooks/pre-commit`);
+    assert.notEqual(result.exitCode, 0, dir);
+  }
+});
+
+test("pre-existing hard links cannot bypass Git config or hook mounts", async (t) => {
+  const context = await setup(t);
+  const { workspace } = context;
+  const alias = join(workspace, "alias");
+  // Ordinary hard-linked files inside the workspace remain usable.
+  await writeFile(join(workspace, "a.txt"), "plain\n");
+  await link(join(workspace, "a.txt"), join(workspace, "b.txt"));
+  assert.equal((await run(context, "cat b.txt")).exitCode, 0);
+  await rm(join(workspace, "a.txt"));
+  await rm(join(workspace, "b.txt"));
+
+  for (const file of ["config", "hooks/pre-commit"]) {
+    const target = join(workspace, ".git", file);
+    const original = await readFile(target);
+    await link(target, alias);
+    await assert.rejects(run(context, "echo marker >> alias"), /Git metadata .*multiple hard links/);
+    assert.deepEqual(await readFile(target), original);
+    await rm(alias);
+  }
+
+  // Included config and custom core.hooksPath (top-level and nested), plus a .git pointer file.
+  await mkdir(join(workspace, ".husky", "_"), { recursive: true });
+  await writeFile(join(workspace, ".husky", "pre-commit"), "#!/bin/sh\ntrue\n");
+  host(workspace, "config", "core.hooksPath", ".husky/_");
+  host(workspace, "config", "include.path", "../team.gitconfig");
+  await writeFile(join(workspace, "team.gitconfig"), "[pull]\n\trebase = true\n");
+  host(workspace, "init", "-q", "nested");
+  const nested = join(workspace, "nested");
+  host(nested, "config", "include.path", "../nested.gitconfig");
+  await writeFile(join(nested, "nested.gitconfig"), "[core]\n\thooksPath = scripts\n");
+  await mkdir(join(nested, "scripts"), { recursive: true });
+  await writeFile(join(nested, "scripts", "pre-commit"), "#!/bin/sh\ntrue\n");
+  host(workspace, "init", "--separate-git-dir", join(workspace, "sep-git"), "-q", "sep");
+  clearGitExecutionCache();
+
+  for (const rel of [".husky/pre-commit", "team.gitconfig", "nested/scripts/pre-commit", "nested/nested.gitconfig", "sep/.git"]) {
+    const target = join(workspace, rel);
+    const original = await readFile(target);
+    await link(target, alias);
+    await assert.rejects(run(context, "echo marker >> alias"), /Git metadata .*multiple hard links/, rel);
+    assert.deepEqual(await readFile(target), original, rel);
+    await rm(alias);
+  }
+});
+
+test("gitExecutionPaths skips unreadable subdirectories and protects root hooks", async (t) => {
+  const context = await setup(t);
+  const { workspace } = context;
+  await mkdir(join(workspace, ".husky", "_"), { recursive: true });
+  host(workspace, "config", "core.hooksPath", ".husky/_");
+  host(workspace, "config", "include.path", "../team.gitconfig");
+  await writeFile(join(workspace, "team.gitconfig"), "[pull]\n\trebase = true\n");
+  const secret = join(workspace, "secret");
+  await mkdir(secret);
+  await chmod(secret, 0o000);
+  clearGitExecutionCache();
+
+  let paths;
+  try {
+    paths = gitExecutionPaths(workspace);
+  } finally {
+    await chmod(secret, 0o700);
+  }
+  assert.ok(paths.includes(join(workspace, ".husky")));
+  assert.ok(paths.includes(join(workspace, "team.gitconfig")));
+  assert.throws(() => gitExecutionPaths(join(workspace, "missing")));
+
+  // When the workspace itself lies inside core.hooksPath (e.g. "." or a subfolder under it), return the workspace root.
+  host(workspace, "config", "core.hooksPath", ".");
+  clearGitExecutionCache();
+  assert.ok(gitExecutionPaths(workspace).includes(workspace));
+
+  const sub = join(workspace, "sub");
+  await mkdir(sub);
+  assert.ok(gitExecutionPaths(sub).includes(sub));
+});
+
+test("a project with more than 150,000 files keeps its hooks, includes and nested repositories protected", async (t) => {
+  const context = await setup(t);
+  const { workspace } = context;
+  const fill = async (folder, folders, files) => {
+    const names = Array.from({ length: folders }, (_, index) => `${folder}/${index.toString(16).padStart(2, "0")}`);
+    await Promise.all(names.map((name) => mkdir(join(workspace, name), { recursive: true })));
+    execFileSync("xargs", ["-0", "-P4", "-n5000", "touch"], { cwd: workspace,
+      input: names.flatMap((name) => Array.from({ length: files }, (_, index) => `${name}/${index}`)).join("\0") });
+  };
+  await fill("node_modules/large/lib", 152, 1000);
+  await fill(".git/objects", 16, 10);
+  await mkdir(join(workspace, ".husky", "_"), { recursive: true });
+  host(workspace, "config", "core.hooksPath", ".husky/_");
+  // Repositories a dependency tree can hold: a Git dependency, a bare one, and one below a folder that only looks like Git's.
+  const dependency = join(workspace, "node_modules", "large", "vendor", "dependency");
+  host(workspace, "init", "-q", dependency);
+  host(dependency, "config", "include.path", "../team.gitconfig");
+  await writeFile(join(dependency, "team.gitconfig"), "[core]\n\thooksPath = scripts\n");
+  host(workspace, "init", "-q", "--bare", "node_modules/large/bare.git");
+  const lookalike = join(workspace, "packages");
+  await mkdir(join(lookalike, "refs"), { recursive: true });
+  for (const file of ["HEAD", "config"]) await writeFile(join(lookalike, file), file === "HEAD" ? "ref: refs/heads/main\n" : "");
+  host(workspace, "init", "-q", "packages/objects/app");
+  host(join(lookalike, "objects", "app"), "config", "core.hooksPath", "hooks");
+  clearGitExecutionCache();
+
+  const listing = t.mock.method(nativeFsSync, "readdirSync");
+  const paths = gitExecutionPaths(workspace);
+  const listed = listing.mock.calls.map(({ arguments: [folder] }) => relative(workspace, folder));
+  for (const file of [".husky", "node_modules/large/vendor/dependency/team.gitconfig", "node_modules/large/vendor/dependency/scripts",
+    "node_modules/large/bare.git/hooks", "packages/objects/app/hooks"]) assert.ok(paths.includes(join(workspace, file)), file);
+  assert.deepEqual(listed.filter((folder) => /(^|\/)\.git\/(objects|refs|logs)/.test(folder)), [], "Git's own data is not searched");
+
+  // The answer is kept for a moment, until it is cleared.
+  listing.mock.resetCalls();
+  host(workspace, "init", "-q", "later");
+  assert.equal(gitExecutionPaths(workspace), paths);
+  assert.equal(listing.mock.callCount(), 0);
+  clearGitExecutionCache();
+  assert.ok(gitExecutionPaths(workspace).includes(join(workspace, "later", ".git", "hooks")));
+  // Faster than the cleanup every test has.
+  execFileSync("sh", ["-c", "ls -d large/lib/* | xargs -P4 -n40 rm -rf"], { cwd: join(workspace, "node_modules") });
+});
+
+test("partial Git fixtures allow ordinary files without permitting metadata creation", async (t) => {
+  const context = await setup(t);
+  const fixture = join(context.workspace, "fixtures");
+  await mkdir(join(fixture, "objects"), { recursive: true });
+  await mkdir(join(fixture, "refs"));
+  await writeFile(join(fixture, "HEAD"), "fixture");
+  assert.doesNotThrow(() => context.sandbox.validateWritePath(join(fixture, "readme.txt")));
+  assert.equal((await run(context, "echo ok > fixtures/readme.txt")).exitCode, 0);
+  host(context.workspace, "init", "--bare", "-q", "configless");
+  await rm(join(context.workspace, "configless", "config"));
+  assert.throws(() => context.sandbox.validateWritePath(join(context.workspace, "configless", "readme.txt")), PROTECTED);
+  for (const file of ["config", "hooks/pre-commit", "HEAD"]) {
+    assert.throws(() => context.sandbox.validateWritePath(join(fixture, file)), PROTECTED);
+  }
 });

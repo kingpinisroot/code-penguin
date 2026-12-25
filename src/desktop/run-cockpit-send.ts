@@ -1,5 +1,6 @@
 import { createRunEvents } from "./run-cockpit-events.js";
 import { createLiveTranscript } from "./run-cockpit-transcript.js";
+import { terminalRunEnd } from "../sessions/run-end.js";
 import type { RuntimeSelection } from "../runtime/agent.js";
 import type { ComposerAttachment, DraftState, SavedSessionDetail } from "./renderer-types.js";
 import type { RunRegistryUi } from "./run-cockpit-registry.js";
@@ -272,7 +273,7 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
     Object.assign(view, {
       running: true, restored: false, reconnecting: false, gap: false, lastSeq: 0,
       options, session: previous, sessionId: previous?.id, projectId, runtime,
-      canPause: false, paused: null, loopGuard: false, id: null, finished: false, completed: false,
+      canPause: false, paused: null, loopGuard: false, end: undefined, id: null, finished: false, completed: false,
       recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null,
     } satisfies Partial<CockpitView>);
     runs.set(requestId, view);
@@ -332,7 +333,10 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
           " conversations can run at once. Stop one or wait." : runtimeError(runtime, (error as RunApiError).message);
         report(message);
         view.info = message;
-        status.textContent = (error as RunApiError).code === "run_limit" ? "Run limit reached" : "Run interrupted";
+        view.end = terminalRunEnd({ state: "failed", error: message });
+        const review = (error as RunApiError).code === "trust_review_required";
+        status.textContent = (error as RunApiError).code === "run_limit" ? "Run limit reached" : review ? "Waiting for your review" : "Run interrupted";
+        if (review && visible()) void deps.reviewRefusedRun(previous?.id ? { session: previous.id } : { projectId });
         deps.announceResponse(view, status.textContent);
       }
     } finally {
@@ -404,8 +408,7 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
       // What went wrong on the way was shown. A completed turn leaves no failure mark on its chat.
       if (view.completed) view.error = "";
       if (view.sessionId && !deletingRun && !view.recover) outcomes.set(view.sessionId, {
-        paused: view.paused, loopGuard: view.loopGuard,
-        status: status.textContent, limit: view.limit, error: view.error, info: view.info, timing: timing.textContent,
+        end: view.end!, runtime, paused: view.paused, status: status.textContent, error: view.error, info: view.info, timing: timing.textContent,
       });
       guidance.end(run.stopped);
       optimistic?.remove();
@@ -439,8 +442,7 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
       preview?.remove();
       if ((run.sent || continueSession) && !view.completed && !view.recover && !view.limit && !view.paused && !view.loopGuard &&
           !deletingRun && view.sessionId && !view.messages.querySelector(":scope > .turn-notice")) {
-        view.messages.append(deps.recoveryNotice(run.stopped ? "cancelled" : "failed",
-          run.stopped ? "Turn cancelled." : "Check the last result before retrying.", view.error));
+        view.messages.append(deps.recoveryNotice(view.end!, runtime));
       }
       transcript.showPartial(partial, partialReasoning);
       state.busy = false;

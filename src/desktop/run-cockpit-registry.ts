@@ -80,12 +80,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
       deps.workbench.activity.dismissOverlay();
       deps.workbench.dismissOverlay();
       updateTimers();
-      const deny = target.approvalId && deps.currentView.id === id &&
-        deps.currentView.approvals.get(target.approvalId)?.panel.querySelector<HTMLElement>('[data-action="deny"]:enabled');
-      if (deny) {
-        deny.focus({ preventScroll: true });
-        deny.closest("form")!.scrollIntoView({ block: "nearest" });
-      } else focusComposer();
+      if (!target.approvalId || !deps.approvalsUi.focusApproval(target.approvalId)) focusComposer();
     } catch (error) { notice((error as RunApiError).message); }
   }
 
@@ -184,7 +179,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     // This window lost the run and remembers it as failed, but what counts is how it really ended.
     // Ask while the chat still counts as running: no new turn starts and no failure is discarded meanwhile.
     const remembered = view.sessionId ? deps.outcomes.get(view.sessionId) : undefined;
-    const failed = remembered !== undefined && remembered.status !== "Completed";
+    const failed = remembered !== undefined && remembered.end.state !== "completed";
     let outcome = view.outcome;
     if (failed && !outcome && !view.stopping && view.sessionId !== state.stopDeleting) outcome = await askOutcome(view);
     if (runs.get(view.id!) !== view) return;

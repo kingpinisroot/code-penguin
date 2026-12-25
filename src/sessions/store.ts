@@ -14,6 +14,7 @@ import { removeAttachmentCopies } from "./attachment-copies.js";
 import { reportCorruptSession } from "./corrupt.js";
 import { responseVariants, selectedSessionEvents } from "./variants.js";
 import { redactEvent, redactPayloadDetailed, redactSecretsInString } from "./redaction.js";
+import { isRunLifecycleMeta, lastRun, summarizeRunEnd } from "./run-end.js";
 import { buildUsage, isPlainObject, runtimeLink, runtimeSegments, sessionPreview, sessionWorktree } from "./usage.js";
 import { messagesFromEvents, REASONING_OMITTED_MARKER, selectedMessages } from "./export.js";
 import type {
@@ -248,8 +249,10 @@ export function boundedToolCalls(toolCalls: StoredToolCall[], fits: (candidate: 
 
 /** The header is a materialized index: these fields always follow from the canonical events. */
 function derivedHeader(events: SessionEvent[], id: string, selected = selectedSessionEvents(events), usage = buildUsage(events, selected)) {
-  return { runtimeSegments: runtimeSegments(events, id), messageCount: usage.messageCount, toolCallCount: usage.toolCallCount,
-    totalChars: usage.totalChars, preview: sessionPreview(events, selected) };
+  const segments = runtimeSegments(events, id);
+  return { runtimeSegments: segments, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount,
+    totalChars: usage.totalChars, preview: sessionPreview(events, selected),
+    lastRun: summarizeRunEnd(lastRun(events, id, segments.at(-1)?.startEventIndex), usage.messageCount) };
 }
 
 const deriveHeader = (events: SessionEvent[], header: Header): Header => derivedHeader(events, String(header.id ?? ""));
@@ -446,9 +449,10 @@ export async function revertSessionTurn(session: Session, direction: "undo" | "r
     prompt = events[index].content ?? "";
     const next = events.findIndex((event, position) => position > index && event.type === "user");
     const end = next < 0 ? events.length : next;
-    return events.map((event, position) => position >= index && position < end && event.type !== "meta" && !event.responseVariant
-      ? { ...event, reverted: direction === "undo" ? "undo" : undefined }
-      : event);
+    return events.map((event, position) =>
+      position >= index && position < end && !event.responseVariant && (event.type !== "meta" || isRunLifecycleMeta(event))
+        ? { ...event, reverted: direction === "undo" ? "undo" : undefined }
+        : event);
   });
   return prompt;
 }
@@ -500,7 +504,7 @@ export async function writeSessionEvents(
           }
         }
         if (event.content && size({ ...event, reasoning: reasoningMarker() }) > MAX_EVENT_BYTES) {
-          const marker = event.type === "tool" && event.runtimeInterrupted === undefined ? TOOL_OUTPUT_EVENT_MARKER : RESPONSE_EVENT_MARKER;
+          const marker = event.type === "tool" ? TOOL_OUTPUT_EVENT_MARKER : RESPONSE_EVENT_MARKER;
           // Reserve room for the visible reasoning marker before fitting the answer.
           const base = { ...event, reasoning: reasoningMarker() };
           event.content = boundedString(event.content, marker, (content) => size({ ...base, content }) <= MAX_EVENT_BYTES);
@@ -625,7 +629,7 @@ export async function editSessionMessage(session: Session, index: number, conten
     const original = events[index];
     if (original?.type !== "user" || original.role !== "user" || original.reverted) throw new Error("Choose a visible user message to edit.");
     edited = { ...original, content, timestamp: nowIso(), command: original.command?.skillId || ["plan", "review"].includes(original.command?.name ?? "")
-      ? original.command : undefined };
+      ? original.command : undefined, runStart: undefined };
     tail = events.slice(index + 1).filter((event) => {
       const variant = event.responseVariant ?? event.variantSelection;
       // Chat settings, review results and checkpoint restores describe the chat and workspace, not the edited turn.

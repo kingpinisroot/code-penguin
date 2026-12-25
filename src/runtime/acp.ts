@@ -21,7 +21,7 @@ export { acpActivities } from "./acp-events.js";
 /** Run one ACP turn: open or reopen the session, apply settings, prompt, and stream updates. */
 export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promise<RuntimeTerminal | void> {
   turn.signal.throwIfAborted();
-  const rpc = await connect(profile, turn.cwd, turn.policy, profile.args(turn.policy), acpPenguinShell(turn));
+  const rpc = await connect(profile, turn.cwd, turn.policy, profile.args(turn.policy), acpPenguinShell(turn), turn.trusted);
   let sessionId: string | undefined;
   let model: string | undefined;
   let prompting = false;

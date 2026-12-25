@@ -5,18 +5,19 @@
 import { app, safeStorage } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Untrusted } from "../desktop/ipc-types.js";
 import type { McpPreferenceStore, StoredMcpServer } from "../desktop/mcp-preferences.js";
 import {
-  cleanProviderSelections, desktopMcpServers, grantMcpServers, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
+  cleanProviderSelections, desktopMcpServers, grantMcpServers, isMcpCallLimit, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
   migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, normalizePalette, RequestError, storedMcpOAuth, updateGlobalHooks,
   updateModelPreferences, updateProviderProfile, type DesktopOptions, type DesktopPreferences,
 } from "../desktop/server.js";
 import { importDesktopProjects, projectNameForWorkspace, updateProjectRegistry } from "../cli.js";
 import type { OAuthTokens } from "../mcp/oauth.js";
 import type { Project, ProjectRegistry } from "../projects/index.js";
+import { readPreferences, writePreferences } from "./preferences-file.js";
 
 /** The profile file. The secrets in it are encrypted with the system keyring. */
 export interface StoredPreferences extends McpPreferenceStore,
@@ -40,6 +41,8 @@ export interface PreferencesStoreOptions {
   isTrayVisible(): boolean;
 }
 
+type PreferencesChange = void | (() => Promise<void>);
+
 const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code;
 const PROJECT_CHANGES = ["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"] as const;
 const isOneOf = <T extends string | boolean>(values: readonly T[], value: unknown): value is T => values.some((item) => item === value);
@@ -52,12 +55,8 @@ export async function createPreferencesStore({
   penguinHome, autostartFile, startAtLoginAvailable, setStartAtLogin, isTrayVisible,
 }: PreferencesStoreOptions) {
   const store = join(app.getPath("userData"), "preferences.json");
-  let loaded: SavedPreferences;
-  try { loaded = JSON.parse(await readFile(store, "utf8")) as SavedPreferences; }
-  catch (error) {
-    if (errorCode(error) !== "ENOENT") throw error;
-    loaded = {};
-  }
+  const { stored, damaged } = await readPreferences(store);
+  const loaded: SavedPreferences = stored;
   let projectsConfigured = Array.isArray(loaded.projects);
   const projectIdForWorkspace = (workspace: string) => `workspace-${createHash("sha256").update(workspace).digest("hex").slice(0, 20)}`;
   loaded.projects = (loaded.projects ?? []).map((project): Project => {
@@ -75,7 +74,7 @@ export async function createPreferencesStore({
   prefs.activeProjectId = sharedProjects.activeProjectId;
   projectsConfigured ||= sharedProjects.projects.length > 0;
 
-  function refreshProjectPrefs() {
+  function refreshProjectPrefs(target = prefs) {
     let shared: Partial<ProjectRegistry> | undefined;
     try {
       shared = JSON.parse(readFileSync(join(penguinHome, "projects.json"), "utf8")) as Partial<ProjectRegistry>;
@@ -89,37 +88,48 @@ export async function createPreferencesStore({
       console.warn("Ignoring projects.json: it is not a valid JSON object. Keeping the last project list.");
       return;
     }
-    if (Array.isArray(shared.projects)) prefs.projects = shared.projects;
-    prefs.activeProjectId = shared.activeProjectId;
+    if (Array.isArray(shared.projects)) target.projects = shared.projects;
+    target.activeProjectId = shared.activeProjectId;
   }
 
-  async function persist(value: StoredPreferences) {
-    await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
-    const temp = store + ".tmp";
-    await writeFile(temp, JSON.stringify(value, null, 2), { mode: 0o600 });
-    await rename(temp, store);
-    prefs = value;
+  let writes: Promise<unknown> = Promise.resolve();
+  /**
+   * The only way to save. `change` edits a copy of the latest preferences; changes run one after another, so none can
+   * start from a state another is about to replace, and none may call `persist` itself. It may return how to take back
+   * a side effect when the file cannot be written.
+   */
+  function persist(change: (next: StoredPreferences) => PreferencesChange | Promise<PreferencesChange>): Promise<void> {
+    const write = writes.then(async () => {
+      const next = structuredClone(prefs);
+      const undo = await change(next);
+      try { await writePreferences(store, next); }
+      catch (error) {
+        if (undo) await undo().catch(() => undefined);
+        throw error;
+      }
+      prefs = next;
+    });
+    writes = write.catch(() => undefined);
+    return write;
   }
-  if (migrateProviderPreferences(prefs)) await persist(prefs);
+  if (migrateProviderPreferences(prefs)) await persist(() => {});
   {
     // MCP servers are user-level: move workspace-bound entries to the profile.
     // Grants first, so a failed write only repeats an idempotent migration.
-    const migrated = structuredClone(prefs);
-    const result = migrateMcpPreferences(migrated);
+    const result = migrateMcpPreferences(structuredClone(prefs));
     if (result.changed) {
       await grantMcpServers(penguinHome, result.grants);
-      await persist(migrated);
+      await persist((next) => { migrateMcpPreferences(next); });
     }
   }
   {
     // Desktop skills no longer replace the configured list, and activation
     // is global. Record disabled and removed skills first, so a failed write
     // only repeats an idempotent migration.
-    const migrated = structuredClone(prefs);
-    const result = migrateSkillPreferences(migrated);
+    const result = migrateSkillPreferences(structuredClone(prefs));
     if (result.changed) {
       await migrateSkillActivation(penguinHome, result.disabled);
-      await persist(migrated);
+      await persist((next) => { migrateSkillPreferences(next); });
     }
   }
   const keyStorage = () => safeStorage.isEncryptionAvailable() &&
@@ -219,9 +229,8 @@ export async function createPreferencesStore({
       catch { throw new Error("Could not read the saved OAuth token."); }
       return { ...saved, ...secrets };
     },
-    async saveMcpOAuth(serverName, tokens, workspace = prefs.workspace) {
+    saveMcpOAuth: (serverName, tokens, workspace = prefs.workspace) => persist((next) => {
       const name = field(serverName, 63);
-      const next = structuredClone(prefs);
       // Legacy workspace-bound servers keep their credential there; all others are user-level.
       const boundTo = mcpServerScope(next, name, workspace) === "project" ? workspace : undefined;
       const servers = boundTo ? next.mcpOAuth?.[boundTo] ?? {} : next.mcpServerOAuth ?? {};
@@ -237,7 +246,6 @@ export async function createPreferencesStore({
       if (tokens === null) {
         delete servers[name];
         store();
-        await persist(next);
         return;
       }
       if (!keyStorage()) throw bad("Unlock the desktop keyring to save the OAuth token.", 409);
@@ -258,11 +266,9 @@ export async function createPreferencesStore({
         ...(tokens.authorizationServer ? { authorizationServer: field(tokens.authorizationServer, 2_000) } : {}),
       };
       store();
-      await persist(next);
-    },
-    async save(update, workspace) {
-      refreshProjectPrefs();
-      const next = structuredClone(prefs);
+    }),
+    save: (update, workspace) => persist(async (next) => {
+      refreshProjectPrefs(next);
       if (update.kind === "background") {
         const { keepRunning: keep, startAtLogin: start } = update;
         if ((keep !== undefined && typeof keep !== "boolean") || (start !== undefined && typeof start !== "boolean")) {
@@ -276,9 +282,7 @@ export async function createPreferencesStore({
         if (start !== undefined) {
           const before = existsSync(autostartFile);
           await setStartAtLogin(startAtLogin);
-          try { await persist(next); }
-          catch (error) { await setStartAtLogin(before).catch(() => undefined); throw error; }
-          return;
+          return () => setStartAtLogin(before);
         }
       } else if (update.kind === "appearance") {
         const previous = next.appearance ?? { theme: "system", accent: "green", systemColor: "penguin" };
@@ -417,7 +421,7 @@ export async function createPreferencesStore({
             modelPreferences: update.modelPreferences as (typeof list)[number]["modelPreferences"] };
         } else if (update.kind === "providerModelSettings") {
           if (index < 0) throw bad("Choose a saved provider.");
-          const secret = update.name ? await this.key(id) : undefined;
+          const secret = update.name ? await preferences.key(id) : undefined;
           list[index] = { ...list[index], modelPreferences: updateModelPreferences(list[index], update, secret) };
         } else {
           const entry = updateProviderProfile(update, list[index], {
@@ -478,6 +482,13 @@ export async function createPreferencesStore({
           const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
           if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(String(catalogId))) throw bad("Choose a valid MCP catalog ID.");
           if (catalogId) serverConfig.catalogId = catalogId;
+          // An update without the field keeps the limit; an empty one goes back to the default.
+          if (update.timeoutMs === undefined) {
+            if (isMcpCallLimit(servers[name]?.timeoutMs)) serverConfig.timeoutMs = servers[name].timeoutMs;
+          } else if (update.timeoutMs !== "") {
+            if (!isMcpCallLimit(update.timeoutMs)) throw bad("Set the tool call limit between 1 second and 1 hour.");
+            serverConfig.timeoutMs = update.timeoutMs;
+          }
           // Shared ACP runtimes: an explicit `shareWithRuntimes` list wins; otherwise the
           // per-runtime checkboxes, keeping an earlier OpenCode choice the form did not show.
           const shareable = ["antigravity", "opencode"];
@@ -599,8 +610,7 @@ export async function createPreferencesStore({
         next.projects = shared.registry.projects;
         next.activeProjectId = shared.registry.activeProjectId;
       }
-      await persist(next);
-    },
+    }),
   };
-  return { getPrefs: () => prefs, persist, refreshProjectPrefs, projectIdForWorkspace, projectsConfigured, preferences };
+  return { getPrefs: () => prefs, damaged, persist, refreshProjectPrefs, projectIdForWorkspace, projectsConfigured, preferences };
 }

@@ -491,7 +491,7 @@ These routes change the repository. The user starts each one in the workbench; a
 - Choosing single lines is refused with `patch_failed` for a deleted file, for a new file when unstaging, and for a hunk at a file end without a final newline. Stage those as a whole.
 - A partial patch leaves out mode changes (`old mode`/`new mode`), so the file's mode changes only when it is staged as a whole.
 
-**Commit.** Commits what is staged with the message as written, minus leading and trailing whitespace (up to 10,000 characters; `#` lines are kept). Hooks run.
+**Commit.** Commits what is staged with the message as written, minus leading and trailing whitespace (up to 10,000 characters; `#` lines are kept). Hooks run on this computer, as in a terminal. An agent's commit differs, see "Agent Git tools".
 
 **Push preview.** `{ remote, url, branch, remoteBranch, setsUpstream, sha, ahead, behind, commits }`. `sha` is the HEAD commit; send it back with `confirm: true`, and the write returns `preview_changed` if HEAD has moved since. `commits` lists up to 20 `{ sha, subject }` that the push would send. `url` never contains credentials. Show it and ask before sending `confirm: true`. The push sends `HEAD` to the branch's own name on its upstream remote (or `origin`), adds `--set-upstream` when there is none and never forces. It never pushes tags or submodules. With an upstream and nothing to send it returns `pushed: false`.
 
@@ -543,12 +543,12 @@ Same body as the read routes. `details.output` is a redacted tail of Git's or `g
 
 ### Agent Git tools
 
-Penguin's own agent gets `git_commit { message, paths? }`, `git_push {}` and `git_pull_request { title?, body?, base? }` in chat runs. Code: `GIT_*_TOOL_SPEC` in `agent-tools.ts`, `createAgentGit` in `runs-api-tools.ts`, `confirmHostStep` in `core/tool-runner.ts`. External runtimes, delegates and helpers do not get them in 0.6.0.
+Penguin's own agent gets `git_commit { message, paths?, outsideSandbox? }`, `git_push {}` and `git_pull_request { title?, body?, base? }` in chat runs. Code: `GIT_*_TOOL_SPEC` in `agent-tools.ts`, `createAgentGit` in `agent-git.ts`, `confirmHostStep` in `core/tool-runner.ts`. External runtimes, delegates and helpers do not get them in 0.6.0.
 
 - The tools use the same functions as the routes above, in the chat's run folder (its worktree or the project folder). They require a trusted project, and their writes queue with the user's.
 - Each tool computes what it will do, then asks through the approval card:
-  - `git_commit`: `{ message, branch, files, stat }`. `paths` are staged only after approval, and the files must not have changed while the card was open (`preview_changed`). When the index holds protected files or files outside a subfolder project, the card could not show them, so the tool refuses with `hidden_staged_files` before asking.
-  - `git_push`: the push preview without `sha`.
+  - `git_commit`: `{ message, branch, files, stat, hooks? }`. `paths` are staged only after approval, and the files must not have changed while the card was open (`preview_changed`). When the index holds protected files or files outside a subfolder project, the card could not show them, so the tool refuses with `hidden_staged_files` before asking.
+  - `git_push`: the push preview without `sha`, plus `hooks?`.
   - `git_pull_request`: the pull request preview without `sha`. Push the branch first (`push_first`).
 - **Approval rules.**
   - A commit asks like an edit. An allow rule, Full Access or a preset that does not prompt answers it, but it is never remembered.
@@ -556,6 +556,17 @@ Penguin's own agent gets `git_commit { message, paths? }`, `git_push {}` and `gi
   - A deny rule refuses all three without asking.
   - Plan mode and Read Only do not offer them.
 - The pushed commit is the one shown on the card: the push sends `sha` back, and also the `remote` and `remoteBranch` shown. A pull request sends back its `via`. When any of them changed, the write returns `preview_changed`.
+- **Project hooks.** Without Full Access, a hook the project controls never runs on the host unannounced. "The project controls it" means: the repository's own hooks folder, a `core.hooksPath` from the repository's configuration, or any hooks folder inside the project or its Git folder, also through a link.
+  - `hooks` on a card is `{ names, folder, place: "sandbox" | "host" }`: the project's hooks this step runs and where. It is absent when there are none. For `place: "host"` the card shows a warning.
+  - Commands that read or stage (`git diff`, `git add`) run no project hooks at all. Git would otherwise run `post-index-change` before the user has seen a card.
+  - `git_commit` stages on the host and commits inside the run's sandbox, with the same rights as the agent's shell. The user's Git name, email and time zone are passed in. `git reflog write` (Git 2.51) adds the reflog entry afterwards; with an older Git the commit has none.
+  - A rejected commit returns `hook_failed` with the hook's output. With `outsideSandbox: true` the agent asks to run the hooks on the host. This asks every time (`always: true`), also with an allow rule or a preset that does not prompt; a deny rule refuses it.
+  - The first card already asks for the host when the sandbox is unavailable or cannot show the hooks or repository, for example in a project inside a repository's subfolder, or a submodule.
+  - `git_push` needs the user's sign-in, so an approved push runs the project's push hooks on the host. The card names them.
+  - Hooks that change while a card is open return `preview_changed`.
+  - Hooks from the user's own folder outside the project (a global `core.hooksPath`) run on the host as always, even if they call project files themselves.
+  - Hooks in the repository's configuration (`hook.<name>.command`, Git 2.54) return `unsafe_repository_config`. The sandbox leaves that configuration out, so they could not run there.
+  - With Full Access, and for the user's own writes above, Git runs hooks as in a terminal.
 
 ## Worktree chats
 

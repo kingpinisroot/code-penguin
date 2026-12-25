@@ -264,7 +264,7 @@ export function createDelegateExecutor({ options, registerSecrets, scrubber }: D
       const selection: RuntimeSelection | undefined = resolved.model || resolved.effort
         ? { ...(resolved.model ? { model: resolved.model } : {}), ...(resolved.effort ? { effort: resolved.effort } : {}) } : undefined;
       const terminal = await runtime.run({
-        cwd: options.workspace, threadId: undefined, policy: options.policy, selection,
+        cwd: options.workspace, trusted: await options.trusted?.() ?? false, threadId: undefined, policy: options.policy, selection,
         prompt: args.task, attachments: [],
         ...(options.context?.agentSettings ? { preferences: externalAgentPreferences(options.context.agentSettings) } : {}),
         mcpServers: shared.servers.filter(({ name }) => !isReservedOrchestratorName(name)),

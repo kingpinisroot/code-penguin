@@ -369,8 +369,6 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
         deps.includePlugin(turn, { ...tool.call, display: data.display }, tool.row.closest(".tool-group"));
         if (!tool.finished || data.display) deps.finishTool(tool, data.content, data.changes, data.display);
         else deps.workbench.artifact(tool.row, data.changes);
-        const warning = deps.storageNotice(data);
-        if (warning) append(warning, turn);
       }
       status.textContent = "Waiting for the model…";
     } else {

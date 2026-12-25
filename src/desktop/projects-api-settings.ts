@@ -1,6 +1,7 @@
 // PENGUIN: Settings routes: preferences, folder trust and permissions, shortcuts and the wallpaper.
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ConfigError, normalizeTrustFolder, readTrustedProjects, setProjectTrust, type PenguinConfig } from "../config/index.js";
+import { ConfigError, normalizeTrustFolder, projectTrust, readTrustedProjects, setProjectTrust, type PenguinConfig } from "../config/index.js";
+import { approveTrustReview, forgetTrust, recordTrust, trustReviewDetails } from "../config/trust-review.js";
 import { clearSkillActivation, setSkillActivation } from "../skills/activation.js";
 import { bodyOf, json } from "./http-core.js";
 import { grantMcpServers } from "./mcp-preferences.js";
@@ -43,6 +44,42 @@ async function normalizeTrustTarget(value: unknown, mustExist = true): Promise<s
 
 function trustError(error: unknown): unknown {
   return error instanceof ConfigError ? new RequestError(400, error.message, "invalid_path") : error;
+}
+
+/** The folder a trust review is about: where the named chat works, the named project, or the open one. */
+async function reviewTarget({ sessionById, chatContext, requireProject, activeWorkspace }: ProjectRouteContext, sessionId: unknown,
+  projectId: unknown): Promise<string> {
+  if (sessionId !== undefined && sessionId !== null) {
+    if (typeof sessionId !== "string") throw new RequestError(400, "Invalid session.");
+    return chatContext(undefined, await sessionById(sessionId)).runWorkspace;
+  }
+  if (projectId === undefined || projectId === null) return activeWorkspace;
+  if (typeof projectId !== "string") throw new RequestError(400, "Invalid project ID.");
+  const { workspace } = requireProject(projectId);
+  if (!workspace) throw new RequestError(400, "This project has no folder.", "no_workspace");
+  return workspace;
+}
+
+/** `/api/trust/review`: what changed in a trusted project's settings, and the user's approval of exactly that content. */
+async function handleTrustReview(request: IncomingMessage, response: ServerResponse, searchParams: URLSearchParams,
+  ctx: ProjectRouteContext): Promise<void> {
+  if (request.method === "GET") {
+    const target = await reviewTarget(ctx, searchParams.get("session"), searchParams.get("projectId"));
+    json(response, { review: await trustReviewDetails(await ctx.trustSubject(target)) ?? null });
+    return;
+  }
+  const input = await bodyOf(request);
+  if (typeof input.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(input.fingerprint)) {
+    throw new RequestError(400, "Name the reviewed content.", "invalid_fingerprint");
+  }
+  if (input.confirm !== true) throw new RequestError(400, "Confirm that you trust these changes.", "trust_unconfirmed");
+  const target = await reviewTarget(ctx, input.session, input.projectId);
+  const subject = await ctx.trustSubject(target);
+  if (!subject.trust.trusted) throw new RequestError(409, "This project is not trusted.", "not_trusted");
+  if (!await approveTrustReview(subject, input.fingerprint)) {
+    throw new RequestError(409, "The project settings changed again. Review the current changes.", "trust_review_changed");
+  }
+  json(response, { ...await ctx.trustView(target), ...ctx.nextRun() });
 }
 
 /** `PUT /api/preferences`. handleProjectRoute ends with it, so it shares that handler's place in the route order. */
@@ -160,6 +197,10 @@ export async function handleTrustRoute(request: IncomingMessage, response: Serve
   ctx: ProjectRouteContext): Promise<boolean> {
   const { penguinHome, activeWorkspace, nextRun, sessionById, requireProject, trustView, permissionView } = ctx;
   const { pathname, searchParams } = url;
+  if (pathname === "/api/trust/review" && (request.method === "GET" || request.method === "POST")) {
+    await handleTrustReview(request, response, searchParams, ctx);
+    return true;
+  }
   if (pathname === "/api/trust" && (request.method === "GET" || request.method === "PATCH")) {
     if (request.method === "GET") {
       const requestedProject = searchParams.get("projectId");
@@ -196,9 +237,13 @@ export async function handleTrustRoute(request: IncomingMessage, response: Serve
     let changed: boolean;
     try {
       target = await normalizeTrustTarget(folder, input.trusted);
+      const known = input.trusted && (await projectTrust(penguinHome, target, { env: {} })).trusted;
       const before = (await readTrustedProjects(penguinHome)).map((item) => item.path);
       const after = (await setProjectTrust(penguinHome, target, input.trusted)).map((item) => item.path);
       changed = input.trusted ? !before.includes(target) : before.length !== after.length;
+      // A new decision covers what the folder contains now. Trusting it again does not: changes since then have their review.
+      if (!input.trusted) await forgetTrust(penguinHome, target);
+      else if (!known) await recordTrust({ penguinHome, workspace: target, trust: await projectTrust(penguinHome, target, { env: {} }) });
     } catch (error) { throw trustError(error); }
     // Runs read configuration when they start: the change applies from each conversation's next run.
     // Revoking a folder that is trusted through a parent (`source: "parent"`) leaves it trusted.

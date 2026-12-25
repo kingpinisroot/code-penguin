@@ -59,6 +59,7 @@ export interface ProviderRouteContext {
     project: { workspace: string | null }; projectId: string; runWorkspace: string; runPrefs: DesktopPreferences; savedPrefs: DesktopPreferences;
   };
   chatConfig(runWorkspace: string, runPrefs: DesktopPreferences): Promise<PenguinConfig>;
+  settingsTrusted(workspace: string): Promise<boolean>;
   commandsFor(runWorkspace: string, runPrefs: DesktopPreferences, projectId?: string): Promise<ChatCommand[]>;
   desktopChatSettings(events: Session["events"], prefs: DesktopPreferences): ChatSettings;
 }
@@ -317,7 +318,7 @@ export async function handleProviderRoute(request: IncomingMessage, response: Se
 
 export async function handleRuntimeModelsRoute(request: IncomingMessage, response: ServerResponse, url: URL,
   ctx: ProviderRouteContext): Promise<boolean> {
-  const { sessionById, chatContext, chatConfig } = ctx;
+  const { sessionById, chatContext, chatConfig, settingsTrusted } = ctx;
   const { pathname, searchParams } = url;
   const modelsRoute = pathname.match(/^\/api\/runtimes\/([a-z-]+)\/models$/);
   if (request.method === "GET" && modelsRoute) {
@@ -330,7 +331,12 @@ export async function handleRuntimeModelsRoute(request: IncomingMessage, respons
       // Every saved model, with the default resolved as a new choice would be.
       ? { ...savedPrefs, defaults: runPrefs.defaults } : runPrefs;
     if (runtime.features.requiresWorkspace && !project.workspace) throw new RequestError(400, "Choose a workspace folder first.");
+    const trusted = await settingsTrusted(runWorkspace);
+    if (runtime.id === "antigravity" && !trusted) {
+      throw new RequestError(409, "Trust this project and review any settings changes before listing Antigravity models.", "project_trust_required");
+    }
     const models = await withDeadline(runtime.models(runWorkspace, {
+      trusted,
       configuration: session && chatSettings(session.events).runtimeConfiguration,
       providers: async () => {
         const config = await chatConfig(runWorkspace, runPrefs);
