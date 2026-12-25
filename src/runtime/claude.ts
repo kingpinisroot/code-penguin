@@ -15,7 +15,7 @@ import path from "node:path";
 import { readAttachedImage } from "../llm/images.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import { claudeCapabilities } from "./capabilities.js";
-import { defineRuntime, type RuntimeModel, type RuntimeOrchestratorMcp, type RuntimePolicy, type RuntimeTerminal,
+import { defineRuntime, type PathAccess, type RuntimeModel, type RuntimeOrchestratorMcp, type RuntimePolicy, type RuntimeTerminal,
   type RuntimeTurn } from "./agent.js";
 import { inside } from "./acp.js";
 import { ClaudeControlError, claudeTransport, type ClaudeTransport } from "./claude-protocol.js";
@@ -154,9 +154,13 @@ export async function claudePermission(turn: Pick<RuntimeTurn, "cwd" | "policy" 
   }
   const paths = rawPaths.map((value) => path.resolve(turn.cwd, value));
   const realCwd = await realpath(turn.cwd).catch(() => path.resolve(turn.cwd));
-  const scoped = (await Promise.all(paths.map(async (file) =>
-    (inside(turn.cwd, file) || inside(realCwd, file)) && await turn.canEdit(file)))).every(Boolean);
-  if (!scoped) return deny("Penguin only allows access inside the workspace in this session.");
+  const permitted = async (access: PathAccess) => (await Promise.all(paths.map(async (file) =>
+    (inside(turn.cwd, file) || inside(realCwd, file)) && await turn.canEdit(file, access)))).every(Boolean);
+  if (!await permitted("read")) return deny("Penguin only allows access inside the workspace in this session.");
+  // A command names its working directory only, and asks below. Any other tool that is not known to read may write there.
+  if (!READ_TOOLS.has(name) && name !== "Bash" && !await permitted("write")) {
+    return deny("Penguin protects Git metadata, hooks and included Git configuration in this session. Only the user can change them.");
+  }
   if (name === "Glob" && typeof input.pattern === "string" &&
       (input.pattern.startsWith("/") || input.pattern.startsWith("~") || /(?:^|[\\/])\.\.(?:$|[\\/])/.test(input.pattern))) {
     return deny("Penguin only allows access inside the workspace in this session.");

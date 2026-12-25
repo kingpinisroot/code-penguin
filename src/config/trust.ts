@@ -40,6 +40,8 @@ export interface ProjectTrustState {
   source: ProjectTrustSource | null;
   /** The trusted folder that grants trust (`folder`/`parent` only). */
   folder: string | null;
+  /** When that folder was trusted (ISO time, `folder`/`parent` only). */
+  trustedAt: string | null;
   /** True when trust is forced for every workspace by the environment or launcher. */
   environment: boolean;
   /** False when trust comes from the environment: revoking a folder changes nothing. */
@@ -169,7 +171,7 @@ export async function projectTrust(penguinHome: string, workspace: string,
   return {
     workspace: real, trusted: environment || Boolean(match),
     source: environment ? "environment" : exact ? "folder" : parent ? "parent" : null,
-    folder: match?.path ?? null, environment, canRevoke: !environment && Boolean(match),
+    folder: match?.path ?? null, trustedAt: match?.trustedAt ?? null, environment, canRevoke: !environment && Boolean(match),
   };
 }
 
@@ -177,7 +179,9 @@ let trustWrites: Promise<unknown> = Promise.resolve();
 
 /**
  * Add (`trusted: true`) or remove a folder from the trust list. Granting
- * requires an existing folder (see normalizeTrustFolder); revoking removes the
+ * requires an existing folder (see normalizeTrustFolder). A folder that is
+ * trusted already, by itself or through a parent, keeps the time of that
+ * decision: files changed since then still need a review. Revoking removes the
  * folder by its real path when it still exists, else by its lexical path.
  * Writes are serialized in this process and replace the file atomically with
  * owner-only permissions. Returns the new list.
@@ -192,7 +196,8 @@ export async function setProjectTrust(penguinHome: string, folder: unknown, trus
     let next = current.filter((item) => item.path !== target && item.path !== lexical);
     if (trusted) {
       if (next.length >= TRUST_LIMITS.folders) throw new ConfigError(`Trust at most ${TRUST_LIMITS.folders} folders.`, "trust");
-      next = [...next, { path: target, trustedAt: now().toISOString() }];
+      const { trustedAt } = await projectTrust(penguinHome, target, { env: {} });
+      next = [...next, { path: target, trustedAt: trustedAt ?? now().toISOString() }];
     }
     if (next.length === current.length && !trusted) return current;
     await fsPromises.mkdir(penguinHome, { recursive: true, mode: 0o700 });

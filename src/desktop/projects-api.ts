@@ -8,6 +8,7 @@
 //   GET    /api/sources/project             sources of the launch workspace's project; PUT saves them
 //   PUT    /api/preferences                 save one kind of desktop setting
 //   GET    /api/trust                       trust of a folder; PATCH grants or revokes it
+//   GET    /api/trust/review                changed settings of a trusted project; POST approves them
 //   GET    /api/permissions                 effective permission policy of a chat or project
 //   GET    /api/search                      unified search
 //   GET    /api/view-state                  view state of a project; PUT saves it

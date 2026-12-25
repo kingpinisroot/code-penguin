@@ -2,6 +2,12 @@
 
 Each section lists what changed in that release. Releases go up in steps of 0.0.1.
 
+## Unreleased
+
+- Agents can no longer change Git metadata or hooks with file edits either. This covers `.git`, bare and separate Git folders, the hooks folder Git really uses (also Husky's scripts) and project files your Git configuration includes. It applies to Penguin's own tools and to edits by Claude Code, Codex, OpenCode and Antigravity in Read Only and Workspace Write. Full Access is unchanged.
+- When Penguin's agent commits, the project's Git hooks now run in the sandbox instead of directly on your computer. If a hook needs more, for example a tool in your home folder, the agent has to ask, and the card names the hooks. Push cards name the project's push hooks too. Your own global hooks, Full Access and commits in the Git panel work as before.
+- Trusting a project now covers the hooks, skills, MCP servers and permission settings it has at that moment. When a pull, a merge or an agent's command changes them, Penguin shows what changed and starts no agent in the project until you trust the change or stop trusting the project. This also covers the files Claude Code, Codex, OpenCode and Antigravity read themselves. A project you trusted earlier can ask once after the update.
+
 ## 0.6.1
 
 - Chats with Claude Code, Codex, OpenCode and Antigravity take files from outside the project, such as HTML, ZIP, images, videos and GIFs, and also pasted images. Each chat gets its own copies in `.penguin/attachments`, which Git ignores and which go away with the chat. Protected files such as `.env` are refused by name.

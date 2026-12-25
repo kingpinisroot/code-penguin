@@ -2,9 +2,10 @@
 // ended. The request is read in runs-api-request.ts; questions to the user and tools are set up by the modules below this one.
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import { BROWSER_BUSY_REASON, browserUnavailableReason, type BrowserBindOptions } from "../browser/agent.js";
 import { backgroundMarker, GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate } from "../core/guidance.js";
-import type { AgentRuntime, RuntimeTerminal } from "../runtime/agent.js";
+import type { AgentRuntime, RuntimeTerminal, RuntimeTurn } from "../runtime/agent.js";
 import { defaultRuntime } from "../runtime/registry.js";
 import { createRuntimeSandbox, type SandboxManager } from "../sandbox/manager.js";
 import { loadSession, redactSecretsInString, runtimeLink, type Session } from "../sessions/index.js";
@@ -263,6 +264,11 @@ async function runTurns({ ctx, plan, slot, signal, orchestrator, send }: ActiveR
       await orchestrator.background.settled(signal);
     }
     if (signal.aborted || !orchestrator.background.ready || !slot.sessionId) break;
+    // The CLI starts again for this turn and reads the project's settings anew.
+    try { await ctx.assertReviewed(plan.runWorkspace); }
+    catch (error) {
+      return { state: "failed", code: 1, error: `The background results were not delivered. ${(error as Error).message}` };
+    }
     const session = await loadSession({ id: slot.sessionId, penguinHome: ctx.penguinHome });
     const results = orchestrator.background.take();
     const delivered = backgroundOutcomes(results);
@@ -352,10 +358,15 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
     send("started", startedData);
     if (guidance) send("steer_ready", { id, mode: "queued" });
     const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
-    const canEdit = async (file: string) => {
+    const canEdit: RuntimeTurn["canEdit"] = async (file, access = "write") => {
       try {
         const target = await resolveAllowedToolPath(runWorkspace, file, (item) => sandbox.isToolPathDenied(item));
-        sandbox.validateWritePath(target);
+        if (access === "read") sandbox.validateWorkspacePath(target);
+        else {
+          // As named and as resolved: a link must not hide a protected place, nor a protected place its link.
+          sandbox.validateWritePath(path.resolve(runWorkspace, file));
+          sandbox.validateWritePath(target);
+        }
         return true;
       } catch { return false; }
     };

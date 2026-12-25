@@ -140,6 +140,12 @@ export interface RuntimeOrchestrator {
   readonly tools?: RuntimeToolset;
 }
 
+/**
+ * What a runtime asks `canEdit` about: "write" (the default) also refuses Git metadata, hooks and included Git
+ * configuration; "read" only requires a place in the workspace that is not denied.
+ */
+export type PathAccess = "read" | "write";
+
 export interface RuntimeTurn {
   cwd: string;
   /**
@@ -173,7 +179,7 @@ export interface RuntimeTurn {
   signal: AbortSignal;
   onThread(threadId: string): Promise<void>;
   onEvent(event: RuntimeEvent): void;
-  canEdit(file: string): Promise<boolean>;
+  canEdit(file: string, access?: PathAccess): Promise<boolean>;
   approve(request: ToolApprovalRequest): Promise<boolean>;
   /**
    * The adapter registers a mid-turn input handler when the runtime supports

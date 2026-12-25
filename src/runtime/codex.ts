@@ -10,6 +10,7 @@ import { defineRuntime, type RuntimeModel } from "./agent.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, runtimeRpc, string } from "./rpc.js";
 import { ORCHESTRATOR_HINT, ORCHESTRATOR_TOOL_SPECS } from "./orchestrator-tools.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
+import { gitExecutionPaths } from "../sandbox/git-execution.js";
 import { isInside } from "../util/pathContainment.js";
 
 async function codexCommand() {
@@ -31,8 +32,10 @@ async function codexConnection(cwd: string, command?: string, env?: Record<strin
  */
 export const CODEX_PROFILES = { "read-only": "code-penguin-read-only", "workspace-write": "code-penguin-workspace" } as const;
 
-export function codexPermissionProfile(policy: keyof typeof CODEX_PROFILES, options: { installRoot?: string; cwd?: string } = {}) {
-  const { installRoot, cwd } = options;
+export function codexPermissionProfile(policy: keyof typeof CODEX_PROFILES, options: { installRoot?: string; cwd?: string;
+  /** Absolute paths in the workspace that stay read-only: Codex protects .git itself, not hooks folders elsewhere. */
+  readOnly?: readonly string[] } = {}) {
+  const { installRoot, cwd, readOnly = [] } = options;
   return {
     extends: policy === "read-only" ? ":read-only" : ":workspace",
     filesystem: {
@@ -44,6 +47,7 @@ export function codexPermissionProfile(policy: keyof typeof CODEX_PROFILES, opti
       }),
       // Codex re-runs its own executable inside the sandbox.
       ...(installRoot ? { [installRoot]: "read" } : {}),
+      ...Object.fromEntries(policy === "read-only" ? [] : readOnly.map((file) => [file, "read"])),
     },
   };
 }
@@ -317,7 +321,8 @@ export const codexRuntime = defineRuntime({
       const sessionOptions = { cwd: turn.cwd,
         ...(profile && turn.policy !== "full-access"
           ? { permissions: profile, runtimeWorkspaceRoots: [turn.cwd],
-            config: { ...trust, permissions: { [profile]: codexPermissionProfile(turn.policy, { installRoot, cwd: turn.cwd }) } } }
+            config: { ...trust, permissions: { [profile]: codexPermissionProfile(turn.policy, { installRoot, cwd: turn.cwd,
+              ...(turn.policy === "workspace-write" ? { readOnly: gitExecutionPaths(turn.cwd) } : {}) }) } } }
           : { sandbox: "danger-full-access", ...(trust.projects ? { config: trust } : {}) }),
         ...(model ? { model } : {}),
         approvalPolicy: "never", approvalsReviewer: "user" };

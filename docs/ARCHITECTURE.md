@@ -269,6 +269,18 @@ from each conversation's next run. External runtimes get the same decision as
 `trusted` with every turn and model list (`src/runtime/agent.ts`); an adapter
 that receives none treats the project as untrusted.
 
+The list says which folder is trusted, `src/config/trust-review.ts` with which
+content. `project-control.ts` fingerprints the project's control files (settings,
+hooks, skills, MCP servers of Penguin and every CLI); an owner-only record per
+folder in `PENGUIN_HOME/trust-reviews` holds the approved fingerprint. The desktop
+asks two questions: `trustFor` is the folder's trust, for what the user does by hand
+(Git panel, worktrees); `settingsTrusted` also needs the approved content and decides
+what applies to an agent. `assertReviewed` refuses to start one while they differ: in
+`planRun`, a runtime switch, an external AI review, each external delegate and each
+turn with background results. `loadConfig` then gets the settings as
+`heldProjectSettings`, which only tighten (`project-limits.ts`). The user-visible
+rules and limits are in [Desktop runtimes](RUNTIMES.md#when-a-trusted-project-changes).
+
 ## Turn checkpoints
 
 A turn checkpoint holds the files one conversation turn changed, as they were

@@ -8,12 +8,14 @@
 // - refuse repositories whose own config names programs Git would run
 //   (ssh command, credential helper, filters, fsmonitor, includes, ...),
 //   because an agent can write .git/config,
-// - run hooks like a terminal would and never pass --no-verify,
+// - run hooks like a terminal would and never pass --no-verify (agent-git.ts
+//   decides which hooks run, and where, when an agent asks for the write),
 // - refuse signed commits (a pinentry would hang), detached HEAD and
 //   unfinished merges, rebases, cherry-picks and reverts,
 // - never force-push, and push only the current branch to its own name,
 // - bound time and output and return classified messages; Git's own text is
 //   returned only as a redacted tail (hook output the user needs to see).
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -42,12 +44,25 @@ export interface GitWriteScope extends WorkbenchScope {
   trusted: boolean;
 }
 
-interface Result { stdout: string; stderr: string; code: number | null }
+export interface GitResult { stdout: string; stderr: string; code: number | null }
+
+/** The hooks folder of the current agent write. Unset for the user's own writes: Git then finds the hooks itself. */
+const hooksFolder = new AsyncLocalStorage<string>();
+
+/**
+ * Pin the hooks folder of every Git command `action` starts, including reads: `git add` and even `git diff` run a
+ * hook (post-index-change). `undefined` runs no hooks. Hooks named in the repository's own configuration
+ * (`hook.<name>.command`) do not come from a folder; such a repository is refused.
+ */
+export function withHooksFolder<T>(folder: string | undefined, action: () => Promise<T>): Promise<T> {
+  return hooksFolder.run(folder ?? os.devNull, action);
+}
 
 /** Repository config keys that make Git run a program or reach another place. */
 const UNSAFE_LOCAL_CONFIG = /^(?:core\.(?:sshcommand|fsmonitor|askpass|gitproxy|pager|editor|attributesfile|excludesfile|alternaterefscommand)|credential\..*|url\..*\.(?:insteadof|pushinsteadof)|gpg\..*|commit\.gpgsign|tag\.gpgsign|filter\..*|diff\..*\.(?:command|textconv)|diff\.external|merge\..*\.driver|protocol\..*|http\..*|remote\..*\.(?:receivepack|uploadpack|proxy|vcs|mirror)|include\..*|includeif\..*|uploadpack\..*|receive\..*|sequence\.editor|interactive\..*|alias\..*)$/i;
 function writeEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
+  const hooks = hooksFolder.getStore();
   for (const [key, value] of Object.entries(process.env)) {
     // GH_REPO / GH_HOST would point gh at another repository than the one previewed.
     if (!key.startsWith("GIT_") && key !== "SSH_ASKPASS" && key !== "GH_REPO" && key !== "GH_HOST") env[key] = value;
@@ -67,6 +82,8 @@ function writeEnvironment(): NodeJS.ProcessEnv {
     GH_SPINNER_DISABLED: "1",
     NO_COLOR: "1",
     LC_ALL: "C",
+    // In the environment rather than as an argument, so that Git started by gh follows it too.
+    ...(hooks === undefined ? {} : { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: hooks }),
   };
 }
 
@@ -76,7 +93,7 @@ const SAFETY = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
   "-c", "push.recurseSubmodules=no", "-c", "push.followTags=false", "-c", "push.gpgSign=false"];
 
 /** Run a program with an argument array (no shell), bounded in time and output. Never rejects for a non-zero exit. */
-function run(command: string, cwd: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<Result> {
+function run(command: string, cwd: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<GitResult> {
   const name = command === "git" ? "Git" : "gh";
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new WorkbenchError(409, "git_failed", "The request was cancelled.")); return; }
@@ -139,7 +156,7 @@ const git = (cwd: string, args: string[], timeoutMs: number = GIT_WRITE_LIMITS.l
   run("git", cwd, args, timeoutMs, signal);
 
 /** A redacted tail of Git's output for the user: hook messages, rejection reasons. Credentials in URLs are removed. */
-export function gitOutput(result: Pick<Result, "stdout" | "stderr">): string {
+export function gitOutput(result: Pick<GitResult, "stdout" | "stderr">): string {
   const text = `${result.stderr}\n${result.stdout}`.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").trim();
   const clean = redactSecretsInString(redactUrlCredentials(text));
   return clean.length > GIT_WRITE_LIMITS.outputTail ? "…" + clean.slice(-GIT_WRITE_LIMITS.outputTail) : clean;
@@ -150,13 +167,13 @@ export function redactUrlCredentials(text: string): string {
   return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1");
 }
 
-function failure(status: number, code: WorkbenchErrorCode, message: string, result?: Pick<Result, "stdout" | "stderr">,
+function failure(status: number, code: WorkbenchErrorCode, message: string, result?: Pick<GitResult, "stdout" | "stderr">,
   details: Record<string, unknown> = {}): WorkbenchError {
   const output = result ? gitOutput(result) : "";
   return new WorkbenchError(status, code, message, { ...details, ...(output ? { output } : {}) });
 }
 
-interface Repo {
+export interface GitRepository {
   /** Real workspace path (the command cwd). */
   root: string;
   toplevel: string;
@@ -168,7 +185,7 @@ const redirected = () => new WorkbenchError(409, "unsafe_repository_config",
   "This workspace's Git folder points to another repository or working tree. Review .git and .git/config, or use a terminal.",
   { keys: ["core.worktree"] });
 
-async function openRepo(scope: GitWriteScope, signal?: AbortSignal): Promise<Repo> {
+async function openRepo(scope: GitWriteScope, signal?: AbortSignal): Promise<GitRepository> {
   if (!scope.trusted) {
     throw new WorkbenchError(403, "not_trusted", "Trust this project before Code Penguin changes its repository.");
   }
@@ -219,7 +236,7 @@ async function refuseGitLinks(gitDir: string) {
 }
 
 /** Refuse a repository whose own config names programs Git would run or redirects where it connects. */
-async function assertSafeConfig(repo: Repo, signal?: AbortSignal): Promise<void> {
+async function assertSafeConfig(repo: GitRepository, signal?: AbortSignal): Promise<void> {
   const listed = await git(repo.root, ["config", "--local", "--null", "--list"], 15_000, signal);
   if (listed.code !== 0) throw failure(500, "git_failed", "Git could not read this repository's settings.", listed);
   const worktree = await git(repo.root, ["config", "--worktree", "--null", "--list"], 15_000, signal).catch(() => undefined);
@@ -250,7 +267,7 @@ async function assertSafeConfig(repo: Repo, signal?: AbortSignal): Promise<void>
       if (await real(path.resolve(repo.gitDir, value)) !== repo.toplevel) unsafe.add(key);
       continue;
     }
-    if (UNSAFE_LOCAL_CONFIG.test(key)) unsafe.add(key);
+    if (UNSAFE_LOCAL_CONFIG.test(key) || hooksFolder.getStore() !== undefined && key.startsWith("hook.")) unsafe.add(key);
   }
   if (unsafe.size) {
     const keys = [...unsafe].sort().slice(0, 10);
@@ -261,7 +278,7 @@ async function assertSafeConfig(repo: Repo, signal?: AbortSignal): Promise<void>
 }
 
 /** The repository of a trusted scope, refused when its own config names programs (worktree creation, removal). */
-export async function openCheckedRepository(scope: GitWriteScope, signal?: AbortSignal): Promise<{ root: string; toplevel: string; gitDir: string }> {
+export async function openCheckedRepository(scope: GitWriteScope, signal?: AbortSignal): Promise<GitRepository> {
   const repo = await openRepo(scope, signal);
   await assertSafeConfig(repo, signal);
   return repo;
@@ -276,7 +293,7 @@ async function exists(file: string): Promise<boolean> {
 }
 
 /** Refuse while a merge, rebase, cherry-pick or revert is unfinished, or the index is locked. */
-async function assertIdle(repo: Repo): Promise<void> {
+async function assertIdle(repo: GitRepository): Promise<void> {
   const markers: Array<[string, string]> = [["MERGE_HEAD", "a merge"], ["rebase-merge", "a rebase"], ["rebase-apply", "a rebase"],
     ["CHERRY_PICK_HEAD", "a cherry-pick"], ["REVERT_HEAD", "a revert"], ["BISECT_LOG", "a bisect"]];
   for (const [name, label] of markers) {
@@ -289,14 +306,14 @@ async function assertIdle(repo: Repo): Promise<void> {
   }
 }
 
-async function currentBranch(repo: Repo, signal?: AbortSignal): Promise<string> {
+async function currentBranch(repo: GitRepository, signal?: AbortSignal): Promise<string> {
   const head = await git(repo.root, ["symbolic-ref", "--quiet", "--short", "HEAD"], 15_000, signal);
   const branch = head.stdout.trim();
   if (head.code !== 0 || !branch) throw new WorkbenchError(409, "detached_head", "Check out a branch first: HEAD is detached.");
   return branch;
 }
 
-async function hasCommits(repo: Repo, signal?: AbortSignal): Promise<boolean> {
+async function hasCommits(repo: GitRepository, signal?: AbortSignal): Promise<boolean> {
   return (await git(repo.root, ["rev-parse", "--verify", "--quiet", "HEAD"], 15_000, signal)).code === 0;
 }
 
@@ -359,7 +376,10 @@ export async function gitUnstage(scope: GitWriteScope, input: { paths?: unknown 
   return { unstaged: paths };
 }
 
-export async function gitCommit(scope: GitWriteScope, input: { message?: unknown }, signal?: AbortSignal) {
+/** Runs `git` with these arguments in the repository. The default is Git on the host. */
+export type CommitRunner = (repo: GitRepository, args: string[], signal?: AbortSignal) => Promise<GitResult>;
+
+export async function gitCommit(scope: GitWriteScope, input: { message?: unknown }, signal?: AbortSignal, runCommit?: CommitRunner) {
   const message = typeof input.message === "string" ? input.message.replace(/\r\n?/g, "\n").trim() : "";
   if (!message) throw new WorkbenchError(400, "invalid_parameter", "Write a commit message.", { parameter: "message" });
   if (message.length > GIT_WRITE_LIMITS.message || /[\u0000]/.test(message)) {
@@ -376,7 +396,8 @@ export async function gitCommit(scope: GitWriteScope, input: { message?: unknown
   const staged = await git(repo.root, ["diff", "--cached", "--quiet", "--no-ext-diff"], 30_000, signal);
   if (staged.code === 0) throw new WorkbenchError(409, "nothing_to_commit", "Stage changes before committing.");
   if (staged.code !== 1) throw failure(500, "git_failed", "Git could not read the staged changes.", staged);
-  const result = await git(repo.root, ["commit", "--quiet", "--cleanup=whitespace", "-m", message], GIT_WRITE_LIMITS.localMs, signal);
+  const args = ["commit", "--quiet", "--cleanup=whitespace", "-m", message];
+  const result = runCommit ? await runCommit(repo, [...SAFETY, ...args], signal) : await git(repo.root, args, GIT_WRITE_LIMITS.localMs, signal);
   if (result.code !== 0) {
     if (/please tell me who you are|unable to auto-detect email|empty ident/i.test(result.stderr)) {
       throw new WorkbenchError(409, "identity_missing", "Set your Git name and email first (git config --global user.name / user.email).");
@@ -579,7 +600,7 @@ export async function gitCommitPreview(scope: GitWriteScope, input: { paths?: un
 const BRANCH_NAME = /^(?!\/|.*(?:\/\/|\.\.|@\{|\/$|\.lock$|\.$))[A-Za-z0-9._\/-]{1,200}$/;
 
 interface PushTarget {
-  repo: Repo;
+  repo: GitRepository;
   branch: string;
   remote: string;
   /** Branch name on the remote. */
@@ -593,12 +614,12 @@ interface PushTarget {
   commits: Array<{ sha: string; subject: string }>;
 }
 
-async function remoteNames(repo: Repo, signal?: AbortSignal): Promise<string[]> {
+async function remoteNames(repo: GitRepository, signal?: AbortSignal): Promise<string[]> {
   const result = await git(repo.root, ["remote"], 15_000, signal);
   return result.code === 0 ? result.stdout.split("\n").map((line) => line.trim()).filter(Boolean) : [];
 }
 
-async function configValue(repo: Repo, key: string, signal?: AbortSignal): Promise<string> {
+async function configValue(repo: GitRepository, key: string, signal?: AbortSignal): Promise<string> {
   const result = await git(repo.root, ["config", "--get", key], 15_000, signal);
   return result.code === 0 ? result.stdout.trim() : "";
 }
@@ -704,7 +725,7 @@ async function ghReady(cwd: string, signal?: AbortSignal): Promise<boolean> {
   } catch { return false; }
 }
 
-async function defaultBase(repo: Repo, remote: string, signal?: AbortSignal): Promise<string> {
+async function defaultBase(repo: GitRepository, remote: string, signal?: AbortSignal): Promise<string> {
   const head = await git(repo.root, ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`], 15_000, signal);
   const name = head.stdout.trim();
   if (head.code === 0 && name.startsWith(`${remote}/`)) return name.slice(remote.length + 1);

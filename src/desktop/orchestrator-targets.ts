@@ -156,7 +156,10 @@ export function createTargetResolver({ options, closer, maxConcurrent, scrubber 
     let pending = catalogs.get(runtime);
     if (!pending) {
       const adapter = options.runtimes[runtime]!;
-      pending = (options.catalog ? options.catalog(adapter) : adapter.models(options.workspace, { trusted: options.trusted }));
+      pending = (async () => {
+        await options.assertReviewed?.();
+        return options.catalog ? options.catalog(adapter) : adapter.models(options.workspace, { trusted: options.trusted });
+      })();
       pending.catch(() => catalogs.delete(runtime));
       catalogs.set(runtime, pending);
     }

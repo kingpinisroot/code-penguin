@@ -59,6 +59,16 @@ interface ApprovalArgs extends Record<string, unknown> {
   title?: string;
   body?: string;
   compareUrl?: string;
+  /** The project's Git hooks this step runs, and where (agent-git.ts). */
+  hooks?: { names: string[]; folder: string; place: "sandbox" | "host" };
+}
+
+/** What a commit or push card says about the project's Git hooks, as text and class; outside the sandbox it is a warning. */
+function hooksNote({ hooks }: ApprovalArgs): [text: string, className: string] | undefined {
+  if (!hooks || !Array.isArray(hooks.names) || !hooks.names.length) return undefined;
+  const which = `This project's Git hooks (${hooks.names.join(", ")} in ${hooks.folder})`;
+  return hooks.place === "sandbox" ? [`${which} run in the sandbox.`, "muted"]
+    : [`${which} run outside the sandbox, with your account's rights. Check them before allowing this.`, "approval-warning"];
 }
 
 /** An approval from the inbox or the run stream. Stream events carry fewer fields and the original arguments. */
@@ -457,6 +467,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
         if (!Array.isArray(args.questions) || !args.questions.length) throw new Error("Missing questions.");
         for (const q of args.questions) fields.set(q.id, questionField(panel, q));
       } else if (gitAction && !hiddenContent) {
+        const hooks = hooksNote(args);
         if (data.tool === "git_commit" && args.stat && Array.isArray(args.files)) {
           const { files, additions, deletions } = args.stat;
           if (args.branch) panel.append(el("strong", "Branch · " + args.branch));
@@ -464,6 +475,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
             el("strong", files + (files === 1 ? " file" : " files") + " · +" + additions + " / −" + deletions),
             el("pre", args.files.map(file => file.status + "  " + file.path).join("\n")));
           if (files > args.files.length) panel.append(el("small", "Showing the first " + args.files.length + " files.", "muted"));
+          if (hooks) panel.append(el("p", ...hooks));
         } else {
           if (data.tool !== "git_commit") {
             panel.append(el("p", "This shares work outside your computer. Check the destination before allowing it.", "approval-warning"));
@@ -473,6 +485,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
             const description = push ? [args.url, Number.isInteger(args.ahead) && args.ahead + (args.ahead === 1 ? " commit ahead" : " commits ahead"),
               (args.setsUpstream || args.setUpstream) && "Set upstream"] : [args.title, args.body, args.compareUrl];
             panel.append(el("pre", description.filter(Boolean).join("\n"), "approval-command"));
+            if (hooks) panel.append(el("p", ...hooks));
           }
           const details = el("details", undefined, "approval-raw");
           details.open = data.tool === "git_commit";

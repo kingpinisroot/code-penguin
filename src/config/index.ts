@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
+import { limitProject, tightenSandbox } from "./project-limits.js";
 import { DEFAULT_CONFIG, PENGUIN_CONFIG_FILE_NAME, PROJECT_CONFIG_DIR, PROJECT_CONFIG_FILE_NAME, type HookDef, type PenguinConfig, type SandboxConfig } from "./types.js";
 import { ConfigError, deepMerge, assertSafePathSegment, envOverrides, isPlainObject, migrateStoredConfig, parseJsonFileForValidation, UNSAFE_PATH_SEGMENTS, validateConfig, validateSecretNotStored } from "./validate.js";
 
@@ -35,6 +36,11 @@ export interface LoadConfigOptions {
    * keys without an explicit decision.
    */
   trustProject?: boolean;
+  /**
+   * Settings of a project whose trust is on hold until the user reviews a change (trust-review.ts): the approved and the
+   * current ones. Only their restrictions apply, so that waiting for the review never lifts one.
+   */
+  heldProjectSettings?: readonly Partial<PenguinConfig>[];
 }
 
 /**
@@ -59,6 +65,16 @@ export function filterUntrustedProjectConfig(
   if (config.context !== undefined) safe.context = config.context;
   if (config.projectContext !== undefined) safe.projectContext = config.projectContext;
   return safe;
+}
+
+/** The part of a project's settings that only counts with trust: everything filterUntrustedProjectConfig leaves out. */
+export function trustedProjectSettings(config: Partial<PenguinConfig>): Partial<PenguinConfig> {
+  // `agent` never comes from a project.
+  const { version: _version, ui: _ui, compaction: _compaction, context: _context, projectContext: _projectContext, agent: _agent,
+    cost, model, ...rest } = config;
+  const { temperature: _temperature, ...routing } = model ?? {};
+  return { ...rest, ...(Object.keys(routing).length ? { model: routing } : {}),
+    ...(cost?.prices === undefined ? {} : { cost: { prices: cost.prices } }) };
 }
 
 /** List security-sensitive repository settings that require explicit trust. */
@@ -121,6 +137,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     env: envMap,
     profile,
     trustProject = false,
+    heldProjectSettings = [],
   } = options;
 
   const effectiveEnv = envMap ?? process.env;
@@ -168,7 +185,9 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   }
 
   if (profile) {
-    const selected = merged.profiles?.[profile];
+    // A profile that only the held project settings define changes nothing but its restrictions.
+    const held = heldProjectSettings.some(({ profiles }) => profiles && Object.hasOwn(profiles, profile));
+    const selected = merged.profiles?.[profile] ?? (held ? {} : undefined);
     if (!selected) {
       throw new ConfigError(
         `Unknown profile "${profile}". Available: ${Object.keys(merged.profiles ?? {}).join(", ") || "none"}`,
@@ -178,14 +197,8 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     merged = deepMerge(merged, selected);
   }
 
-  if (projectSandbox) {
-    merged.sandbox = {
-      ...merged.sandbox,
-      ...(projectSandbox.mode === "read-only" ? { mode: "read-only" } : {}),
-      ...(projectSandbox.network === "blocked" ? { network: "blocked" } : {}),
-      denyPaths: [...new Set([...(merged.sandbox?.denyPaths ?? []), ...(projectSandbox.denyPaths ?? [])])],
-    };
-  }
+  if (projectSandbox) merged.sandbox = tightenSandbox(merged.sandbox, projectSandbox);
+  for (const held of heldProjectSettings) merged = limitProject(merged, held, profile);
 
   // 4. PENGUIN_ env overrides (applied after files)
   const envOver = envOverrides(effectiveEnv);

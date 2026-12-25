@@ -250,6 +250,7 @@ export function createDelegateExecutor({ options, registerSecrets, scrubber }: D
 
   async function runExternal(runtime: AgentRuntime, shared: { servers: RuntimeMcpHttpServer[]; secrets: string[] },
     resolved: ResolvedTarget, args: DelegateArgs, signal: AbortSignal, emit: DelegateEmitter, id: string, label: string): Promise<Execution> {
+    await options.assertReviewed?.();
     registerSecrets(shared.secrets);
     const scrub = scrubber(shared.secrets);
     const requests = delegateRequests(label, `delegate:${id}`, scrub);

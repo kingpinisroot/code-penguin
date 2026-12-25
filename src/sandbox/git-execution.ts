@@ -1,0 +1,171 @@
+// PENGUIN: which files of a project decide what Git runs on the host.
+//
+// Git executes hooks, and programs named in its configuration, with the user's own rights as soon as anyone commits,
+// pulls or pushes on the host. A file an agent writes there would leave the sandbox. The sandboxed shell mounts these
+// places read-only (linux.ts); this module names them for file tools and for the edits of external runtimes.
+import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
+import path from "node:path";
+import { isInside } from "../util/pathContainment.js";
+import { nativeFsSync } from "./native-fs.js";
+
+const { lstatSync, realpathSync } = nativeFsSync;
+
+export interface GitHooksFolder {
+  /** Absolute path of the folder Git takes hooks from. It may not exist. */
+  path: string;
+  /** The working tree it belongs to; the queried directory in a bare repository. */
+  top: string;
+  /** Where `core.hooksPath` comes from ("system", "global", "local", "worktree"); undefined for the repository's own hooks folder. */
+  scope?: string;
+}
+
+export interface GitExecution {
+  /** Undefined outside a repository and when Git is not installed. */
+  hooks?: GitHooksFolder;
+  /** A relative `core.hooksPath` from user or system configuration: every repository then has its own such folder. */
+  sharedHooksPath?: string;
+  /** Configuration files the repository or user configuration includes, by path. They may not exist. */
+  includes: string[];
+}
+
+/** How long an answer is reused. Agents cannot change Git's configuration; the user can, in a terminal. */
+const CACHE_MS = 5000;
+const CACHE_ENTRIES = 256;
+const cache = new Map<string, { until: number; value: GitExecution }>();
+
+/** For tests that change a repository's configuration between two checks. */
+export function clearGitExecutionCache(): void {
+  cache.clear();
+}
+
+/** The user's environment without variables that point Git at another repository or configuration. */
+function gitEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_")) env[key] = value;
+  return { ...env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
+}
+
+/** Ask the host's Git. Undefined when it is missing; an unanswered question must not pass for "no hooks". */
+function askGit(directory: string, args: string[]): string | undefined {
+  const result = spawnSync("git", args, { cwd: directory, env: gitEnvironment(), encoding: "utf8", timeout: 3000, killSignal: "SIGKILL",
+    maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+  const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOENT") return undefined;
+  if (result.error || result.signal) throw new Error("Git did not say which hooks this project uses.");
+  return result.status === 0 ? result.stdout : "";
+}
+
+const expandHome = (value: string) => value === "~" || value.startsWith("~/") ? path.join(homedir(), value.slice(1)) : value;
+
+/**
+ * The hooks folder and included configuration files Git uses in `directory`, as Git itself resolves them there: user and
+ * system configuration count too. Nothing is executed; both commands only read configuration.
+ */
+export function gitExecution(directory: string): GitExecution {
+  const cached = cache.get(directory);
+  if (cached && cached.until > Date.now()) return cached.value;
+  const value = readGitExecution(directory);
+  cache.delete(directory);
+  if (cache.size >= CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
+  cache.set(directory, { until: Date.now() + CACHE_MS, value });
+  return value;
+}
+
+/**
+ * The folder with the scripts behind a hooks folder. Husky points Git at generated wrappers in `<folder>/_`, which run
+ * the project's own scripts one level up, so that level decides what runs.
+ */
+export function hookScriptsFolder(hooks: string, top: string): string {
+  const parent = path.dirname(hooks);
+  return path.basename(hooks) === "_" && parent !== top && isInside(top, parent) ? parent : hooks;
+}
+
+/** The same without the cache, for a caller that is about to run Git with the answer. */
+export function readGitExecution(directory: string): GitExecution {
+  // Git before 2.31 does not know --path-format, repeats it as a line of output and answers relative to the directory.
+  const location = askGit(directory, ["rev-parse", "--path-format=absolute", "--git-path", "hooks"])?.trimEnd().split("\n").at(-1);
+  if (location === undefined) return { includes: [] };
+  const top = askGit(directory, ["rev-parse", "--show-toplevel"])?.trimEnd() || directory;
+  const hooks: GitHooksFolder | undefined = location ? { path: path.resolve(directory, location), top } : undefined;
+  let sharedHooksPath: string | undefined;
+  const includes: string[] = [];
+  // Three fields per entry: scope, origin ("file:<path>") and "key\nvalue".
+  const fields = (askGit(directory, ["config", "--null", "--show-scope", "--show-origin", "--list"]) ?? "").split("\0");
+  for (let index = 0; index + 2 < fields.length; index += 3) {
+    const [scope, origin, entry] = fields.slice(index, index + 3) as [string, string, string];
+    const split = entry.indexOf("\n");
+    const key = split < 0 ? entry : entry.slice(0, split);
+    const setting = split < 0 ? "" : entry.slice(split + 1);
+    // The last entry wins, as in Git.
+    if (key === "core.hookspath") {
+      if (hooks) hooks.scope = scope;
+      if (scope !== "local" && scope !== "worktree") {
+        sharedHooksPath = setting && !path.isAbsolute(expandHome(setting)) ? setting : undefined;
+      }
+    }
+    if (setting && (key === "include.path" || /^includeif\..*\.path$/s.test(key))) {
+      // Relative to the file that includes it.
+      const from = origin.startsWith("file:") ? path.dirname(path.resolve(top, origin.slice(5))) : top;
+      includes.push(path.resolve(from, expandHome(setting)));
+    }
+  }
+  return { ...(hooks ? { hooks } : {}), ...(sharedHooksPath ? { sharedHooksPath } : {}), includes };
+}
+
+/**
+ * Places inside `workspace` that Git takes hooks or configuration from, besides its own metadata folders: for a runtime
+ * whose sandbox protects .git itself but does not read `core.hooksPath` or includes.
+ */
+export function gitExecutionPaths(workspace: string): string[] {
+  const root = realOf(workspace);
+  const { hooks, includes } = gitExecution(root);
+  const paths = [...(hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []), ...includes.filter(exists)].map(realOf);
+  return [...new Set(paths)].filter((file) => file !== root && isInside(root, file) &&
+    !path.relative(root, file).split(path.sep).includes(".git"));
+}
+
+const exists = (target: string) => {
+  try { lstatSync(target); return true; } catch { return false; }
+};
+
+/**
+ * Whether Git takes `folder` for a repository: a .git folder, a bare or separate repository, a submodule's or a linked
+ * worktree's admin folder. `adding` is an entry the caller is about to create in it.
+ */
+function isRepositoryFolder(folder: string, adding: string | undefined): boolean {
+  const has = (name: string) => name === adding || exists(path.join(folder, name));
+  return has("HEAD") && (has("commondir") || has("objects") && has("refs"));
+}
+
+/** The real path, or the path itself when it does not exist. */
+export const realOf = (target: string) => {
+  try { return realpathSync.native(target); } catch { return target; }
+};
+
+/**
+ * Throw when writing `target` could change what Git runs on the host. Both paths are absolute and `target` lies in
+ * `workspace`; the caller passes the path as named and again as resolved through links.
+ */
+export function assertNotGitExecution(workspace: string, target: string): void {
+  const parts = path.relative(workspace, target).split(path.sep).filter(Boolean);
+  // Case-insensitive filesystems open .git under any spelling. Git itself refuses all of them in a tree.
+  if (parts.some((part) => part.toLowerCase() === ".git")) throw new Error(`Sandbox: Git metadata is protected: ${target}`);
+  const repositories = [workspace];
+  let folder = workspace;
+  for (let index = 0; index <= parts.length; index++) {
+    if (isRepositoryFolder(folder, parts[index])) throw new Error(`Sandbox: Git metadata is protected: ${target}`);
+    if (index > 0 && index < parts.length && exists(path.join(folder, ".git"))) repositories.push(folder);
+    if (index < parts.length) folder = path.join(folder, parts[index]!);
+  }
+  for (const repository of repositories) {
+    const { hooks, includes } = gitExecution(repository);
+    const scripts = hooks && hookScriptsFolder(hooks.path, hooks.top);
+    if (scripts && (isInside(scripts, target) || isInside(realOf(scripts), target))) {
+      throw new Error(`Sandbox: Git runs the hooks in this folder outside the sandbox, so only the user can change them: ${target}`);
+    }
+    if (includes.some((file) => file === target || realOf(file) === target)) {
+      throw new Error(`Sandbox: this file is part of the repository's Git configuration, so only the user can change it: ${target}`);
+    }
+  }
+}

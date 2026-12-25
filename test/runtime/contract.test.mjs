@@ -128,6 +128,9 @@ test("Codex scoped grants reject root, deny paths, stale turns, broad entries an
     assert.deepEqual((await request(fs)).permissions, {});
   }
   assert.deepEqual((await request(safe, false)).permissions, {});
+  const guarded = codexRequest({ ...turn, canEdit: async (file, access = "write") => access === "read" || !file.includes("/.git") },
+    "item/permissions/requestApproval", { permissions: { fileSystem: { read: ["/project/.git"], write: ["/project/.git/hooks"] } } }, true, new Map());
+  assert.deepEqual((await guarded).permissions, {}, "Git metadata may be read, never granted for writing");
   turn.policy = "read-only";
   assert.deepEqual((await request(safe)).permissions, {});
   assert.equal(seen.length, 1);

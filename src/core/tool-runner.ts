@@ -586,8 +586,8 @@ function validateSandbox(
       validate(resolveInside(workspace, target), tool === "memoryWrite");
     }
     if (typeof args.cwd === "string") {
-      // A shell working directory must stay inside the writable workspace.
-      sandbox.validateWritePath(resolveInside(workspace, args.cwd));
+      // A shell working directory must stay inside the writable workspace. The shell protects Git metadata itself.
+      sandbox.validateWorkspacePath(resolveInside(workspace, args.cwd));
     }
     if (tool === "applyPatch" && typeof args.patch === "string") {
       // Include Move to destinations: a move is still a write to the target.

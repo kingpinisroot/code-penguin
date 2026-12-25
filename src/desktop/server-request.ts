@@ -23,7 +23,7 @@ import { activeWorktreePath } from "./worktrees.js";
 export type RequestScope = ReturnType<typeof createRequestScope>;
 
 export function createRequestScope(desktop: DesktopWindow, { inventoryFor }: Pick<DesktopIntegrations, "inventoryFor">) {
-  const { settings, workspace, penguinHome, pluginRegistry, runs, trustForced, prefsAt, trustState, trustFor, isScratch, firstMessageSent,
+  const { settings, workspace, penguinHome, pluginRegistry, runs, trustForced, prefsAt, trustState, trustFor, settingsTrust, isScratch, firstMessageSent,
     baseConfig, chatConfig, projectState } = desktop;
   const { prefs, projects, selectedProjectId } = projectState();
   const projectById = (id: string) => projects.find((item) => item.id === id);
@@ -95,10 +95,11 @@ export function createRequestScope(desktop: DesktopWindow, { inventoryFor }: Pic
    * change in this project (the repository settings ignored while untrusted).
    */
   const trustView = async (target: string) => {
-    const [state, folders] = await Promise.all([
+    const [state, folders, { review }] = await Promise.all([
       trustState(target).catch(() => ({ workspace: target, trusted: trustForced(), source: trustForced() ? "environment" as const : null,
         folder: null, environment: trustForced(), canRevoke: false })),
       readTrustedProjects(penguinHome),
+      settingsTrust(target),
     ]);
     let present = false;
     let requiresTrust: string[] = [];
@@ -116,6 +117,8 @@ export function createRequestScope(desktop: DesktopWindow, { inventoryFor }: Pic
       trustedFolders: folders.map((folder) => ({ ...folder,
         projectIds: realProjects.filter((item) => item.path === folder.path).map((item) => item.id) })),
       projectSettings: { present, requiresTrust },
+      /** Changed project settings that wait for the user's review; they do not apply until then. */
+      review: review ?? null,
       /** What trust enables for a workspace (src/config/index.ts filterUntrustedProjectConfig). */
       unlocks: ["hooks", "mcpServers", "permissions", "sandbox", "model", "profiles", "telemetry", "projectSkills"],
     };
@@ -134,6 +137,7 @@ export function createRequestScope(desktop: DesktopWindow, { inventoryFor }: Pic
     const effectiveMode = sandbox.getMode();
     const activeRun = session ? runs.bySession(session.id) : undefined;
     const trust = await trustState(runWorkspace).catch(() => undefined);
+    const { review } = await settingsTrust(runWorkspace);
     return {
       sessionId: session?.id ?? null, projectId: projectId || null, workspace: runWorkspace,
       preset, presetSource: saved ? "session" : "default", defaultPreset,
@@ -156,7 +160,7 @@ export function createRequestScope(desktop: DesktopWindow, { inventoryFor }: Pic
         return { id, policy: next.policy, approval: next.approval ?? "default", shell: next.shell, isFullAccess: next.isFullAccess,
           requiresConfirmation: requiresFullAccessConfirmation(next, access) };
       }),
-      trust: trust ? { trusted: trust.trusted, source: trust.source } : null,
+      trust: trust ? { trusted: trust.trusted, source: trust.source, ...(review ? { review: true } : {}) } : null,
       activeRunId: activeRun?.id ?? null,
       /** A conversation with an active run cannot change its preset (409 session_busy); new settings apply from its next run. */
       canChange: !activeRun,
@@ -189,7 +193,10 @@ export function createRequestScope(desktop: DesktopWindow, { inventoryFor }: Pic
     }
     return { skills, detail: (id: string) => definitions.get(id), workspace: runWorkspace, inventory };
   };
-  const configOptions = async () => ({ workspace: activeWorkspace, penguinHome, profile: settings.profile, trustProject: await trustFor(activeWorkspace) });
+  const configOptions = async () => {
+    const { trusted: trustProject, held: heldProjectSettings } = await settingsTrust(activeWorkspace);
+    return { workspace: activeWorkspace, penguinHome, profile: settings.profile, trustProject, heldProjectSettings };
+  };
   /** The harness configuration, after checking that a desktop MCP server may use this name. */
   const mcpNameConfig = async (name: string) => {
     if (name.toLowerCase() === ORCHESTRATOR_MCP_NAME) {
