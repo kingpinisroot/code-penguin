@@ -561,8 +561,8 @@ export async function gitCommitPreview(scope: GitWriteScope, input: { paths?: un
   }
   const files = new Map<string, { path: string; status: string; additions: number; deletions: number }>();
   const read = async (args: string[]) => {
-    const names = await git(repo.root, ["diff", ...args, "--name-status", "-z", "--no-renames", "--no-ext-diff", "--relative"], 30_000, signal);
-    const counts = await git(repo.root, ["diff", ...args, "--numstat", "-z", "--no-renames", "--no-ext-diff", "--relative"], 30_000, signal);
+    const names = await git(repo.root, ["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--relative", ...args], 30_000, signal);
+    const counts = await git(repo.root, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--relative", ...args], 30_000, signal);
     if (names.code !== 0 || counts.code !== 0) throw failure(500, "git_failed", "Git could not read the changes.", names.code ? names : counts);
     const parts = names.stdout.split("\0");
     for (let index = 0; index + 1 < parts.length; index += 2) {

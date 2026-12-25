@@ -240,6 +240,17 @@ test("a project hook outside the visible checkout requires host approval", async
   assert.match(results.external, /declined/);
 });
 
+test("commit previews show changes to a tracked file named in paths", async (t) => {
+  const { project, model, run } = await setup(t);
+  await writeFile(join(project, "a.txt"), "changed\n");
+  model.script.push(commitStep("tracked", { message: "edit a", paths: ["a.txt"] }), { content: "Done." });
+  const { cards, results } = await run({ prompt: "Commit", permissionPreset: "custom" });
+  assert.deepEqual(cards[0].args.files, [{ path: "a.txt", status: "M" }]);
+  assert.deepEqual(cards[0].args.stat, { files: 1, additions: 1, deletions: 1 });
+  assert.match(results.tracked, /edit a/);
+  assert.equal(git(project, "show", "HEAD:a.txt"), "changed");
+});
+
 test("an absolute hook symlink that would break in the sandbox asks before committing", async (t) => {
   const { project, model, run } = await setup(t, { prepare: async ({ project }) => {
     await hook(join(project, "tools"), "pre-commit");
