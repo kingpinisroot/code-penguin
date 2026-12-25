@@ -83,6 +83,9 @@ export interface SessionRouteContext {
   chatConfig(runWorkspace: string, runPrefs: DesktopPreferences): Promise<PenguinConfig>;
   workbenchContext(projectParam: string | null): Promise<{ scope: WorkbenchScope }>;
   trustFor(workspace: string): Promise<boolean>;
+  settingsTrusted(workspace: string): Promise<boolean>;
+  /** Refuses while changed project settings wait for a review (409 trust_review_required). */
+  assertReviewed(workspace: string): Promise<void>;
   /** CLI flags of a native run in this workspace. */
   runFlags(target: string): Promise<string[]>;
   /** Runs one Git write after the previous one of the same repository folder. */
@@ -126,7 +129,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
   ctx: SessionRouteContext): Promise<boolean> {
   const { settings, workspace, penguinHome, scope, projects, selectedProjectId, pluginRegistry, runs, sidechats, secretVault,
     subagentTranscripts, turnCheckpoints, sessionGuard, sessionById, claimSession, projectById, requireProject, chatContext, chatConfig,
-    workbenchContext, trustFor, runFlags, serialGitWrite, worktreeView, chatFolderChanged, sessionPayload, permissionView,
+    workbenchContext, trustFor, settingsTrusted, assertReviewed, runFlags, serialGitWrite, worktreeView, chatFolderChanged, sessionPayload, permissionView,
     forkConversation, inventoryFor, runtimeMcp } = ctx;
   const { pathname, searchParams } = url;
   if (request.method === "GET" && pathname === "/api/sessions") {
@@ -490,6 +493,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       }
       const { runPrefs, runWorkspace, project } = chatContext(undefined, session);
       if (runWorkspace !== session.workspace) throw new RequestError(400, "Restore the original workspace before switching.");
+      await assertReviewed(runWorkspace);
       const config = await chatConfig(runWorkspace, runPrefs);
       const preset = input.permissionPreset ?? chatSettings(session.events).permissionPreset ?? activePermissionPreset(runPrefs, config);
       const segmentSettings: ChatSettings = {};
@@ -518,7 +522,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
         : { shared: [], secrets: [] };
       const handoff = buildHandoff(session.events, mcp.secrets);
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)]);
-      const opened = await openHandoff(runtime, session.id, runWorkspace, await trustFor(runWorkspace), handoff, plan.runtimeSelection,
+      const opened = await openHandoff(runtime, session.id, runWorkspace, await settingsTrusted(runWorkspace), handoff, plan.runtimeSelection,
         mcp.shared, mcp.secrets, signal);
       signal.throwIfAborted();
       await appendRuntimeSegment(session, { runtime: runtime.id, label: runtime.label, threadId: opened.threadId },

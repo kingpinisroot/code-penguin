@@ -32,7 +32,7 @@ export const worktreeView = (worktree: SessionWorktree, runWorkspace: string) =>
 });
 
 export function createConversations(desktop: DesktopWindow, { chatContext }: Pick<RequestScope, "chatContext">) {
-  const { settings, penguinHome, pluginRegistry, subagentTranscripts, chatConfig, trustFor } = desktop;
+  const { settings, penguinHome, pluginRegistry, subagentTranscripts, chatConfig, settingsTrusted, assertReviewed } = desktop;
   const sessionPayload = (session: Session) => {
     const { filePath: _filePath, ...data } = session;
     const source = data.events.filter((event) => !(event.type === "meta" && event.id === session.id));
@@ -88,7 +88,8 @@ export function createConversations(desktop: DesktopWindow, { chatContext }: Pic
     const chat = desktopChatSettings(source.events, runPrefs);
     const runtime = runtimeFor(runtimeLink(source.events)?.runtime ?? defaultRuntime.id);
     if (!requested && runtime && runtime.id !== defaultRuntime.id) {
-      return { external: externalReviewer(runtime, runWorkspace, await trustFor(runWorkspace),
+      await assertReviewed(runWorkspace);
+      return { external: externalReviewer(runtime, runWorkspace, await settingsTrusted(runWorkspace),
         // Fast mode and Ultracode belong to the chat's messages; a review uses its model and effort only.
         chat.runtimeSelection ? { model: chat.runtimeSelection.model, effort: chat.runtimeSelection.effort } : undefined) };
     }

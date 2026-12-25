@@ -189,7 +189,7 @@ function createDelegation(run: ActiveRun, { nativeSecurity, proxyStdioMcp }: Run
   return createRunOrchestrator({
     parent: { runtime: runtime.id, ...parentModel,
       effort: runtime.id === defaultRuntime.id ? runReasoning?.effective : runtimeSelection?.effort },
-    policy, workspace: runWorkspace, trusted, signal: run.signal, sessionId: () => slot.sessionId,
+    policy, workspace: runWorkspace, trusted, assertReviewed: () => ctx.assertReviewed(runWorkspace), signal: run.signal, sessionId: () => slot.sessionId,
     transcripts: subagentTranscripts, canEdit, interact, approve,
     nativeProviders: async () => groupNativeProviders(providerModels(config, runPrefs), runPrefs.providers ?? []),
     nativeTarget: (provider, model) => {

@@ -95,7 +95,7 @@ Code Penguin applies permission policy and sandboxing at the harness/runtime bou
 - Built-in file tools validate workspace paths and reject traversal and symlink escapes. Writes use atomic replacement; patch operations validate and roll back on mismatches.
 - Shell commands, MCP calls, hooks, and agent tools pass through permission and approval handling. A best-effort dangerous-command denylist is a heuristic, not an operating-system security boundary.
 - On Linux, Bubblewrap provides the protected shell modes. Host execution and broader access are separate choices.
-- Project settings are untrusted by default. Hooks, MCP servers, provider routing, and policy settings from a project require explicit project trust.
+- Project settings are untrusted by default. Hooks, MCP servers, provider routing, and policy settings from a project require explicit project trust. In the desktop app, a trusted project whose settings changed waits for your review before an agent starts.
 - External runtimes retain their own tool rules. Code Penguin maps its permission presets to each adapter. Under Read Only and Workspace Write, Claude Code, OpenCode and Antigravity run shell commands in Penguin’s sandbox instead of their own shell. Codex runs under Penguin’s Codex permission profiles, which hide the rest of the disk too. **Full Access** requires explicit confirmation.
 - Secrets you enter for an agent through its private form stay in memory for that chat. Agents get only their names: Penguin’s shell sets a value for one command and removes the exact value from tool output.
 - The embedded browser runs in a separate Electron session with a restricted bridge and network policy.

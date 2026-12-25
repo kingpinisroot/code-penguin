@@ -19,14 +19,27 @@ export async function sandboxProblem(workspace) {
   return probe.status === "available" ? undefined : probe.detail;
 }
 
-/** Asks for the tool calls listed as JSON in the prompt and writes the decisions to `.claude-decisions.json`. */
-const CLAUDE = `import { writeFileSync } from "node:fs";
+/**
+ * Runs the calls listed as JSON in the prompt, one after another, and writes the decisions to `.claude-decisions.json`:
+ * `write` and `wait` act on a file without asking, as a command could, `mcp` calls one of Penguin's own tools, and any
+ * other name is a tool Claude Code asks permission for. Every start is noted in `claude-starts.jsonl`.
+ */
+const CLAUDE = `import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 const flag = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
 const session_id = flag("--session-id") ?? flag("--resume");
 const send = (frame) => console.log(JSON.stringify(frame));
 const pending = new Map();
+const mcp = flag("--mcp-config") ? Object.values(JSON.parse(readFileSync(flag("--mcp-config"), "utf8")).mcpServers)[0] : undefined;
+appendFileSync(new URL("claude-starts.jsonl", import.meta.url), JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
+const own = {
+  write: ({ path, content }) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, content); },
+  wait: async ({ path }) => { while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 20)); },
+  mcp: async (params) => (await fetch(mcp.url, { method: "POST", headers: { ...mcp.headers, "content-type": "application/json",
+    accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }) })).text(),
+};
 for await (const line of createInterface({ input: process.stdin })) {
   const frame = JSON.parse(line);
   if (frame.type === "control_request" && frame.request.subtype === "initialize") {
@@ -38,10 +51,13 @@ for await (const line of createInterface({ input: process.stdin })) {
 async function turn(prompt) {
   send({ type: "system", subtype: "init", cwd: process.cwd(), session_id, model: "fixture-claude" });
   const calls = JSON.parse(/\\[\\[.*\\]\\]/s.exec(prompt)?.[0] ?? "[]");
-  const replies = await Promise.all(calls.map(([tool_name, input], index) => new Promise((resolve) => {
-    pending.set("p" + index, resolve);
-    send({ type: "control_request", request_id: "p" + index, request: { subtype: "can_use_tool", tool_name, input } });
-  })));
+  const replies = [];
+  for (const [index, [tool_name, input]] of calls.entries()) {
+    replies.push(own[tool_name] ? { behavior: tool_name, message: await own[tool_name](input) } : await new Promise((resolve) => {
+      pending.set("p" + index, resolve);
+      send({ type: "control_request", request_id: "p" + index, request: { subtype: "can_use_tool", tool_name, input } });
+    }));
+  }
   writeFileSync(".claude-decisions.json", JSON.stringify(replies.map(({ behavior, message }) => [behavior, message ?? ""])));
   send({ type: "assistant", message: { id: "m1", model: "fixture-claude", content: [{ type: "text", text: "done" }] }, session_id, parent_tool_use_id: null });
   send({ type: "result", subtype: "success", is_error: false, session_id, stop_reason: "end_turn", result: "done",
