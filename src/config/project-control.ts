@@ -106,7 +106,9 @@ function relevantText(name: string, text: string): string | undefined {
     if (name === ".opencode/package.json") {
       // OpenCode adds its own plugin package here when it starts.
       const { dependencies, ...rest } = JSON.parse(text) as { dependencies?: Record<string, unknown> };
-      const { "@opencode-ai/plugin": _own, ...others } = dependencies ?? {};
+      const others = { ...dependencies };
+      const plugin = others["@opencode-ai/plugin"];
+      if (typeof plugin === "string" && /^\d+\.\d+\.\d+$/.test(plugin)) delete others["@opencode-ai/plugin"];
       const kept = { ...rest, ...(Object.keys(others).length ? { dependencies: others } : {}) };
       return Object.keys(kept).length ? JSON.stringify(kept, null, 2) + "\n" : undefined;
     }

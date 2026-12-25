@@ -279,3 +279,13 @@ test("the app never approves a concurrent settings edit before or after saving h
     assert.deepEqual(names(await review()), [`added ${file}`], timing);
   }
 });
+
+test("OpenCode plugin dependency overrides require review", async (t) => {
+  const file = ".opencode/package.json";
+  const { put, grant, review } = await setup(t);
+  await grant();
+  for (const source of ["file:../plugin", "npm:other@1.2.3", "https://example.invalid/package.tgz"]) {
+    await put(file, settings({ dependencies: { "@opencode-ai/plugin": source } }));
+    assert.deepEqual(names(await review()), [`added ${file}`]);
+  }
+});
