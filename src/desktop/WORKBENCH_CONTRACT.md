@@ -561,7 +561,7 @@ Penguin's own agent gets `git_commit { message, paths?, outsideSandbox? }`, `git
   - Commands that read or stage (`git diff`, `git add`) run no project hooks at all. Git would otherwise run `post-index-change` before the user has seen a card.
   - `git_commit` stages on the host and commits inside the run's sandbox, with the same rights as the agent's shell. The user's Git name, email and time zone are passed in. `git reflog write` (Git 2.51) adds the reflog entry afterwards; with an older Git the commit has none.
   - A rejected commit returns `hook_failed` with the hook's output. With `outsideSandbox: true` the agent asks to run the hooks on the host. This asks every time (`always: true`), also with an allow rule or a preset that does not prompt; a deny rule refuses it.
-  - The first card already asks for the host when the sandbox is unavailable or cannot show the repository: a project inside a repository's subfolder, or a submodule.
+  - The first card already asks for the host when the sandbox is unavailable or cannot show the hooks or repository, for example in a project inside a repository's subfolder, or a submodule.
   - `git_push` needs the user's sign-in, so an approved push runs the project's push hooks on the host. The card names them.
   - Hooks that change while a card is open return `preview_changed`.
   - Hooks from the user's own folder outside the project (a global `core.hooksPath`) run on the host as always, even if they call project files themselves.

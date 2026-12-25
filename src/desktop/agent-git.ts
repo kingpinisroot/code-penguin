@@ -66,6 +66,7 @@ interface HookPlan {
   card?: { names: string[]; folder: string; place: "sandbox" | "host" };
   /** The project's hooks folder, for a write the user approved with these hooks. */
   folder?: string;
+  sandboxFolder?: string;
 }
 
 /** The common Git folder of a linked worktree, otherwise the Git folder itself. */
@@ -83,10 +84,19 @@ async function planHooks(scope: GitWriteScope, events: readonly string[], sandbo
   if (!hooks) return { quiet: undefined };
   // The sandbox shows the project only, so the project must be the repository's top folder, with its Git folder inside
   // it or (linked worktree) in the repository it names.
-  const visible = repo.toplevel === repo.root && (isInside(repo.root, repo.gitDir) ||
-    commonDir !== repo.gitDir && path.dirname(repo.gitDir) === path.join(commonDir, "worktrees"));
+  const linked = commonDir !== repo.gitDir && path.dirname(repo.gitDir) === path.join(commonDir, "worktrees");
+  const folder = realOf(hooks.folder);
+  // mountLinkedGit exposes the shared hooks at their host path. Everything in the checkout moves to /workspace.
+  const sandboxFolder = isInside(repo.root, folder) ? path.join("/workspace", path.relative(repo.root, folder))
+    : linked && folder === path.join(commonDir, "hooks") ? folder : undefined;
+  const visible = repo.toplevel === repo.root && (isInside(repo.root, repo.gitDir) || linked) && sandboxFolder &&
+    hooks.names.every((name) => {
+      const file = path.join(folder, name);
+      // An absolute symlink can break when the checkout moves to /workspace.
+      return realOf(file) === file && !scope.isDenied(file);
+    });
   const place = visible && sandbox?.canWrite() && sandbox.enforcement().status === "full" ? "sandbox" : "host";
-  return { quiet: undefined, folder: hooks.folder, card: { names: hooks.names, folder: shownFolder(hooks.folder, repo.toplevel), place } };
+  return { quiet: undefined, folder: hooks.folder, sandboxFolder, card: { names: hooks.names, folder: shownFolder(hooks.folder, repo.toplevel), place } };
 }
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -94,14 +104,15 @@ const NOTHING_COMMITTED = "Nothing was committed.";
 const ASK_HOST = "If a hook needs more than the sandbox allows, call git_commit again with outsideSandbox: true. The user is asked first.";
 
 /** Commits inside the run's sandbox, the way a `git commit` in the agent's shell does, with the user's time zone. */
-function sandboxCommit(sandbox: SandboxManager, workspace: string): CommitRunner {
+function sandboxCommit(sandbox: SandboxManager, workspace: string, hooksFolder: string): CommitRunner {
   return async (repo, args, signal) => {
     const head = async () => (await runGitWrite(repo.root, ["rev-parse", "--verify", "--quiet", "HEAD"], 15_000, signal)).stdout.trim();
     const before = await head();
     const settings = { TZ: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC", LC_ALL: "C.UTF-8", GIT_EDITOR: "true", GIT_PAGER: "cat",
       GIT_TERMINAL_PROMPT: "0" };
     // Automatic maintenance would be cut off when the sandbox ends.
-    const command = ["exec", "env", ...Object.entries(settings).map(([key, value]) => `${key}=${value}`), "git", "-c", "maintenance.auto=false", ...args]
+    const command = ["exec", "env", ...Object.entries(settings).map(([key, value]) => `${key}=${value}`), "git", "-c", "maintenance.auto=false",
+      "-c", `core.hooksPath=${hooksFolder}`, ...args]
       .map(quote).join(" ").replace(/^'exec'/, "exec");
     const result = await bash({ command, timeoutMs: GIT_WRITE_LIMITS.localMs }, { workspace, sandbox, signal }).catch((error: unknown) => {
       throw new WorkbenchError(409, "git_failed", `The sandbox could not start, so this project's hooks did not run. ${NOTHING_COMMITTED} ${ASK_HOST}`,
@@ -172,7 +183,7 @@ export function createAgentGit({ ctx, plan, slot }: ActiveRun): AgentGit | undef
       if (paths !== undefined) await gitStage(scope, { paths }, signal);
       if (!card) return gitCommit(scope, { message }, signal);
       if (host) return withHooksFolder(hooks.folder, () => gitCommit(scope, { message }, signal));
-      return gitCommit(scope, { message }, signal, sandboxCommit(parent!.sandboxManager, parent!.workspace)).catch((error: unknown) => {
+      return gitCommit(scope, { message }, signal, sandboxCommit(parent!.sandboxManager, parent!.workspace, hooks.sandboxFolder!)).catch((error: unknown) => {
         if (!(error instanceof WorkbenchError) || error.code !== "hook_failed") throw error;
         throw new WorkbenchError(409, "hook_failed", `The commit was rejected. This project's hooks ran in the sandbox, without the user's home ` +
           `folder. Git's output is below. Fix what the hook reports. ${ASK_HOST}`, error.details as Record<string, unknown> | undefined);

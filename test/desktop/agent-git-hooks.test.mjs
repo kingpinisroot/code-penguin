@@ -118,6 +118,7 @@ test("the user's own global hooks run as always; the project's folder and Full A
   if (!await sandboxProblem(project)) {
     model.script.push(commitStep("c2", { message: "feat: add c", paths: ["c.txt"] }), { content: "Done." });
     assert.match((await run({ prompt: "Commit", ...WRITE })).results.c2, /feat: add c|outsideSandbox/);
+    assert.equal(await readFile(join(project, ".hook-commit-msg"), "utf8"), "/workspace\n");
     assert.equal(await exists(join(root, "escaped-commit-msg")), false, "never on the host without asking");
   }
 
@@ -209,4 +210,45 @@ test("a push names the project's push hooks on its card and runs only those the 
   assert.match(pushed.results.p3, /"pushed":true/);
   assert.equal(await exists(join(root, "escaped-pre-push")), true);
   assert.equal(git(join(root, "remote.git"), "log", "-1", "--format=%s", "main"), "first");
+});
+
+test("a relative global hooksPath inside the checkout runs in the sandbox", async (t) => {
+  const { project, model, run } = await setup(t, { userConfig: "[core]\n\thooksPath = .githooks\n",
+    prepare: ({ project }) => hook(join(project, ".githooks"), "pre-commit") });
+  if (!await needsSandbox(t, project)) return;
+  await writeFile(join(project, "b.txt"), "two\n");
+  model.script.push(commitStep("global", { message: "add b", paths: ["b.txt"] }), { content: "Done." });
+  const { cards, results } = await run({ prompt: "Commit", ...WRITE });
+  assert.match(results.global, /add b/);
+  assert.deepEqual(cards, []);
+  assert.equal(await readFile(join(project, ".hook-pre-commit"), "utf8"), "/workspace\n");
+});
+
+test("a project hook outside the visible checkout requires host approval", async (t) => {
+  const { root, project, model, run } = await setup(t, { open: "side", prepare: async ({ project, root, home }) => {
+    git(project, "worktree", "add", "-q", "-b", "side", join(root, "side"));
+    const scripts = join(project, ".git", "worktrees", "other", "scripts");
+    await hook(scripts, "pre-commit");
+    git(home, "config", "--global", "core.hooksPath", scripts);
+  } });
+  if (!await needsSandbox(t, project)) return;
+  await writeFile(join(root, "side", "b.txt"), "two\n");
+  model.script.push(commitStep("external", { message: "add b", paths: ["b.txt"] }), { content: "Done." });
+  const { cards, results } = await run({ prompt: "Commit", ...WRITE }, () => false);
+  assert.equal(cards[0].args.hooks.place, "host");
+  assert.equal(cards[0].canRemember, false);
+  assert.match(results.external, /declined/);
+});
+
+test("an absolute hook symlink that would break in the sandbox asks before committing", async (t) => {
+  const { project, model, run } = await setup(t, { prepare: async ({ project }) => {
+    await hook(join(project, "tools"), "pre-commit");
+    await symlink(join(project, "tools", "pre-commit"), join(project, ".git", "hooks", "pre-commit"));
+  } });
+  if (!await needsSandbox(t, project)) return;
+  await writeFile(join(project, "b.txt"), "two\n");
+  model.script.push(commitStep("link", { message: "add b", paths: ["b.txt"] }), { content: "Done." });
+  const { cards, results } = await run({ prompt: "Commit", ...WRITE }, () => false);
+  assert.equal(cards[0].args.hooks.place, "host");
+  assert.match(results.link, /declined/);
 });
