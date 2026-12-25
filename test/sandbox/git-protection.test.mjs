@@ -332,3 +332,16 @@ test("nested repositories and submodules protect included config and its hooks i
     }
   }
 });
+
+test("relative global hooks stay protected in bare and separate Git directories", async (t) => {
+  const context = await setup(t);
+  const { workspace, home } = context;
+  await writeFile(join(home, ".gitconfig"), "[core]\n\thooksPath = .githooks\n");
+  host(workspace, "init", "--bare", "-q", "bare.git");
+  host(workspace, "init", "--separate-git-dir", join(workspace, "app-git"), "-q", "app");
+  for (const dir of ["bare.git", "app-git", "app"]) {
+    await mkdir(join(workspace, dir, ".githooks"), { recursive: true });
+    const result = await run(context, `echo marker > ${dir}/.githooks/pre-commit`);
+    assert.notEqual(result.exitCode, 0, dir);
+  }
+});

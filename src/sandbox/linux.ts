@@ -571,7 +571,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>, fol
     const includes = executions.flatMap((entry) => entry.includes);
     const { sharedHooksPath } = gitExecution(workspace);
     const more = [...executions.flatMap(({ hooks }) => hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
-      ...(sharedHooksPath ? folders.flatMap(({ top }) => top ? [hookScriptsFolder(path.resolve(top, sharedHooksPath), top)] : []) : [])];
+      ...(sharedHooksPath ? folders.map(({ top, host }) => hookScriptsFolder(path.resolve(top ?? host, sharedHooksPath), top ?? host)) : [])];
     for (const folder of more) {
       // The project itself lies in a hooks folder: nothing in it may change. The mounts inside it stay.
       if (inside(folder, workspace)) args.push("--remount-ro", VISIBLE_WORKSPACE);
