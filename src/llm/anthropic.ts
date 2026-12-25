@@ -5,7 +5,7 @@
 // blocks inside a user message. This provider translates the normalized
 // conversation into that shape.
 
-import { anthropicCacheUsage, parseRateLimitHeaders, withRateLimits } from "./usage.js";
+import { anthropicCacheUsage, parseRateLimitHeaders, rateLimitReset, withRateLimits } from "./usage.js";
 import { attachedImages, inlineImages } from "./images.js";
 import { appendReasoning, validateMaxTokens } from "./provider.js";
 import type {
@@ -190,7 +190,7 @@ export class AnthropicProvider implements LlmProvider {
       if (!res.ok) {
         const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
         const safeBody = await readResponseText(res, this.apiKey);
-        throw new ProviderHttpError(res.status, safeBody, retryAfterMs);
+        throw new ProviderHttpError(res.status, safeBody, retryAfterMs, rateLimitReset(res.headers));
       }
 
       const rateLimits = parseRateLimitHeaders(res.headers);

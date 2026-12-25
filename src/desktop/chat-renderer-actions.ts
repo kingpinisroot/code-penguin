@@ -1,6 +1,7 @@
 import type {
   ChatRendererDeps, ChatSession, GuidanceCard, QueueControls, TimelineAction, TimelineItem, VariantItem, WritableDataset,
 } from "./chat-renderer-types.js";
+import { describeRunEnd, type RunEnd } from "../sessions/run-end.js";
 import type { ChoiceOption } from "./renderer-types.js";
 
 // What the user can do with a message: copy or quote it, branch from it, switch between its
@@ -224,8 +225,12 @@ export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anc
     return node;
   }
 
-  function recoveryNotice(status: string, message: string, error?: string) {
-    const node = turnNotice(status, message);
+  /** What a run left the user with that did not complete, and what to do about it. */
+  function recoveryNotice(end: RunEnd, runtime: string) {
+    // A runtime with its own sign-in says how to renew it.
+    const error = end.error && deps.runtimeError(runtime, end.error);
+    const { text } = describeRunEnd({ ...end, error }, { external: runtime !== "penguin", label: deps.runtimeNames[runtime] });
+    const node = turnNotice(end.state, text);
     const sessionId = state.session?.id;
     function action(label: string, callback: () => void) {
       const control = button(label, () => {
@@ -235,14 +240,17 @@ export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anc
       control.disabled = state.busy;
       node.append(control);
     }
-    if (status === "failed" && runtimeInfo()?.features.regenerate) {
+    if (end.failure?.kind === "key" || end.failure?.kind === "access") {
+      node.append(button("Models & Providers", () => deps.openSettings("models"), "quiet-button"));
+    }
+    if (end.state === "failed" && runtimeInfo()?.features.regenerate) {
       action("Retry", () => void runChat("", true));
     } else {
       action("Continue", () => runCommand("/continue"));
     }
     if (runtimeInfo()?.features.commands) action("Compact", () => runCommand("/compact"));
     if (activeRuntime() === "penguin") action("Fork", () => deps.threads.manage(sessionId, "fork"));
-    if (status !== "cancelled") node.append(copyButton(error || message, "Copy error"));
+    if (end.state !== "cancelled") node.append(copyButton(error || text, "Copy error"));
     return node;
   }
 

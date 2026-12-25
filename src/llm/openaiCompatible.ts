@@ -4,7 +4,7 @@
 // global fetch and AbortSignal.timeout only.
 
 import { randomUUID } from "node:crypto";
-import { openAiCacheUsage, openAiReasoningTokens, parseRateLimitHeaders, withRateLimits } from "./usage.js";
+import { openAiCacheUsage, openAiReasoningTokens, parseRateLimitHeaders, rateLimitReset, withRateLimits } from "./usage.js";
 import { attachedImages, inlineImages } from "./images.js";
 import { appendReasoning, validateMaxTokens } from "./provider.js";
 import type {
@@ -188,7 +188,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
       if (!res.ok) {
         const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
         const safeBody = await readResponseText(res, this.apiKey);
-        throw new ProviderHttpError(res.status, safeBody, retryAfterMs);
+        throw new ProviderHttpError(res.status, safeBody, retryAfterMs, rateLimitReset(res.headers));
       }
 
       const rateLimits = parseRateLimitHeaders(res.headers);

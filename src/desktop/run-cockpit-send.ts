@@ -1,6 +1,6 @@
 import { createRunEvents } from "./run-cockpit-events.js";
 import { createLiveTranscript } from "./run-cockpit-transcript.js";
-import { describeRunEnd, terminalRunEnd } from "../sessions/run-end.js";
+import { terminalRunEnd } from "../sessions/run-end.js";
 import type { RuntimeSelection } from "../runtime/agent.js";
 import type { ComposerAttachment, DraftState, SavedSessionDetail } from "./renderer-types.js";
 import type { RunRegistryUi } from "./run-cockpit-registry.js";
@@ -442,7 +442,7 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
       preview?.remove();
       if ((run.sent || continueSession) && !view.completed && !view.recover && !view.limit && !view.paused && !view.loopGuard &&
           !deletingRun && view.sessionId && !view.messages.querySelector(":scope > .turn-notice")) {
-        view.messages.append(deps.recoveryNotice(run.stopped ? "cancelled" : "failed", describeRunEnd(view.end!).text, view.error));
+        view.messages.append(deps.recoveryNotice(view.end!, runtime));
       }
       transcript.showPartial(partial, partialReasoning);
       state.busy = false;

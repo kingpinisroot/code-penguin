@@ -10,7 +10,7 @@ import { runAgentLoop, type CompactionInfo, type LoopResult, type ResponseMetada
 import { compactionBoundary, COMPACTION_SUMMARY_LIMIT, type CompactionBoundary } from "../sessions/threads.js";
 import { resolveTelemetry, telemetryRequested } from "../telemetry/otel.js";
 import { DEFAULT_REPO_MAP_TOKENS, MAX_REPO_MAP_TOKENS } from "../context/repomap.js";
-import { isContextLimitError } from "../llm/errors.js";
+import { isContextLimitError, providerFailure } from "../llm/errors.js";
 import type { ChatMessage } from "../llm/provider.js";
 import { readRuntimeSettings } from "../runtime/settings.js";
 import { appendResponseVariant, appendSessionEvent, chatSettings, redactSecretsInString, type Session, type SessionEvent } from "../sessions/index.js";
@@ -494,7 +494,8 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
       } catch (error) {
         const { aborted } = signal;
         const limit = isContextLimitError(error) ? { kind: "context", source: "provider", continuable: false } as const : undefined;
-        await saveEnd(terminalRunEnd({ state: aborted ? "cancelled" : "failed", limit, error: error instanceof Error ? error.message : String(error) }),
+        await saveEnd(terminalRunEnd({ state: aborted ? "cancelled" : "failed", limit, error: error instanceof Error ? error.message : String(error) },
+          providerFailure(error)),
           { stopReason: aborted ? "aborted" : "error" }).catch(() => undefined);
         throw error;
       }

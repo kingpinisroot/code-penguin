@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,7 +14,9 @@ import { runRuntimeChat } from "../../src/desktop/runtime-chat.ts";
 import { defineRuntime } from "../../src/runtime/agent.ts";
 import { listSessions, loadSession } from "../../src/sessions/index.ts";
 
-/** A model that answers by the last user message: CONTEXT is refused, the first SLOW never ends, everything else gets an answer. */
+const KEY = "sk-invented0123456789abcdef";
+
+/** A model that answers by the last user message: CONTEXT and KEY are refused, the first SLOW never ends, everything else gets an answer. */
 async function setup(t) {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "penguin-run-ends-")));
   const home = path.join(root, "home");
@@ -29,6 +31,10 @@ async function setup(t) {
     if (asked.includes("CONTEXT")) {
       return response.writeHead(400, { "content-type": "application/json" })
         .end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length is 1000 tokens" } }));
+    }
+    if (asked.includes("KEY")) {
+      return response.writeHead(401, { "content-type": "application/json" })
+        .end(JSON.stringify({ error: { code: "invalid_api_key", message: `Incorrect API key provided: ${KEY}.` } }));
     }
     if (asked.includes("SLOW") && !slow.asked) {
       slow.asked = true;
@@ -61,7 +67,7 @@ function client(url) {
     call,
     async run(prompt, session) {
       const events = (await (await call("/api/run", "POST", { prompt, session })).text()).trim().split("\n").map((line) => JSON.parse(line));
-      return { finished: events.at(-1).data, session: events.find(({ type }) => type === "session").data };
+      return { finished: events.at(-1).data, error: events.find(({ type }) => type === "error")?.data, session: events.find(({ type }) => type === "session").data };
     },
     /** What the opened chat and its row in the list say. */
     async saved(id) {
@@ -116,6 +122,21 @@ test("a restart shows the end and the reason of the run before it", { timeout: 3
   assert.deepEqual(await second.saved(full.session), [{ state: "completed" }, { state: "completed" }]);
 });
 
+test("a rejected key keeps its reason over a restart, and neither the key nor the response body is kept", { timeout: 30_000 }, async (t) => {
+  const { home, project } = await setup(t);
+  const first = await desktop(t, project);
+  const { finished: { end }, error, session } = await first.run("KEY");
+  assert.deepEqual(end, { state: "failed", reason: "error", failure: { kind: "key" },
+    error: "Provider returned HTTP 401: Incorrect API key provided: [REDACTED]." });
+  assert.equal(error, "The provider rejected the API key. Check the key under Models & Providers, then retry.");
+  await first.close();
+
+  const second = await desktop(t, project);
+  assert.deepEqual(await second.saved(session), [end, { state: "failed", reason: "error" }]);
+  const file = await readFile(path.join(home, "sessions", `${session}.jsonl`), "utf8");
+  assert.doesNotMatch(file, new RegExp(`${KEY}|invalid_api_key`));
+});
+
 test("a run that was killed is interrupted, and one that another process still works on is not", { timeout: 30_000 }, async (t) => {
   const { home, project, waiting } = await setup(t);
   const other = await separateDesktop(t, home, project);
@@ -152,6 +173,8 @@ test("every external runtime leaves the same end in the chat that it reports liv
     [{ state: "cancelled", code: 0 }, { state: "cancelled" }],
     [{ state: "failed", code: 1, error: "Usage limit reached. It resets at 14:00." },
       { state: "failed", reason: "error", error: "Usage limit reached. It resets at 14:00." }],
+    [{ state: "failed", code: 1, error: 'unexpected status 401 Unauthorized: {"error":{"message":"Session expired","code":"x"}}' },
+      { state: "failed", reason: "error", error: "unexpected status 401 Unauthorized: Session expired" }],
     ...[["max-turns", "turns", true], ["truncated", "output", true], [undefined, "context", false]].map(([stopReason, kind, continuable]) => {
       const limit = { kind, source: "provider", continuable };
       return [{ state: "failed", code: 1, stopReason, limit }, { state: "failed", reason: kind, limit }];

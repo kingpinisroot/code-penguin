@@ -83,8 +83,21 @@ and its text. Terminal, server and window use it, for native and external runs.
 | `completed` | Final answer | – |
 | `paused` | Safe pause, with `turns` | – |
 | `cancelled` | The user stopped it | – |
-| `failed` | `reason`: `turns`, `output`, `context`, `loop-guard` or `error`. The first three carry their `limit`; `error` is redacted and at most 500 characters long | Error mark |
+| `failed` | `reason`: `turns`, `output`, `context`, `loop-guard` or `error`. The first three carry their `limit`. `error` holds the words of the provider or runtime, without response bodies, redacted and at most 500 characters long | Error mark |
 | `interrupted` | The run started, recorded no end, and no living process holds the chat's run lease. Found when a chat is read, never saved | Error mark |
+
+When a request to the model provider ended a native run, `failure` names the
+cause. The card and the stream's `error` event say it in one sentence, any other
+error keeps its own words. External runtimes have no `failure`: their messages
+stay, with the sign-in command where one fits.
+
+| `failure.kind` | From | Card |
+| --- | --- | --- |
+| `key`, `access` | 401 or a refused key; 403 | Button to **Models & Providers** |
+| `credit` | 402, or a quota or balance code with another status | No credit left |
+| `rate` | 429 | Rate limit, with `retryAt` (ISO) when the provider sent a reset time |
+| `unavailable` | 408, 5xx, overload | Try again later |
+| `network` | No connection, a broken stream, a timeout | Could not be reached |
 
 What the chat file holds:
 

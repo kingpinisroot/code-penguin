@@ -56,9 +56,42 @@ test("what an external runtime reports becomes the same end, with a short error 
   assert.doesNotMatch(error, /sk-abc|\n/);
 });
 
+test("a failed provider request keeps its cause and says it in one sentence", () => {
+  const body = JSON.stringify({ error: { message: "Key sk-abcdefghijklmnopqrstuvwx is wrong", type: "x" } });
+  const end = terminalRunEnd({ state: "failed", error: `Provider returned HTTP 401: ${body}` }, { kind: "key" });
+  assert.deepEqual({ ...end, error: "" }, { state: "failed", reason: "error", failure: { kind: "key" }, error: "" });
+  assert.match(end.error, /^Provider returned HTTP 401: Key .* is wrong$/);
+  assert.doesNotMatch(end.error, /sk-abc|[{}]/);
+  assert.deepEqual(readRunEnd(JSON.parse(JSON.stringify(end))), end);
+  // A full context explains itself.
+  assert.equal(terminalRunEnd({ state: "failed", limit: context, error: "too long" }, { kind: "rate" }).failure, undefined);
+
+  const now = new Date(2026, 5, 1, 13, 0).getTime();
+  const at = (...time) => new Date(2026, 5, ...time).toISOString();
+  const text = (failure) => describeRunEnd({ state: "failed", reason: "error", failure, error: "Technical" }, undefined, now).text;
+  assert.match(text({ kind: "key" }), /^The provider rejected the API key\. Check the key under Models & Providers/);
+  assert.match(text({ kind: "access" }), /^The provider denied access\..*Models & Providers/);
+  assert.match(text({ kind: "credit" }), /no credit left/);
+  assert.match(text({ kind: "unavailable" }), /^The provider has problems right now\. Try again later\.$/);
+  assert.match(text({ kind: "network" }), /^The provider could not be reached/);
+  // In the format of the system, as everywhere in the app.
+  const shown = (date, options) => new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", ...options }).format(new Date(date));
+  assert.equal(text({ kind: "rate", retryAt: at(1, 14, 5) }), `The provider’s rate limit is reached. It resets at ${shown(at(1, 14, 5))}.`);
+  assert.equal(text({ kind: "rate", retryAt: at(3, 9, 0) }),
+    `The provider’s rate limit is reached. It resets at ${shown(at(3, 9, 0), { month: "short", day: "numeric" })}.`);
+  for (const retryAt of [undefined, at(1, 13, 0, 5), at(1, 12, 0)]) assert.match(text({ kind: "rate", retryAt }), /reached\. Wait a moment, then retry\.$/);
+
+  // Everything else says what the provider or runtime said.
+  const other = (error) => describeRunEnd({ state: "failed", reason: "error", error }).text;
+  assert.equal(other("Provider returned HTTP 404: model not found"), "Turn failed. Provider returned HTTP 404: model not found.");
+  assert.equal(other("Usage limit reached. It resets at 14:00."), "Turn failed. Usage limit reached. It resets at 14:00.");
+});
+
 test("a damaged record is not trusted", () => {
   for (const value of [undefined, null, "failed", [], {}, { state: "done" }, { state: 1 }]) assert.equal(readRunEnd(value), undefined);
-  assert.deepEqual(readRunEnd({ state: "failed", reason: "moon", limit: { kind: "moon" }, turns: "3", error: {}, extra: 1 }), { state: "failed" });
+  assert.deepEqual(readRunEnd({ state: "failed", reason: "moon", limit: { kind: "moon" }, failure: { kind: "moon" }, turns: "3", error: {}, extra: 1 }),
+    { state: "failed" });
+  assert.deepEqual(readRunEnd({ state: "failed", failure: { kind: "rate", retryAt: "soon" } }), { state: "failed", failure: { kind: "rate" } });
   assert.deepEqual(readRunEnd({ state: "failed", reason: "turns", limit: { kind: "turns", source: "application", maxTurns: "9" } }).limit.maxTurns, 0);
   // The state every version writes still counts.
   assert.deepEqual(endOf([user("chat"), { type: "meta", runtimeState: "failed", runEnd: "?" }]), { state: "failed" });

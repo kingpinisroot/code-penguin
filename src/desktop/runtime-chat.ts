@@ -3,6 +3,7 @@ import path from "node:path";
 import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, newSessionId, redactEvent, redactSecretsInString, redactStreamingReasoning,
   StreamingRedactor, type ChatSettings, type Session, type SessionEvent } from "../sessions/index.js";
 import { runEndFields, runStartFields, terminalRunEnd } from "../sessions/run-end.js";
+import { plainErrorText } from "../llm/errors.js";
 import type { MainOptions } from "../cli.js";
 import { ATTACHMENT_COPIES_DIR, copyOutsideAttachments, removeAttachmentCopies } from "../sessions/attachment-copies.js";
 import type { SourceReference } from "../sources.js";
@@ -599,7 +600,7 @@ export async function runRuntimeChat(options: {
       }
     },
   }).finally(dropUnusedCopies);
-  if (result.error) result.error = redactSecretsInString(scrub(result.error));
+  if (result.error) result.error = redactSecretsInString(scrub(plainErrorText(result.error)));
   if (result.end?.error) result.end = { ...result.end, error: scrub(result.end.error) };
   if (local) {
     // Native runs report their own result; a provider rejection ends them before one exists.

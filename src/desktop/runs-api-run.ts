@@ -9,7 +9,7 @@ import type { AgentRuntime, RuntimeTerminal, RuntimeTurn } from "../runtime/agen
 import { defaultRuntime } from "../runtime/registry.js";
 import { createRuntimeSandbox, type SandboxManager } from "../sandbox/manager.js";
 import { loadSession, redactSecretsInString, runtimeLink, type Session } from "../sessions/index.js";
-import { terminalRunEnd } from "../sessions/run-end.js";
+import { describeRunEnd, terminalRunEnd } from "../sessions/run-end.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { priceFor } from "../usage/cost.js";
@@ -289,11 +289,11 @@ function finishRun({ id, ctx, plan, slot, send, scrub }: ActiveRun, guidance: Gu
     guidance.close(terminal.state === "cancelled" ? "stopped" : terminal.state === "completed" ? "completed" : "failed");
     send("steer_closed", { id });
   }
-  if (terminal.error) send("error", scrub(terminal.error));
   // A safe pause is a clean completion that /continue resumes.
   const paused = terminal.stopReason === "paused" && terminal.state !== "cancelled";
   const stopped = terminal.state === "cancelled";
   const end = terminal.end ?? terminalRunEnd({ ...terminal, ...(terminal.error ? { error: scrub(terminal.error) } : {}) });
+  if (terminal.error) send("error", end.failure ? describeRunEnd(end).text : scrub(terminal.error));
   // `code`, `stopped` and `paused` say all there is about the other ends.
   const failure = end.state === "failed" ? { end } : {};
   send("finished", { code: terminal.code, stopped, ...(paused ? { paused: true, stopReason: "paused" } : {}), ...failure });

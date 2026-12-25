@@ -258,7 +258,7 @@ export function mountRuntimePicker(deps: RuntimePickerDeps) {
   function runtimeError(runtime: string, message: string) {
     const login = state.runtimes!.find(({ id }) => id === runtime)?.loginCommand;
     return login && /auth|sign[ -]?in|log ?in|credentials|api key|401|403/i.test(message)
-      && !message.includes(login) ? message + " Run " + login + ", then retry." : message;
+      && !message.includes(login) ? message.replace(/[^.!?]$/, "$&.") + " Run " + login + ", then retry." : message;
   }
 
   async function loadRuntimeModels() {

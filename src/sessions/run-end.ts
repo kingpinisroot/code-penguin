@@ -1,4 +1,5 @@
 import type { RunLimit, RuntimeTerminal } from "../runtime/agent.js";
+import { FAILURE_KINDS, plainErrorText, type ProviderFailure } from "../llm/errors.js";
 import type { SessionEvent } from "./index.js";
 import { redactSecretsInString } from "./redaction.js";
 
@@ -16,7 +17,9 @@ export interface RunEnd {
   limit?: RunLimit;
   /** Model turns before a pause. */
   turns?: number;
-  /** Shortened and redacted. */
+  /** What was wrong with the request to the model provider, when that ended a native run. */
+  failure?: ProviderFailure;
+  /** The error in the words of the provider or runtime: shortened, redacted and without response bodies. */
   error?: string;
 }
 
@@ -63,12 +66,12 @@ export function nativeRunEnd(result: { stopReason?: unknown; turns?: unknown; tu
 }
 
 /** The end of a run from what its runtime reported. */
-export function terminalRunEnd({ state, stopReason, limit, error }: Omit<RuntimeTerminal, "code">): RunEnd {
+export function terminalRunEnd({ state, stopReason, limit, error }: Omit<RuntimeTerminal, "code">, failure?: ProviderFailure): RunEnd {
   if (state === "cancelled") return { state };
-  const text = error && redactSecretsInString(error).replace(/[\x00-\x1f]+/g, " ").trim().slice(0, ERROR_LENGTH);
+  const text = error && redactSecretsInString(plainErrorText(error)).replace(/[\x00-\x1f]+/g, " ").trim().slice(0, ERROR_LENGTH);
   if (limit) return { state: "failed", reason: limit.kind, limit, ...(text ? { error: text } : {}) };
   if (state === "completed") return { state: stopReason === "paused" ? "paused" : "completed" };
-  return { state: "failed", reason: "error", ...(text ? { error: text } : {}) };
+  return { state: "failed", reason: "error", ...(failure ? { failure } : {}), ...(text ? { error: text } : {}) };
 }
 
 // ---- The chat file ----------------------------------------------------------------
@@ -90,14 +93,23 @@ function readLimit(value: unknown): RunLimit | undefined {
     : { kind: "turns", source: "provider", continuable: true };
 }
 
+function readFailure(value: unknown): ProviderFailure | undefined {
+  const kind = isRecord(value) && FAILURE_KINDS.find((known) => known === value.kind);
+  if (!kind) return undefined;
+  const { retryAt } = value;
+  return { kind, ...(typeof retryAt === "string" && Number.isFinite(Date.parse(retryAt)) ? { retryAt } : {}) };
+}
+
 /** A stored record, without anything this version does not know. */
 export function readRunEnd(value: unknown): RunEnd | undefined {
   if (!isRecord(value) || !STATES.includes(value.state)) return undefined;
   const limit = readLimit(value.limit);
   const turns = count(value.turns);
+  const failure = readFailure(value.failure);
   return {
     state: value.state as RunEndState, ...(REASONS.includes(value.reason) ? { reason: value.reason as RunEndReason } : {}),
-    ...(limit ? { limit } : {}), ...(turns === undefined ? {} : { turns }), ...(typeof value.error === "string" ? { error: value.error } : {}),
+    ...(limit ? { limit } : {}), ...(turns === undefined ? {} : { turns }),
+    ...(failure ? { failure } : {}), ...(typeof value.error === "string" ? { error: value.error } : {}),
   };
 }
 
@@ -152,11 +164,34 @@ export function readRunEndSummary(header: Record<string, unknown>): RunEndSummar
 
 // ---- Showing it ---------------------------------------------------------------------
 
+/** When a rate limit resets, unless that is a matter of seconds or already past. */
+function resetTime(retryAt: string | undefined, now: number): string {
+  const time = Date.parse(retryAt ?? "");
+  if (!(time - now > 60_000)) return "";
+  const today = new Date(time).toDateString() === new Date(now).toDateString();
+  return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", ...(today ? {} : { month: "short", day: "numeric" }) }).format(time);
+}
+
+function failureText({ kind, retryAt }: ProviderFailure, now: number): string {
+  switch (kind) {
+    case "key": return "The provider rejected the API key. Check the key under Models & Providers, then retry.";
+    case "access": return "The provider denied access. Check under Models & Providers whether this API key may use the model, then retry.";
+    case "credit": return "The provider account has no credit left or has reached its spending limit. Add credit or choose another model, then retry.";
+    case "rate": {
+      const reset = resetTime(retryAt, now);
+      return `The provider’s rate limit is reached. ${reset ? `It resets at ${reset}.` : "Wait a moment, then retry."}`;
+    }
+    case "unavailable": return "The provider has problems right now. Try again later.";
+    case "network": return "The provider could not be reached, or it stopped answering. Check your connection and the provider’s address, then retry.";
+  }
+}
+
 /**
  * The words for a run's end: the short status and, unless the run just completed or paused, what the chat says about it.
  * `runtime` names the runtime that ran, without it the text stays neutral.
  */
-export function describeRunEnd({ state, reason, limit }: RunEnd, runtime?: { external: boolean; label?: string }): { status: string; text: string } {
+export function describeRunEnd({ state, reason, limit, failure, error }: RunEnd, runtime?: { external: boolean; label?: string },
+  now = Date.now()): { status: string; text: string } {
   switch (state) {
     case "completed": return { status: "Completed", text: "" };
     case "paused": return { status: "Paused safely", text: "" };
@@ -177,7 +212,8 @@ export function describeRunEnd({ state, reason, limit }: RunEnd, runtime?: { ext
     case "loop-guard": return { status: "Repeated tool errors",
       text: "Stopped after repeated identical tool errors. Review the last action before continuing." };
   }
-  return { status: reason ? "Run failed" : "Failed", text: "Turn failed. Check the last result before retrying." };
+  return { status: reason ? "Run failed" : "Failed", text: failure ? failureText(failure, now)
+    : `Turn failed. ${error ? error.replace(/[^.!?…]$/, "$&.") : "Check the last result before retrying."}` };
 }
 
 /** Whether a chat needs a look because of how its last run ended. Stopping a run is the user's own choice. */

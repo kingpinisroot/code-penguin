@@ -263,6 +263,7 @@ export interface ChatRendererDeps {
   field: FieldFn;
   choices(select: HTMLSelectElement, values: ChoiceOption[], preferred?: string): void;
   show(view: string): void;
+  openSettings(section: string): void;
   pretty(value: unknown): string | undefined;
   describeDisabled(control: HTMLElement, reason: string): void;
   prependPluginIcon(parent: Element, url: string, cls: string): void;
@@ -312,6 +313,7 @@ export interface ChatRendererDeps {
   activeProject(): ProjectRecord | undefined;
   runtimeNames: Record<string, string>;
   activeRuntime(): string;
+  runtimeError(runtime: string, message: string): string;
   runtimeInfo(): { features: { regenerate?: boolean; commands?: boolean } } | undefined;
   runtimeLogo(runtime?: string): SVGSVGElement;
   modelFamilyLogo(model: string | undefined, name: string | undefined, fallback: string): string;

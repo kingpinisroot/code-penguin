@@ -28,7 +28,7 @@ type QueueDeps = Parameters<typeof guidanceQueue>[0];
 type WorkbenchDeps = Parameters<typeof mountWorkbench>[0];
 
 type AppChatDeps = Pick<AppContext,
-  "state" | "request" | "stream" | "readEvents" | "notice" | "modal" | "prependPluginIcon" | "chatFind" | "activeProject" | "modelSave" |
+  "state" | "request" | "stream" | "readEvents" | "notice" | "modal" | "prependPluginIcon" | "chatFind" | "activeProject" | "settings" | "modelSave" |
   "permissionSave" | "pluginChange" | "catalogRequest" | "navigation" | "models" | "keyboard" | "sources" | "composer" | "sidebar" |
   "runtimePicker" | "permissions" | "plugins" | "palettes" | "dictation" | "mcp" | "approvals" | "threads" | "workbench" | "onboarding">;
 
@@ -259,7 +259,7 @@ export function mountAppChat(deps: AppChatDeps) {
       guidanceQueue: guidanceQueue, marked, hljs, displayText,
       latestModel: latestModel,
       createChatMarkdown: createChatMarkdown, codeOnly, prependPluginIcon, pretty,
-      chatFind, show,
+      chatFind, show, openSettings: section => { show("settings"); deps.settings.selectSettings(section); }, runtimeError,
       activeProject, runtimeNames, activeRuntime, runtimeInfo, runtimeLogo, modelFamilyLogo,
       describeDisabled, syncControls, syncDraft, outcomes: outcomes as ChatDeps["outcomes"], autoDrafts,
       guidanceCards: guidanceCards as ChatDeps["guidanceCards"], runFor: runFor as ChatDeps["runFor"],

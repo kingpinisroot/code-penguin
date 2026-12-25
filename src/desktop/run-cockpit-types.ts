@@ -538,7 +538,7 @@ export interface RunCockpitDeps extends SharedDeps {
   readonly appendSavedActivities: (item: ActivitiesEvent, block: HTMLElement, turn: ChatTurn, activity: ActivityModel) => void;
   readonly activityKey: (item: MessageEvent) => string;
   readonly placeResponse: (block: HTMLElement, node: HTMLElement | null, pending?: PendingResponse) => void;
-  readonly recoveryNotice: (status: "failed" | "cancelled", message: string, error?: string) => HTMLElement;
+  readonly recoveryNotice: (end: RunEnd, runtime: RuntimeId) => HTMLElement;
   readonly transcript: (events: SessionEvent[]) => SessionEvent[];
   readonly messageNode: (item: MessageEvent, session: SessionDetail | null | undefined) => HTMLElement | null;
   readonly runtimeDivider: (

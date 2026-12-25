@@ -35,7 +35,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
   const {
     $, el, button, icon, state, request, notice, mountTurnRail, conversationTurns, retainedTurns, activityDisclosures, addActivityTime,
     appendActivity, conversationActivity, elapsedTime, formatDuration, openActivity, startActivity, guidanceQueue,
-    latestModel, displayResponseIdentity, backgroundDelivery, modelOptions, choices, chatFind, activeRuntime, runtimeNames, runtimeLogo,
+    latestModel, displayResponseIdentity, backgroundDelivery, modelOptions, choices, chatFind, activeRuntime, runtimeLogo,
     syncDraft, outcomes, autoDrafts, guidanceCards, runFor, renderHelperStrip, restoredStatus, endNote, renderRunNote, composerKey, contextFiles,
     snapshotPrompt, discardUnusedPastes, restorePrompt, focusComposer, clearRecall,
   } = deps;
@@ -523,13 +523,12 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     const end = deps.currentView.running && !deps.currentView.finished ? undefined : state.session?.runEnd;
     if (end) {
       const { runtime: ran = "penguin" } = state.session!;
-      const { status, text } = describeRunEnd(end, { external: ran !== "penguin", label: runtimeNames[ran] });
       // Limits and repeated errors are explained above the composer.
       const { limit, loopGuard, paused } = deps.currentView;
       if (end.state === "cancelled" || (runNeedsLook(end) && !limit && !loopGuard && !paused)) {
-        $("messages").append(recoveryNotice(end.state, text, deps.currentView.error || end.error));
+        $("messages").append(recoveryNotice(end, ran));
       }
-      if (!state.busy) $("run-status").textContent = status;
+      if (!state.busy) $("run-status").textContent = describeRunEnd(end).status;
     }
     setEmpty(!$("messages").childElementCount);
     turnRail.sync();
