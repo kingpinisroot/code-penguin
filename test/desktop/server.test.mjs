@@ -309,7 +309,11 @@ test("desktop plugin APIs install, grant, enable, and uninstall local plugins", 
 });
 
 test("desktop project notes use workspace Markdown and reject stale edits", async (t) => {
-  const workspace = await mkdtemp(join(tmpdir(), "penguin-notes-"));
+  const temp = await mkdtemp(join(tmpdir(), "penguin-notes-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "workspace");
+  await mkdir(workspace);
   const { url, server } = await startDesktop({
     cwd: workspace,
     preferences: { get: () => ({}) },
@@ -319,7 +323,9 @@ test("desktop project notes use workspace Markdown and reject stale edits", asyn
     server.close();
     server.closeAllConnections();
     await closed;
-    await rm(workspace, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
   });
   const { origin, hash } = new URL(url);
   const path = origin + "/api/memory";
@@ -359,7 +365,11 @@ test("desktop project notes use workspace Markdown and reject stale edits", asyn
 });
 
 test("permission presets persist per chat and are projected into bootstrap", async (t) => {
-  const workspace = await mkdtemp(join(tmpdir(), "penguin-permission-"));
+  const temp = await mkdtemp(join(tmpdir(), "penguin-permission-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "workspace");
+  await mkdir(workspace);
   const saved = [];
   const prefs = { defaults: { permission: "default", sandbox: "workspace-write" } };
   const { url, server } = await startDesktop({
@@ -380,7 +390,9 @@ test("permission presets persist per chat and are projected into bootstrap", asy
     server.close();
     server.closeAllConnections();
     await closed;
-    await rm(workspace, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
   });
   const { origin, hash } = new URL(url);
   const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
