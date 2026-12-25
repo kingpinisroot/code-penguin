@@ -426,6 +426,10 @@ uses another folder) or `restore_conflict` (no file could be restored;
    HTTP MCP uses application `fetch()` and reports application networking as
    partial; `sandbox.network` does not constrain those requests. External MCP
    approval remains a separate explicit setting.
+   An MCP tool call may take 5 minutes, or `timeoutMs` of its server in
+   `mcpServers` (1000 to 3600000). Progress reports restart that limit, up to one
+   hour in total. Handshake, discovery and health checks get 30 seconds. A call
+   that runs out of time is cancelled alone; the server and its other calls go on.
 9. **No network during install.** `install.sh` packs the local checkout and uses
    a temporary npm cache; the release tarball is installable without npm access.
 10. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,

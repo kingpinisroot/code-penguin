@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadRules, parseRule, selectRules, touchedPaths, loadRuleTool, RULE_LIMITS } from "../../src/context/rules.ts";
+import { historyPaths, loadRules, parseRule, selectRules, touchedPaths, loadRuleTool, RULE_LIMITS } from "../../src/context/rules.ts";
 import { parseSkillMarkdown } from "../../src/plugins/markdown.ts";
 import { buildPromptLayers, promptMessages } from "../../src/runtime/prompt.ts";
 import { runAgentLoop, compactMessages, estimateMessageTokens, planCompaction } from "../../src/core/loop.ts";
@@ -83,6 +83,32 @@ test("touchedPaths only reports workspace paths from tool inputs", () => {
   assert.deepEqual(touchedPaths("readFile", { path: "/etc/passwd" }, "/w"), []);
   assert.deepEqual(touchedPaths("applyPatch", { patch: "*** Update File: lib/x.py\n*** Add File: y.md\n" }, "/w"), ["lib/x.py", "y.md"]);
   assert.deepEqual(touchedPaths("bash", { command: "cat src/a.ts" }, "/w"), []);
+});
+
+test("earlier messages name the paths that successful calls worked on, the newest last", () => {
+  const call = (id, name, args) => ({ role: "assistant", content: "", toolCalls: [{ id, name, args }] });
+  const result = (toolCallId, content = "{\"path\":\"x\"}") => ({ role: "tool", content, toolCallId });
+  assert.deepEqual(historyPaths([
+    { role: "user", content: "go", attachments: [{ id: "1", name: "d.md", path: "/w/docs/d.md", kind: "file" }, { id: "2", name: "e", path: "/other/e", kind: "file" }] },
+    call("c1", "readFile", { path: "src/a.ts" }), result("c1"),
+    call("c2", "readFile", { path: "missing/b.ts" }), result("c2", JSON.stringify({ error: "not found", tool: "readFile" })),
+    call("c3", "editFile", { path: "/w/lib/c.ts" }), result("c3"),
+    call("c4", "mcp__files__readFile", { path: "mcp/d.ts" }), result("c4"),
+    call("c5", "readFile", { path: "src/a.ts" }), result("c5"),
+    call("c6", "readFile", { path: "never/answered.ts" }),
+  ], "/w"), ["docs/d.md", "lib/c.ts", "src/a.ts"]);
+});
+
+test("when the active rules exceed the inline budget, those of the files touched last stay", () => {
+  const half = "x".repeat(RULE_LIMITS.inlineBytes / 2);
+  const rules = ["a", "b", "c"].map((id) => parseRule(`---\npaths: ${id}/**\n---\n${half}`, id, "project", id));
+  const all = selectRules(rules, ["a/1.ts", "b/1.ts", "c/1.ts"]);
+  assert.deepEqual([all.inline.map(({ id }) => id), all.omitted], [["project:b", "project:c"], ["project:a"]]);
+  const again = selectRules(rules, ["b/1.ts", "c/1.ts", "a/1.ts"]);
+  assert.deepEqual([again.inline.map(({ id }) => id), again.omitted], [["project:a", "project:c"], ["project:b"]]);
+  // A rule for every request is not displaced by path rules that load before it.
+  const always = selectRules([...rules, parseRule("ALWAYS", "z", "project", "z")], ["a/1.ts", "b/1.ts", "c/1.ts"]);
+  assert.deepEqual(always.inline.map(({ id }) => id), ["project:c", "project:z"]);
 });
 
 test("path-scoped skills and SKILL.md paths frontmatter", () => {

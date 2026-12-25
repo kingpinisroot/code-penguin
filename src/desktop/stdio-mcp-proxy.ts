@@ -340,9 +340,12 @@ export async function handleStdioMcpProxyRequest(request: IncomingMessage, respo
       return;
     }
     let client: McpClient | undefined;
+    // A runtime that stops waiting closes the connection. Without this its call would hold the slot up to the server's limit.
+    const gone = new AbortController();
+    response.once("close", () => { if (!response.writableFinished) gone.abort(); });
     try {
       client = await slot.connect();
-      const result: McpToolResult = await client.callTool(name, args);
+      const result: McpToolResult = await client.callTool(name, args, gone.signal);
       reply(slot.scrubValue({ content: Array.isArray(result.content) ? result.content : [],
         ...(result.isError ? { isError: true } : {}),
         ...(plain(result.structuredContent) ? { structuredContent: result.structuredContent } : {}) }));

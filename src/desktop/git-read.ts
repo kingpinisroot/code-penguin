@@ -641,6 +641,9 @@ export async function changesetSignature(scope: WorkbenchScope): Promise<Changes
   return { repository: true, fingerprint, contentSignature, status };
 }
 
+/** Files of one changeset page whose diffs are loaded at the same time; each takes a few short Git processes. */
+const CHANGESET_PARALLEL_FILES = 4;
+
 /** Changed files with per-file staged and unstaged diffs, one bounded page at a time. */
 export async function gitChangeset(scope: WorkbenchScope, query: { cursor: string | null; limit: string | null; fingerprint: string | null }): Promise<ChangesetResponse> {
   const limit = parsePageSize(query.limit, WORKBENCH_LIMITS.changesetDefaultPageSize, WORKBENCH_LIMITS.changesetMaxPageSize);
@@ -665,20 +668,35 @@ export async function gitChangeset(scope: WorkbenchScope, query: { cursor: strin
   const offset = query.cursor === null ? 0 : Number(query.cursor);
   if (offset > status.files.length) throw new WorkbenchError(400, "invalid_parameter", "cursor is past the end.", { parameter: "cursor" });
   const root = await workspaceRoot(scope);
+  const load = async (entry: GitStatusEntry): Promise<ChangesetFile> => ({
+    entry,
+    staged: entry.staged ? await entryDiff(root, entry, true, WORKBENCH_LIMITS.changesetMaxPatchBytes) : null,
+    unstaged: entry.unstaged || entry.untracked || entry.conflicted
+      ? await entryDiff(root, entry, false, WORKBENCH_LIMITS.changesetMaxPatchBytes) : null,
+  });
   const files: ChangesetFile[] = [];
   let pageBytes = 0;
   let next = offset;
-  while (next < status.files.length && files.length < limit) {
-    const entry = status.files[next];
-    const staged = entry.staged ? await entryDiff(root, entry, true, WORKBENCH_LIMITS.changesetMaxPatchBytes) : null;
-    const unstaged = entry.unstaged || entry.untracked || entry.conflicted
-      ? await entryDiff(root, entry, false, WORKBENCH_LIMITS.changesetMaxPatchBytes) : null;
-    const size = Buffer.byteLength(staged?.patch ?? "") + Buffer.byteLength(unstaged?.patch ?? "");
-    // Always return at least one file so a page can make progress.
-    if (files.length && pageBytes + size > WORKBENCH_LIMITS.changesetMaxPageBytes) break;
-    pageBytes += size;
-    files.push({ entry, staged, unstaged });
-    next++;
+  const end = Math.min(status.files.length, offset + limit);
+  const loading: Array<Promise<ChangesetFile>> = [];
+  try {
+    while (next < end) {
+      while (loading.length < CHANGESET_PARALLEL_FILES && next + loading.length < end) {
+        const file = load(status.files[next + loading.length]);
+        file.catch(() => undefined); // A failure is reported below, when the files before it are done.
+        loading.push(file);
+      }
+      const file = await loading.shift()!;
+      const size = Buffer.byteLength(file.staged?.patch ?? "") + Buffer.byteLength(file.unstaged?.patch ?? "");
+      // Always return at least one file so a page can make progress.
+      if (files.length && pageBytes + size > WORKBENCH_LIMITS.changesetMaxPageBytes) break;
+      pageBytes += size;
+      files.push(file);
+      next++;
+    }
+  } finally {
+    // Files past the end of the page or after a failure: leave no Git process behind.
+    await Promise.allSettled(loading);
   }
   return { repository: true, branch: status.branch, counts: status.counts, totalFiles: status.files.length, fingerprint, offset,
     files, nextCursor: next < status.files.length ? String(next) : null, statusTruncated: status.truncated, limits };

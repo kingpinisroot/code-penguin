@@ -58,6 +58,19 @@ test("overlapping saves keep every change and leave one valid, private file", as
   assert.equal((await stat(profile.file)).mode & 0o777, 0o600);
 });
 
+test("an MCP server keeps its tool call limit until an update changes or clears it", async (t) => {
+  const { preferences } = await (await openProfile(t)).open();
+  const save = async (extra) => {
+    await preferences.save({ kind: "mcp", name: "build", transport: "stdio", command: "build-mcp", args: "", authEnv: "", ...extra }, null);
+    return preferences.get(null).mcp.build.timeoutMs;
+  };
+  assert.equal(await save({}), undefined);
+  assert.equal(await save({ timeoutMs: 600_000 }), 600_000);
+  assert.equal(await save({ args: "--fast" }), 600_000);
+  for (const timeoutMs of [10, "600000", 1e9]) await assert.rejects(save({ timeoutMs }), /between 1 second and 1 hour/);
+  assert.equal(await save({ timeoutMs: "" }), undefined);
+});
+
 test("a change that fails is not saved, is taken back, and does not stop later ones", { skip: process.getuid?.() === 0 }, async (t) => {
   const autostart = [];
   const profile = await openProfile(t, { setStartAtLogin: async (enabled) => { autostart.push(enabled); } });

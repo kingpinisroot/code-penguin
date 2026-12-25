@@ -84,6 +84,11 @@ export interface McpServerConfig {
    * HTTP to a non-loopback host. Credentials still require HTTPS.
    */
   allowCleartextHttp?: boolean;
+  /**
+   * Limit of one tool call in milliseconds, 1000 to 3600000 (default 300000).
+   * Progress reports of the server restart it, up to one hour in total.
+   */
+  timeoutMs?: number;
   disabled?: boolean;
 }
 

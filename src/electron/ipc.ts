@@ -1,5 +1,5 @@
 // IPC handlers of the Electron main process (see main.ts and preload.ts):
-// file actions, clipboard, project and source pickers, and the context menu.
+// file actions, clipboard, source pickers and the context menu.
 // The workbench browser registers its own channels in browser-view.ts. Handlers
 // answer what PenguinDesktopBridge (src/desktop/ipc-types.ts) promises the
 // renderer; their arguments stay unknown until a check narrows them.
@@ -28,12 +28,10 @@ export interface IpcOptions {
   fromWindow: SenderCheck;
   getDesktop(): DesktopServer | undefined;
   getPrefs(): StoredPreferences;
-  /** Show a workspace in the window. `register` also adds it to the project list and activates it. */
-  open(workspace: string, register?: boolean): Promise<void>;
 }
 
 /** Every handler refuses events that `fromWindow` (see createSenderCheck) does not accept. */
-export function registerIpcHandlers({ window, fromWindow, getDesktop, getPrefs, open }: IpcOptions): void {
+export function registerIpcHandlers({ window, fromWindow, getDesktop, getPrefs }: IpcOptions): void {
   // Reveal/open a workspace file. The renderer sends { projectId, path } only;
   // the desktop server re-validates both against the active project before
   // any shell call, and launcher/executable files are never opened.
@@ -87,17 +85,6 @@ export function registerIpcHandlers({ window, fromWindow, getDesktop, getPrefs, 
       clipboardReadyAt = performance.now() + 500;
     }
   });
-  ipcMain.handle("clipboard:has-image", async (event): Promise<boolean> => fromWindow(event) && clipboard.has("image/png"));
-  ipcMain.handle("choose-workspace", async (event): Promise<string | undefined> => {
-    if (!fromWindow(event)) return;
-    const selection = await dialog.showOpenDialog(window, {
-      title: "Open a project folder", properties: ["openDirectory"], defaultPath: getPrefs().workspace,
-    });
-    if (!selection.canceled) {
-      await open(selection.filePaths[0], true);
-      return selection.filePaths[0];
-    }
-  });
   ipcMain.handle("choose-sources", async (event, kind: unknown, multiple: unknown = true, defaultPath?: unknown): Promise<string[]> => {
     if (!fromWindow(event)) return [];
     if (kind !== "file" && kind !== "folder") return [];
@@ -109,13 +96,6 @@ export function registerIpcHandlers({ window, fromWindow, getDesktop, getPrefs, 
         : [kind === "file" ? "openFile" : "openDirectory", "multiSelections"],
     });
     return selection.canceled ? [] : selection.filePaths;
-  });
-  ipcMain.handle("open-workspace", async (event, workspace: unknown): Promise<void> => {
-    if (!fromWindow(event)) return;
-    if (typeof workspace !== "string" || !getPrefs().projects?.some((project) => project.workspace === workspace)) {
-      throw new Error("Choose a project from the saved project list.");
-    }
-    await open(workspace);
   });
   ipcMain.handle("show-context-menu", async (event, options: Untrusted<ContextMenuOptions>): Promise<void> => {
     if (!fromWindow(event)) return;

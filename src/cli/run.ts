@@ -247,7 +247,7 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
   const subagents = options.planOnly ? undefined : new SubagentManager();
   const defs = [...DEFAULT_SUBAGENTS, ...plugins.agents].filter((def) => ctx.desktop?.agents?.includes(def.name) ?? true);
 
-  let history = sessionCtx.history;
+  let { history, activePaths } = sessionCtx;
   let checkpoint: CheckpointMeta | undefined;
   let mcp: McpManager | undefined;
   try {
@@ -359,6 +359,7 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
         penguinHome: ctx.penguinHome,
         conversations: { penguinHome: ctx.penguinHome, projectId: ctx.desktop?.projectId ?? sessionCtx.session?.projectId, sessionId: sessionCtx.session?.id },
         history,
+        activePaths,
         provider: prepared.provider,
         model: prepared.model,
         sources: ctx.desktop?.sources,
@@ -511,6 +512,7 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
       if (task === "/exit" || task === "/quit") break;
       result = await runOnce(task);
       history = result.messages.filter((message) => message.role !== "system");
+      activePaths = result.activePaths;
       printRunResult(ctx, result, prepared.model, sessionCtx.session);
       if (result.stopReason === "aborted") return 130;
     }

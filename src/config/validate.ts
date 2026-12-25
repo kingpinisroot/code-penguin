@@ -4,6 +4,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { isReasoningMode } from "../llm/reasoning.js";
 import { isValidMaxTokens, MAX_OUTPUT_TOKENS_LIMIT } from "../llm/provider.js";
+import { isMcpCallLimit, MAX_MCP_CALL_LIMIT_MS, MIN_MCP_CALL_LIMIT_MS } from "../mcp/limits.js";
 import { type McpServerConfig, type ModelConfig, type PenguinConfig, type PermissionsConfig, type ProviderKind, type SandboxConfig, type SandboxMode, KNOWN_PROVIDERS, KNOWN_SANDBOX_MODES } from "./types.js";
 
 export function isAbsolutePath(p: string): boolean {
@@ -266,6 +267,9 @@ export function validateConfig(
       }
       if (server.allowCleartextHttp !== undefined && (typeof server.allowCleartextHttp !== "boolean" || server.transport !== "http")) {
         throw new ConfigError(`${source}: MCP server "${name}" allowCleartextHttp must be a boolean on an HTTP server`, source);
+      }
+      if (server.timeoutMs !== undefined && !isMcpCallLimit(server.timeoutMs)) {
+        throw new ConfigError(`${source}: MCP server "${name}" timeoutMs must be an integer between ${MIN_MCP_CALL_LIMIT_MS} and ${MAX_MCP_CALL_LIMIT_MS}`, source);
       }
       if (server.oauth !== undefined) {
         if (!isPlainObject(server.oauth)) throw new ConfigError(`${source}: MCP server "${name}" oauth must be an object`, source);

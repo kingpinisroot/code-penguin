@@ -25,9 +25,9 @@ function fakeClient(behavior = {}) {
       client.calls.push(["list"]);
       return behavior.tools ?? [{ name: "echo", description: "Echo a value", inputSchema: { type: "object" } }];
     },
-    async callTool(name, args) {
+    async callTool(name, args, signal) {
       client.calls.push(["call", name, args]);
-      if (behavior.call) return behavior.call(name, args, client);
+      if (behavior.call) return behavior.call(name, args, client, signal);
       return { content: [{ type: "text", text: String(args.value ?? "") }] };
     },
     async disconnect() { client.disconnects += 1; client.connected = false; },
@@ -219,6 +219,24 @@ test("in-flight calls per proxy are capped", async (t) => {
   release();
   for (const reply of await Promise.all(running)) assert.equal(reply.body.result.content[0].text, "done");
   assert.equal((await rpc(registration, "tools/call", { name: "echo" }, 100)).body.result.content[0].text, "done");
+});
+
+test("a runtime that closes its request ends that call and keeps the server", async (t) => {
+  const { registry, origin, rpc } = await proxy(t);
+  const client = fakeClient({ call: (name, _args, _self, signal) => name === "echo" ? { content: [] } : new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new McpProtocolError("stopped", -32001)));
+  }) });
+  const registration = registry.register({ name: "tool", server: local(), sandbox: allowing, clientFactory: async () => client });
+  const slot = registry.lookup(registration.slotId, `Bearer ${registration.token}`);
+  const waiting = httpRequest(`${origin}${registration.path}`, { method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${registration.token}` } });
+  waiting.on("error", () => {});
+  waiting.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "slow" } }));
+  while (!slot.inflight || !client.calls.length) await new Promise((resolve) => setTimeout(resolve, 5));
+  waiting.destroy();
+  while (slot.inflight) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(client.disconnects, 0);
+  assert.deepEqual((await rpc(registration, "tools/call", { name: "echo" })).body.result, { content: [] });
 });
 
 test("revoking, aborting the run or closing the registry stops the server and the token", async (t) => {

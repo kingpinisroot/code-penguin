@@ -167,7 +167,10 @@ export interface AgentLoopOptions {
   loadUserInstructionFiles?: boolean;
   /** Rule IDs the user explicitly requested for this run (manual activation). */
   manualRules?: string[];
-  /** Workspace paths that seed path-scoped rule and skill activation. */
+  /**
+   * Workspace paths, oldest first, whose folder instructions, path-scoped rules and skills apply from the first request on.
+   * A continued chat passes the paths of its earlier runs, so its system prompt stays the same and providers can reuse it.
+   */
   activePaths?: string[];
   /** Add a ranked repository map to the project context. Disabled when omitted. */
   repoMap?: { tokenBudget?: number; exclude?: string[]; cache?: RepoMapCache };
@@ -269,6 +272,8 @@ export interface LoopResult {
   rateLimits?: RateLimitSnapshot;
   /** Rule IDs that were inline in the system prompt at the end of the run. */
   activeRules: string[];
+  /** Workspace paths the run started with or worked on, oldest first, for the `activePaths` of the chat's next run. */
+  activePaths: string[];
   /** Turn-limit accounting for this run. */
   turnLimit: TurnLimitStats;
   /** Self-healing recoveries applied during this run. */

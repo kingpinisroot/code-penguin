@@ -10,7 +10,7 @@ import { join } from "node:path";
 import type { Untrusted } from "../desktop/ipc-types.js";
 import type { McpPreferenceStore, StoredMcpServer } from "../desktop/mcp-preferences.js";
 import {
-  cleanProviderSelections, desktopMcpServers, grantMcpServers, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
+  cleanProviderSelections, desktopMcpServers, grantMcpServers, isMcpCallLimit, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
   migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, normalizePalette, RequestError, storedMcpOAuth, updateGlobalHooks,
   updateModelPreferences, updateProviderProfile, type DesktopOptions, type DesktopPreferences,
 } from "../desktop/server.js";
@@ -482,6 +482,13 @@ export async function createPreferencesStore({
           const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
           if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(String(catalogId))) throw bad("Choose a valid MCP catalog ID.");
           if (catalogId) serverConfig.catalogId = catalogId;
+          // An update without the field keeps the limit; an empty one goes back to the default.
+          if (update.timeoutMs === undefined) {
+            if (isMcpCallLimit(servers[name]?.timeoutMs)) serverConfig.timeoutMs = servers[name].timeoutMs;
+          } else if (update.timeoutMs !== "") {
+            if (!isMcpCallLimit(update.timeoutMs)) throw bad("Set the tool call limit between 1 second and 1 hour.");
+            serverConfig.timeoutMs = update.timeoutMs;
+          }
           // Shared ACP runtimes: an explicit `shareWithRuntimes` list wins; otherwise the
           // per-runtime checkboxes, keeping an earlier OpenCode choice the form did not show.
           const shareable = ["antigravity", "opencode"];

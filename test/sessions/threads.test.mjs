@@ -240,6 +240,26 @@ test("thread API query/parentSessionId aliases, conflicts and archived booleans"
   assert.equal((await get("/api/threads?archived=true")).items[0].archived, true);
 });
 
+test("thread search ranks a title with the whole phrase above scattered or longer words", async (t) => {
+  const penguinHome = await home(t);
+  const titles = ["Review PR 5 again", "Notes: PR 5", "Fix PR 50", "PR 51", "PR notes 5", "PR\u00a05x and 5 more", "PR 5"];
+  for (const title of titles) {
+    const session = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title, projectId: "alpha" });
+    await appendSessionEvent(session, { type: "user", role: "user", content: "go" });
+    // The newest and pinned chats must not win over the phrase.
+    if (title === "PR 51" || title === "PR notes 5") await updateThreadMetadata(session, { pinned: true });
+  }
+  const search = async (query) => (await searchThreads({ penguinHome, projectId: "alpha", query, limit: 10 })).hits.map((hit) => hit.summary.title);
+  const ranked = await search("pr  5");
+  assert.equal(ranked[0], "PR 5");
+  assert.deepEqual(ranked.slice(1, 3).sort(), ["Notes: PR 5", "Review PR 5 again"]);
+  assert.deepEqual(ranked.slice(3, 6).sort(), ["Fix PR 50", "PR 51", "PR\u00a05x and 5 more"]);
+  assert.equal(ranked[6], "PR notes 5");
+  // One word: the whole word before the beginning of a longer one.
+  assert.deepEqual((await search("50")), ["Fix PR 50"]);
+  assert.ok((await search("5")).indexOf("Review PR 5 again") < (await search("5")).indexOf("PR 51"));
+});
+
 test("ranked thread search uses header fields, favors pinned and recent threads and redacts snippets", async (t) => {
   const penguinHome = await home(t);
   const secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";

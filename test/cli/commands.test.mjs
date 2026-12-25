@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -8,6 +10,8 @@ import { test } from "node:test";
 
 import { testProvider } from "../fixtures/providerServer.mjs";
 import { main, parseArgs } from "../../src/cli.ts";
+import { loadSession } from "../../src/sessions/index.ts";
+import { compactThreadIdle } from "../../src/sessions/threads.ts";
 
 async function invoke(argv, { input = "" } = {}) {
   const stdin = new PassThrough();
@@ -126,6 +130,51 @@ test("a run emits one JSON result and persists a resumable session", async (t) =
     session.messages.map((message) => message.role),
     ["user", "assistant", "user", "assistant"],
   );
+});
+
+test("a resumed chat keeps its folder instructions, also when compaction dropped the calls that needed them", async (t) => {
+  const root = await workspace(t);
+  await mkdir(join(root, "lib"));
+  await writeFile(join(root, "lib", "AGENTS.md"), "Lib rule: keep functions pure.");
+  await writeFile(join(root, "lib", "math.ts"), "export const one = 1;\n");
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()).messages);
+    const message = requests.length === 1
+      ? { content: "", tool_calls: [{ id: "r1", type: "function", function: { name: "readFile", arguments: JSON.stringify({ path: "lib/math.ts" }) } }] }
+      : { content: "Done." };
+    response.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ choices: [{ message, finish_reason: requests.length === 1 ? "tool_calls" : "stop" }] }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const original = process.env.PENGUIN_OPENAI_BASE_URL;
+  process.env.PENGUIN_OPENAI_BASE_URL = `http://127.0.0.1:${server.address().port}/v1`;
+  t.after(() => {
+    if (original === undefined) delete process.env.PENGUIN_OPENAI_BASE_URL;
+    else process.env.PENGUIN_OPENAI_BASE_URL = original;
+  });
+  const chat = async (...args) => {
+    const run = await invoke([...args, "--cwd", root, "--provider", "openai-compatible", "--json", "Go on"]);
+    assert.equal(run.code, 0, run.stderr);
+    return JSON.parse(run.stdout).sessionId;
+  };
+
+  const id = await chat("run");
+  const system = requests[1][0].content;
+  assert.match(system, /Lib rule/);
+  await chat("resume", id);
+  assert.equal(requests[2][0].content, system, "the next message sends the same system prompt");
+
+  const penguinHome = process.env.PENGUIN_HOME;
+  const compacted = await compactThreadIdle(await loadSession({ id, penguinHome }), { penguinHome, keepMessages: 2, force: true });
+  assert.equal(compacted.status, "compacted");
+  await chat("resume", id);
+  assert.doesNotMatch(JSON.stringify(requests[3].slice(1)), /lib\/math\.ts/, "the call is no longer in the history");
+  assert.equal(requests[3][0].content, system);
 });
 
 test("the agent can create a workspace file through approved writeFile", async (t) => {

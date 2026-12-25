@@ -35,9 +35,7 @@ const menuOptions = (options: Untrusted<ContextMenuOptions>) => ({
   actions: Array.isArray(options?.actions) ? options.actions.slice(0, 20).map(menuAction).filter(Boolean) : [],
 });
 const bridge: PenguinDesktopBridge = {
-  chooseWorkspace: () => ipcRenderer.invoke("choose-workspace"),
   chooseSources: (kind, multiple, defaultPath) => ipcRenderer.invoke("choose-sources", kind, multiple, defaultPath),
-  openWorkspace: (workspace) => ipcRenderer.invoke("open-workspace", workspace),
   copyCode: (text) => ipcRenderer.invoke("copy-code", text),
   // Composer attachments. readClipboardImage() stores the clipboard image as a
   // PNG (up to 10 MiB) and resolves to { ok: true, attachment: { name, path,
@@ -45,7 +43,6 @@ const bridge: PenguinDesktopBridge = {
   // with code "empty" | "too_large" | "unsupported_type" | "storage" | "busy" |
   // "untrusted_sender". "busy" answers a call during or just after another one.
   readClipboardImage: () => ipcRenderer.invoke("clipboard:read-image"),
-  hasClipboardImage: () => ipcRenderer.invoke("clipboard:has-image"),
   // The real path of a dropped File (Electron webUtils), or "" for a File that
   // is not on disk. Check it with POST /api/attachments before attaching.
   getPathForFile: (file) => {

@@ -271,6 +271,14 @@ test("the remote cleartext MCP opt-in is a boolean on HTTP servers only", async 
   }
 });
 
+test("an MCP server's tool call limit is a whole number of milliseconds within bounds", async () => {
+  const load = (timeoutMs) => loadConfig({ overrides: { mcpServers: { slow: { transport: "stdio", command: "node", timeoutMs } } } });
+  assert.equal((await load(600_000)).mcpServers.slow.timeoutMs, 600_000);
+  for (const timeoutMs of ["600000", 0, 999, 3_600_001, 1500.5, null]) {
+    await assert.rejects(load(timeoutMs), /"slow" timeoutMs must be an integer between 1000 and 3600000/);
+  }
+});
+
 test("loadConfig validates negative maxTurns", async () => {
   await assert.rejects(
     loadConfig({ overrides: { maxTurns: -5 } }),

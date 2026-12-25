@@ -96,12 +96,9 @@ export type ClipboardImageResult =
 
 /** `window.penguinDesktop`. Absent when the UI runs in an ordinary browser. */
 export interface PenguinDesktopBridge {
-  chooseWorkspace(): Promise<string | undefined>;
   chooseSources(kind: SourceKind, multiple?: boolean, defaultPath?: string): Promise<string[]>;
-  openWorkspace(workspace: string): Promise<void>;
   copyCode(text: string): Promise<void>;
   readClipboardImage(): Promise<ClipboardImageResult>;
-  hasClipboardImage(): Promise<boolean>;
   /** Empty for a File that is not on disk. */
   getPathForFile(file: File): string;
   getPathsForFiles(files: Iterable<File> | ArrayLike<File>): string[];
