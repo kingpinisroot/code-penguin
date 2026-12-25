@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -343,5 +343,18 @@ test("relative global hooks stay protected in bare and separate Git directories"
     await mkdir(join(workspace, dir, ".githooks"), { recursive: true });
     const result = await run(context, `echo marker > ${dir}/.githooks/pre-commit`);
     assert.notEqual(result.exitCode, 0, dir);
+  }
+});
+
+test("pre-existing hard links cannot bypass Git config or hook mounts", async (t) => {
+  const context = await setup(t);
+  const alias = join(context.workspace, "alias");
+  for (const file of ["config", "hooks/pre-commit"]) {
+    const target = join(context.workspace, ".git", file);
+    const original = await readFile(target);
+    await link(target, alias);
+    await assert.rejects(run(context, "echo marker >> alias"), /Git metadata .*multiple hard links/);
+    assert.deepEqual(await readFile(target), original);
+    await rm(alias);
   }
 });

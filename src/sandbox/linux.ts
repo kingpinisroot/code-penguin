@@ -314,7 +314,20 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   }
   await maskProtected(workspace, "", workspaceInfo);
   const linkMasks = new Map<string, boolean>();
+  // A read-only mount protects a name, not another link to its inode. Refuse ambiguous Git metadata
+  // instead of hiding a hook (which could let a commit succeed without running it).
+  const gitRoots = new Set(gitFolders.map(({ relative }) => relative));
+  const protectedMetadata = (relative: string) => {
+    const parts = relative.split("/");
+    for (let index = 0; index < parts.length; index++) {
+      if (!gitRoots.has(parts.slice(0, index).join("/"))) continue;
+      if (["hooks", "info"].includes(parts[index]!)) return true;
+      if (index === parts.length - 1 && ["config", "config.worktree", "gitdir", "commondir", "HEAD"].includes(parts[index]!)) return true;
+    }
+    return false;
+  };
   for (const { links, paths } of hardlinks.values()) {
+    if (gitRoots.size && paths.some(protectedMetadata)) throw new Error("Git metadata in the project has multiple hard links.");
     if (links !== paths.length) for (const relative of paths) linkMasks.set(relative, false);
   }
   if (linkMasks.size > 1_000) {
