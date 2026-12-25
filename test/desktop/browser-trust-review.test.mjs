@@ -61,3 +61,52 @@ test("a refused message opens the review; approving lets the project's agents st
   await evaluate('[...document.querySelectorAll("#dialog-body button")].find((item) => item.textContent.startsWith("Stop trusting")).click()');
   await until('q("#dialog").open && q("#dialog-title").textContent === "Workspace trust" && q("#trusted-folders button")');
 });
+
+test("the banner of an untrusted project follows the selected runtime and warns about Antigravity", threadBrowser, async (t) => {
+  const { workspace, url, evaluate, until, send } = await threadPage(t, (create) => create("Untrusted chat"));
+  const banner = () => evaluate('q("#trust-banner").hidden ? "" : q("#trust-banner span").textContent');
+  const choose = async (runtime) => {
+    await until('!q("#runtime").disabled');
+    await evaluate(`q("#runtime").value = "${runtime}"; q("#runtime").dispatchEvent(new Event("change"))`);
+    await until(`q("#runtime").value === "${runtime}"`);
+  };
+  const generic = "Untrusted workspace · Project settings are restricted.";
+  const warning = /^Untrusted workspace · Antigravity can still load this project’s hooks/;
+
+  // A new chat.
+  await evaluate('q("#new").click()');
+  await until('!q("#runtime").disabled && !q("#prompt").disabled');
+  assert.equal(await banner(), generic);
+  await choose("antigravity");
+  assert.match(await banner(), warning);
+  assert.match(await evaluate('q("#settings-trust").textContent'), /Antigravity is the exception/);
+  assert.match(await evaluate('q("#project-trust").title'), /Antigravity is the exception/);
+  await stageDScreenshots({ send, evaluate }, "trust-antigravity");
+  await choose("claude");
+  assert.equal(await banner(), generic);
+
+  // A saved chat: opening it shows its own runtime, and a pending switch counts too.
+  await choose("antigravity");
+  assert.match(await banner(), warning);
+  await evaluate('q(".session").click()');
+  await until('q("#runtime").value === "penguin"');
+  assert.equal(await banner(), generic);
+  await choose("antigravity");
+  assert.match(await banner(), warning);
+
+  // Trusting the project removes the banner.
+  await evaluate('q("#review-trust").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Workspace trust"');
+  assert.match(await evaluate('q("#dialog-body").textContent'), /Antigravity is the exception/);
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+  await desktopApi(url)("/api/trust", "PATCH", { path: workspace, trusted: true, confirm: true });
+  await evaluate("window.__stale = true; location.reload()").catch(() => undefined);
+  await until('window.__stale === undefined && document.querySelector("#new")?.disabled === false');
+  await evaluate("window.q = s => document.querySelector(s); void 0");
+  // The reload reopens the chat a moment after the start; a runtime chosen before that would go with the empty chat.
+  await until('q("#breadcrumb").textContent === "Untrusted chat" && q("#project-trust").textContent === "Trusted"');
+  assert.equal(await banner(), "");
+  await choose("antigravity");
+  assert.equal(await banner(), "");
+});
