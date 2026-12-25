@@ -264,7 +264,7 @@
   /* ------------------------------------------------------------- Sounding */
 
   // stop: 0 rules, 1 file tools, 2 mounts, 3 seccomp, 4 reaches the kernel.
-  // Outcomes were checked against src/sandbox, src/tools and src/permissions in 0.6.0.
+  // Outcomes were checked against src/sandbox, src/tools and src/permissions in 0.6.1.
   var RUNS = "runs", STOPS = "stops", ASKS = "asks";
   var PROBES = [
     { id: "write", label: "Change a project file", code: "echo \"// fix\" >> src/app.ts",
@@ -355,7 +355,7 @@
     r: ["Ctrl R", "Search prompt history", "Brings back something you asked before."],
     s: ["Ctrl S", "Stash a draft", "Sets an unfinished message aside. The same keys restore the latest one."],
     ",": ["Ctrl ,", "Open settings", "Models, permissions, themes, and your own key combinations."],
-    tab: ["Shift Tab", "Cycle chat permissions", "Moves between the permission presets from the composer."],
+    tab: ["Shift Tab", "Cycle chat permissions, or go to a waiting approval", "Works in the composer. For an approval, the focus lands on Deny, never on Allow."],
     enter: ["Ctrl Enter", "Commit staged changes", "In the Git panel, once you’ve staged files, hunks or single lines."],
     esc: ["Esc Esc", "Stop the run", "Press it twice in the composer. You switch this on in Settings first."],
     "/": ["?", "Keyboard shortcuts", "Lists every shortcut inside the app."]

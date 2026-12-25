@@ -229,7 +229,7 @@
           <div class="verdict" id="verdict" aria-live="polite"></div>
         </div>
       </div>
-      <p class="fine">Results are for Penguin’s own runtime in 0.6.0.</p>
+      <p class="fine">Results are for Penguin’s own runtime in 0.6.1.</p>
     </div>
     <div class="wrap seabed">
       <h2 style="--w:840">The seabed is your kernel, and it’s shared.</h2>
@@ -260,7 +260,7 @@
         <div><dt>A worktree for each chat</dt><dd>A new chat can work on its own <code>penguin/&lt;chat&gt;</code> branch, so several chats share a project without touching each other’s files.</dd></div>
         <div><dt>Git with a preview</dt><dd>Stage files, hunks or single lines. A push or pull request shows what it will send first. The panel never resets or discards your changes.</dd></div>
         <div><dt>Secrets by name</dt><dd>Agents ask for a key through a private form. They see its name, never its value, and it stays in memory for that chat.</dd></div>
-        <div><dt>Browser, skills, plugins, MCP, hooks</dt><dd>The browser runs in its own isolated session. Hooks and servers from a project stay off until you trust that project.</dd></div>
+        <div><dt>Browser, skills, plugins, MCP, hooks</dt><dd>The browser runs in its own isolated session. Hooks and servers from a project stay off until you trust that project. Only Antigravity’s CLI decides for itself what it loads.</dd></div>
       </dl>
     </div>
   </section>
@@ -324,7 +324,7 @@ sudo apt install \
         </div>
         <div class="panel" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" tabindex="0" hidden>
           <h3>The <code>penguin</code> command</h3>
-          <p>Needs Node.js 20+. It installs into <code>~/.local</code> and never uses <code>sudo</code>.</p>
+          <p>Needs Node.js 20+. It installs into <code>~/.local</code> and never uses <code>sudo</code>. You also get <code>penguin-desktop</code>, a preview of the app in your browser with read-only settings. The terminal, voice input and terminal UI come only with the desktop package.</p>
           <pre class="cmd"><code>git clone https://github.com/kingpinisroot/code-penguin.git
 cd code-penguin
 npm ci
