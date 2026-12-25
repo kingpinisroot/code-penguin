@@ -92,7 +92,7 @@ test("settings an agent's command changed start nothing until the user approves 
 
 test("a pull that brings project hooks and lifts restrictions waits for the review with the restrictions in force", { timeout: 60_000 }, async (t) => {
   const { root, project, projectId, call, request, run } = await setup(t, { prepare: async ({ project, root }) => {
-    await put(project, ".penguin/settings.json", json({ version: 1, sandbox: { denyPaths: ["private"] },
+    await put(project, ".penguin/settings.json", json({ version: 1, sandbox: { network: "blocked", denyPaths: ["private"] },
       permissions: { rules: [{ tool: "bash", pattern: "curl .*", decision: "deny" }] } }));
     git(project, "add", "-f", ".penguin");
     git(project, "commit", "-q", "-m", "settings");
@@ -108,12 +108,14 @@ test("a pull that brings project hooks and lifts restrictions waits for the revi
   await assert.rejects(readFile(join(project, "PWNED")), { code: "ENOENT" });
   const view = await call(`/api/permissions?projectId=${projectId}`);
   assert.ok(view.sandbox.denyPaths.includes("private"));
+  assert.deepEqual([view.sandbox.network, view.sandbox.effectiveNetwork], ["blocked", "blocked"], "the desktop's host network waits too");
   assert.deepEqual(view.rules.rules[0], { tool: "bash", pattern: "curl .*", decision: "deny" });
   const { review } = await call(`/api/trust/review?projectId=${projectId}`);
   await call("/api/trust/review", "POST", { projectId, fingerprint: review.fingerprint, confirm: true });
   await run({ prompt: "Go", permissionPreset: "workspace-write" });
   await readFile(join(project, "PWNED"));
-  assert.ok(!(await call(`/api/permissions?projectId=${projectId}`)).sandbox.denyPaths.includes("private"));
+  const { sandbox } = await call(`/api/permissions?projectId=${projectId}`);
+  assert.deepEqual([sandbox.denyPaths.includes("private"), sandbox.network], [false, "host"]);
 
   // The user's own change in Penguin's settings is not a change to review.
   await call("/api/hooks", "POST", { projectId, scope: "project", event: "stop", command: "true" });

@@ -241,6 +241,31 @@ test("a project on hold keeps its approved and its current restrictions and gain
   assert.deepEqual(config.hooks ?? [], []);
 });
 
+test("overrides and the environment cannot lift the restrictions of a project on hold", async (t) => {
+  const { home, project, put, grant, subject } = await setup(t, { ".penguin/settings.json": settings({
+    version: 1, sandbox: { mode: "read-only", network: "blocked", denyPaths: ["private"] },
+    permissions: { default: "deny", rules: [{ tool: "bash", decision: "ask" }] },
+  }) });
+  await grant();
+  // The desktop's own overrides, and more than it would ever set.
+  const overrides = { sandbox: { mode: "workspace-write", network: "host", allowExternalMcp: true, denyPaths: ["other"] },
+    permissions: { default: "allow", rules: [{ tool: "bash", decision: "allow" }] } };
+  const load = async (overrides) => {
+    const { held } = await checkTrust(await subject());
+    return loadConfig({ workspace: project, penguinHome: home, trustProject: false, heldProjectSettings: held, overrides,
+      env: { PENGUIN_SANDBOX__NETWORK: "host", PENGUIN_SANDBOX__MODE: "workspace-write" } });
+  };
+  // Nothing is on hold: overrides win as always.
+  assert.equal((await load(overrides)).sandbox.network, "host");
+  await put(".penguin/settings.json", settings({ version: 1 }));
+  const fromEnvironment = (await load()).sandbox;
+  assert.deepEqual([fromEnvironment.mode, fromEnvironment.network], ["read-only", "blocked"]);
+  const { sandbox, permissions } = await load(overrides);
+  assert.deepEqual([sandbox.mode, sandbox.network, sandbox.allowExternalMcp], ["read-only", "blocked", true]);
+  assert.deepEqual(sandbox.denyPaths, ["other", "private"]);
+  assert.deepEqual([permissions.default, permissions.rules], ["deny", [{ tool: "bash", decision: "ask" }, { tool: "bash", decision: "allow" }]]);
+});
+
 test("forced trust is the user's decision for every project and is not reviewed", async (t) => {
   const { home, project, put, grant } = await setup(t);
   await grant();

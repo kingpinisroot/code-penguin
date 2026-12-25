@@ -198,7 +198,6 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   }
 
   if (projectSandbox) merged.sandbox = tightenSandbox(merged.sandbox, projectSandbox);
-  for (const held of heldProjectSettings) merged = limitProject(merged, held, profile);
 
   // 4. PENGUIN_ env overrides (applied after files)
   const envOver = envOverrides(effectiveEnv);
@@ -210,6 +209,10 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   if (overrides) {
     merged = deepMerge(merged, overrides);
   }
+
+  // 6. restrictions of a project on hold. They only take something away and come last, so nothing above lifts them:
+  // the desktop's overrides give every shell the host's network.
+  for (const held of heldProjectSettings) merged = limitProject(merged, held, profile);
 
   // The default endpoint and model belong to the default provider. Another
   // provider keeps what was configured and otherwise uses its own defaults.
