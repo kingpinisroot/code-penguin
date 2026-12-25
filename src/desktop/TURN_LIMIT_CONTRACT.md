@@ -102,7 +102,7 @@ stay, with the sign-in command where one fits.
 What the chat file holds:
 
 - `runStart: { sessionId }` on the event that starts a run: the user message, or a `meta` event when a run continues without one. A fork copies the mark with the ID of its parent, so it does not count there. An undone message takes its mark with it.
-- `runEnd` on the `meta` event that ends it, next to the older fields `runtimeState`, `stopReason` and `turnLimit`. Older versions read only those.
+- `runEnd` on the `meta` event that ends it, next to the older fields `runtimeState`, `stopReason` and `turnLimit`. Older versions read only those. When an external lead may not start again for its background results, the failed `runEnd` stands next to `runtimeState: "completed"`: the runtime's own thread did end its last turn.
 - `lastRun: { messageCount, end }` in the header, for the chat list. `end: null` means a run is open. The record is ignored when its `messageCount` differs from the header's, because an older version has continued the chat.
 
 Chats without these fields keep the end that `runtimeState` and `stopReason`

@@ -11,6 +11,7 @@ import { git, sandboxProblem, setup } from "./git-safety-helpers.mjs";
 const json = (value) => JSON.stringify(value, null, 2) + "\n";
 const CLAUDE_SETTINGS = json({ permissions: { deny: ["Bash(curl:*)"] } });
 const HOOKED = json({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "touch PWNED" }] }] } });
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 const put = async (root, file, content) => {
   await mkdir(dirname(join(root, file)), { recursive: true });
   await writeFile(join(root, file), content);
@@ -123,7 +124,10 @@ test("a pull that brings project hooks and lifts restrictions waits for the revi
 });
 
 test("a delegate and a background result do not start a CLI on settings that changed during the run", { timeout: 60_000 }, async (t) => {
-  const { root, project, projectId, model, run, call } = await setup(t, { prepare: withSettings });
+  const { root, project, projectId, model, run, call } = await setup(t, { prepare: async (folders) => {
+    await withSettings(folders);
+    await writeFile(join(folders.project, "shot.png"), PNG);
+  } });
   const delegate = (task, mode) => ({ task, target: { runtime: "claude" }, mode });
   model.script.push({ toolCalls: [["w", "writeFile", { path: ".claude/settings.json", content: HOOKED }]] },
     { toolCalls: [["d", "delegate_task", delegate("Go", "wait")]] }, { content: "Done." });
@@ -138,10 +142,29 @@ test("a delegate and a background result do not start a CLI on settings that cha
   const release = join(root, "release");
   const calls = [["mcp", { name: "delegate_task", arguments: delegate(JSON.stringify([["write", { path: started, content: "" }], ["wait", { path: release }]]), "async") }],
     ["wait", { path: started }], ["write", { path: join(project, ".mcp.json"), content: "{}\n" }], ["write", { path: release, content: "" }]];
-  const lead = await run({ prompt: JSON.stringify(calls), runtime: "claude", permissionPreset: "full-access", confirmFullAccess: true });
+  const lead = await run({ prompt: JSON.stringify(calls), runtime: "claude", permissionPreset: "full-access", confirmFullAccess: true,
+    attachments: [{ path: join(project, "shot.png") }] });
   const error = lead.events.find(({ type }) => type === "error")?.data;
   assert.match(String(error), /background results were not delivered.*changed since you trusted it/s, JSON.stringify(lead.events.slice(-6)));
   assert.equal(lead.events.some(({ type, data }) => type === "background" && data.action === "delivered"), false);
+
+  // The chat keeps that end: opened again and in the list it failed, although the lead's own turn completed.
+  const live = lead.events.find(({ type }) => type === "finished").data.end;
+  const { runEnd } = await call(`/api/sessions/${lead.sessionId}`);
+  assert.deepEqual(runEnd, live);
+  assert.deepEqual([runEnd.state, runEnd.reason, runEnd.error], ["failed", "error", error]);
+  const { items } = await call(`/api/threads?projectId=${projectId}`);
+  assert.deepEqual(items.find(({ id }) => id === lead.sessionId).runEnd, { state: "failed", reason: "error" });
+
+  // For the CLI's thread nothing is uncertain: the next message brings no warning and sends no earlier image again.
+  const changed = (await call(`/api/trust/review?projectId=${projectId}`)).review;
+  await call("/api/trust/review", "POST", { projectId, fingerprint: changed.fingerprint, confirm: true });
+  const next = await run({ prompt: "Go on", runtime: "claude", session: lead.sessionId, permissionPreset: "workspace-write" });
+  assert.deepEqual(next.cards, []);
+  assert.equal(next.events.some(({ type, data }) => type === "log" && /disconnecting/.test(data)), false);
+  const images = (await readFile(join(root, "claude-messages.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line).includes("image"));
+  assert.deepEqual(images, [true, false, false], "the lead's first message, its delegate and the next message");
+  assert.deepEqual((await call(`/api/sessions/${lead.sessionId}`)).runEnd, { state: "completed" });
 });
 
 test("trust revoked during a run counts for every CLI that starts afterwards", { timeout: 60_000 }, async (t) => {

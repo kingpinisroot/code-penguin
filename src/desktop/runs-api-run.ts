@@ -8,8 +8,8 @@ import { backgroundMarker, GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate }
 import type { AgentRuntime, RuntimeTerminal, RuntimeTurn } from "../runtime/agent.js";
 import { defaultRuntime } from "../runtime/registry.js";
 import { createRuntimeSandbox, type SandboxManager } from "../sandbox/manager.js";
-import { loadSession, redactSecretsInString, runtimeLink, type Session } from "../sessions/index.js";
-import { describeRunEnd, terminalRunEnd } from "../sessions/run-end.js";
+import { appendSessionEvent, loadSession, redactSecretsInString, runtimeLink, type Session } from "../sessions/index.js";
+import { describeRunEnd, runEndFields, terminalRunEnd } from "../sessions/run-end.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { priceFor } from "../usage/cost.js";
@@ -255,8 +255,25 @@ function observeRuntime(run: ActiveRun, sandbox: SandboxManager, runSession: Ses
 
 // ---- Turns and outcome ----------------------------------------------------------
 
+/**
+ * Ends a run whose lead may not start again for its background results. No turn records this end, so it is saved here:
+ * the chat's file still says that the lead's last turn completed.
+ */
+async function refuseBackgroundTurn({ ctx, scrub }: ActiveRun, sessionId: string, reason: string): Promise<RuntimeTerminal> {
+  const error = scrub(`The background results were not delivered. ${reason}`);
+  const end = terminalRunEnd({ state: "failed", error });
+  try {
+    const session = await loadSession({ id: sessionId, penguinHome: ctx.penguinHome });
+    // `runtimeState` tells the next message about the runtime's own thread. Its last turn did complete, so nothing is
+    // uncertain there and no earlier image has to be sent again.
+    await appendSessionEvent(session, { type: "meta", ...runEndFields(end), runtimeState: "completed" });
+  } catch { /* The user still sees this end live. */ }
+  return { state: "failed", code: 1, error, end };
+}
+
 /** Runs the turn. For an external lead's background tasks, each batch of results gets its own turn in the same thread. */
-async function runTurns({ ctx, plan, slot, signal, orchestrator, send }: ActiveRun, chatOptions: ChatOptions): Promise<RuntimeTerminal> {
+async function runTurns(run: ActiveRun, chatOptions: ChatOptions): Promise<RuntimeTerminal> {
+  const { ctx, plan, slot, signal, orchestrator, send } = run;
   let outcome = await runRuntimeChat(chatOptions);
   for (let wakes = 0; orchestrator && plan.runtime.id !== defaultRuntime.id && outcome.state === "completed" && !signal.aborted &&
     wakes < BACKGROUND_WAKE_LIMIT && (orchestrator.background.ready || orchestrator.background.running); wakes++) {
@@ -268,9 +285,7 @@ async function runTurns({ ctx, plan, slot, signal, orchestrator, send }: ActiveR
     // The CLI starts again for this turn and reads the project's settings anew, unless trust was revoked meanwhile.
     let trusted: boolean;
     try { trusted = await ctx.assertReviewed(plan.runWorkspace); }
-    catch (error) {
-      return { state: "failed", code: 1, error: `The background results were not delivered. ${(error as Error).message}` };
-    }
+    catch (error) { return refuseBackgroundTurn(run, slot.sessionId, (error as Error).message); }
     const session = await loadSession({ id: slot.sessionId, penguinHome: ctx.penguinHome });
     const results = orchestrator.background.take();
     const delivered = backgroundOutcomes(results);

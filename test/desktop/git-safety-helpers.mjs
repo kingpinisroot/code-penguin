@@ -22,7 +22,8 @@ export async function sandboxProblem(workspace) {
 /**
  * Runs the calls listed as JSON in the prompt, one after another, and writes the decisions to `.claude-decisions.json`:
  * `write` and `wait` act on a file without asking, as a command could, `mcp` calls one of Penguin's own tools, and any
- * other name is a tool Claude Code asks permission for. Every start is noted in `claude-starts.jsonl`.
+ * other name is a tool Claude Code asks permission for. Every start is noted in `claude-starts.jsonl`, and the kinds of
+ * content in every message in `claude-messages.jsonl`.
  */
 const CLAUDE = `import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -46,7 +47,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ type: "control_response", response: { subtype: "success", request_id: frame.request_id,
       response: { models: [{ value: "default", resolvedModel: "fixture-opus", displayName: "Default" }], account: {} } } });
   } else if (frame.type === "control_response") pending.get(frame.response.request_id)?.(frame.response.response);
-  else if (frame.type === "user") void turn(frame.message.content[0].text);
+  else if (frame.type === "user") {
+    const { content } = frame.message;
+    appendFileSync(new URL("claude-messages.jsonl", import.meta.url), JSON.stringify(content.map(({ type }) => type)) + "\\n");
+    void turn(content.find(({ type }) => type === "text").text);
+  }
 }
 async function turn(prompt) {
   send({ type: "system", subtype: "init", cwd: process.cwd(), session_id, model: "fixture-claude" });
