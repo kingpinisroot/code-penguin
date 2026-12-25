@@ -15,11 +15,14 @@ import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const execFileAsync = promisify(execFile);
 const codexAvailable = spawnSync("codex", ["--version"], { stdio: "ignore" }).status === 0;
+// The scheduled schema workflow sets this: a missing Codex CLI is a failure there, never a skip.
+const requireCodex = process.env.PENGUIN_REQUIRE_CODEX === "1";
 
 // Generate the protocol from the installed Codex version instead of trusting
 // the hand-written fixture. The output goes to a temporary directory only.
 test("the Codex adapter uses methods and fields present in the official App Server schema",
-  { skip: !codexAvailable && "codex is not installed", timeout: 60_000 }, async (t) => {
+  { skip: !codexAvailable && !requireCodex && "codex is not installed", timeout: 60_000 }, async (t) => {
+    assert.ok(codexAvailable, "codex is not installed");
     const directory = await mkdtemp(join(tmpdir(), "penguin-codex-schema-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
     await execFileAsync("codex", ["app-server", "generate-ts", "--out", directory]);
