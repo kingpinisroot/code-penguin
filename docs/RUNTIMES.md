@@ -40,14 +40,14 @@ Claude Code sessions are created with `--session-id <uuid>` and reopened with `-
 
 ## Project trust
 
-An external CLI reads project files of its own, and some of them start commands. In a project you do not trust, Penguin makes the CLI leave them out, under every permission preset including Full Access.
+An external CLI reads project files of its own, and some of them start commands. In a project you do not trust, Penguin makes Claude Code, Codex and OpenCode leave them out, under every permission preset including Full Access. Antigravity is the exception: its CLI has no switch for this and decides itself what it loads from a project.
 
 | Runtime | In an untrusted project |
 | --- | --- |
 | Claude Code | Runs with `--setting-sources user`, for the model list as well as for every turn. The project’s hooks, settings, MCP servers (`.mcp.json`), skills and `CLAUDE.md` are not loaded, nor are MCP servers you added to Claude Code for that project only. Your own user settings and MCP servers still are. |
 | Codex | Every thread marks the folder, its parent folders and, for a linked worktree, the main repository as untrusted. The project’s `.codex` folder (settings, MCP servers, hooks) and `AGENTS.md` are not loaded. Your own Codex settings and MCP servers still are. |
 | OpenCode | Runs with `OPENCODE_DISABLE_PROJECT_CONFIG=true`. The project’s `opencode.json`, `.opencode` folder (plugins, tools, MCP servers, skills) and `AGENTS.md` are not loaded. Read Only, Workspace Write and the model list leave them out in a trusted project too. Your own OpenCode settings still apply. |
-| Antigravity | No difference: its CLI has no switch for this and decides itself what it loads from the project. |
+| Antigravity | Not restricted: its CLI has no switch for this and decides itself what it loads from the project. The window warns you while Antigravity is selected. Only the model list is held back until you trust the project and have reviewed any changes. |
 
 In a trusted project, each CLI otherwise loads what it would load in a terminal. A chat in its own worktree follows the trust of its project. A change applies from the next model list and the next run. A Claude Code version that does not know `--setting-sources` refuses to start in an untrusted project; update it.
 
