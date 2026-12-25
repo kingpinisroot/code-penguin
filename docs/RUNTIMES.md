@@ -69,6 +69,8 @@ The review shows the changes file by file. **Trust changes** approves exactly th
 
 Files in the project folder count, and those in the folders above it up to the repository’s top folder or the trusted folder, but never those in your home folder. Links count with their target. A chat in its own worktree has its own files; content you approved in the project counts as approved there too. Projects trusted before this check existed are taken over when none of these files was touched since; otherwise Penguin asks once.
 
+Listing Antigravity models opens an ACP session. Because the CLI has no documented way to disable workspace settings for that session, the list is unavailable until you trust the project and review any changes.
+
 What the check does not cover:
 
 - Instructions such as `AGENTS.md` and `CLAUDE.md`, and settings in subfolders of the project, such as a package’s own `.claude/skills`.

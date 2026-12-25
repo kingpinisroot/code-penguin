@@ -156,3 +156,17 @@ test("a worktree chat needs no review for the project's approved settings, and i
   await call("/api/trust/review", "POST", { projectId, fingerprint: review.fingerprint, confirm: true });
   await run(turn);
 });
+
+test("Antigravity model discovery stays closed before trust and during settings review", async (t) => {
+  const { root, project, projectId, request, call } = await setup(t, { trust: false });
+  await writeFile(join(root, "bin", "agy"), "#!/bin/sh\necho started > agy-started\n", { mode: 0o700 });
+  const list = async () => {
+    const { status, body } = await request(`/api/runtimes/antigravity/models?projectId=${projectId}`);
+    assert.deepEqual([status, body.code], [409, "project_trust_required"]);
+    await assert.rejects(readFile(join(project, "agy-started")), { code: "ENOENT" });
+  };
+  await list();
+  await call("/api/trust", "PATCH", { path: project, trusted: true, confirm: true });
+  await put(project, "_agent/plugins.json", "{}");
+  await list();
+});
