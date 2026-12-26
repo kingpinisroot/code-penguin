@@ -15,6 +15,10 @@ import { mountApiClient } from "./api-client.js";
 import { mountOnboarding } from "./onboarding-ui.js";
 import { mountCommandPalette } from "./command-palette-ui.js";
 import { mountApprovals } from "./approvals-ui.js";
+import { dockOf } from "./run-cockpit-dock.js";
+import { mountRunLanes } from "./run-lanes-ui.js";
+import { mountRunSlots } from "./run-slots-ui.js";
+import { mountSettingsRail } from "./settings-rail-ui.js";
 import { mountComposerPalettes } from "./composer-palettes-ui.js";
 import { mountPluginsSettings } from "./plugins-settings-ui.js";
 import { mountMcpProviders } from "./mcp-providers-ui.js";
@@ -142,6 +146,9 @@ const app: AppContext = {
   get dictation() { return dictation; },
   get mcp() { return mcp; },
   get approvals() { return approvals; },
+  get runSlots() { return runSlots; },
+  get runLanes() { return runLanes; },
+  get settingsRail() { return settingsRail; },
   get skills() { return skills; },
   get openCommandPalette() { return openCommandPalette; },
   get threads() { return threads; },
@@ -380,7 +387,9 @@ const mcp: ReturnType<typeof mountMcpProviders> = mountMcpProviders({
 const { providerDialog, testProviderConnection } = mcp;
 
 const approvals = mountApprovals({
-  $, el, button, icon, state, request, notice, pretty, codeLines: renderer.codeLines, formatModelName, runs: runs as ApprovalsDeps["runs"],
+  $, el, button, icon, state, outcomes: chat.outcomes, approvalCache: cockpit.approvalCache,
+  mayReply: (requestId, runId) => runLanes.mayReply(requestId, runId),
+  request, notice, pretty, codeLines: renderer.codeLines, formatModelName, runs: runs as ApprovalsDeps["runs"],
   updateRunCount: cockpit.updateRunCount, updateTimers: cockpit.updateTimers, restoredStatus: cockpit.restoredStatus, renderSessions,
   runTitle: cockpit.runTitle, focusRun: cockpit.focusRun, closeSidebar, focusComposer,
   get currentView() { return chat.currentView as ApprovalsDeps["currentView"]; },
@@ -388,7 +397,43 @@ const approvals = mountApprovals({
   get clockOffset() { return chat.clockOffset; },
   set clockOffset(value) { chat.clockOffset = value; },
   get workbench() { return workbench; },
+  onInboxUpdate() {
+    runSlots.sync();
+    runLanes.sync();
+  },
 });
+
+const runSlots = mountRunSlots({
+  $, el, state,
+  get runSummaries() { return chat.runSummaries; },
+  get approvalCount() { return approvals.inboxItems.length; },
+});
+
+const runLanes = mountRunLanes({
+  $, el, button, statePanel, request, notice, state, activeProject,
+  runs: runs as Parameters<typeof mountRunLanes>[0]["runs"],
+  runFor: id => chat.runFor(id) as Parameters<typeof mountRunLanes>[0]["currentView"] | undefined,
+  get currentView() { return chat.currentView as Parameters<typeof mountRunLanes>[0]["currentView"]; },
+  get runSummaries() { return chat.runSummaries; },
+  runTitle: cockpit.runTitle, runPhase: cockpit.runPhase, runtimeNames,
+  focusRun: cockpit.focusRun, refreshLane: cockpit.refreshLane, restoreRuns: cockpit.restoreRuns,
+  show, focusComposer,
+  transcript: {
+    el, icon,
+    timelineFallback: renderer.timelineFallback as Parameters<typeof mountRunLanes>[0]["transcript"]["timelineFallback"],
+    appendUser: renderer.appendUser as Parameters<typeof mountRunLanes>[0]["transcript"]["appendUser"],
+    messageNode: renderer.messageNode as Parameters<typeof mountRunLanes>[0]["transcript"]["messageNode"],
+    placeResponse: renderer.placeResponse as Parameters<typeof mountRunLanes>[0]["transcript"]["placeResponse"],
+    toolActivity: renderer.toolActivity as Parameters<typeof mountRunLanes>[0]["transcript"]["toolActivity"],
+    finishTool: renderer.finishTool as Parameters<typeof mountRunLanes>[0]["transcript"]["finishTool"],
+    runtimeActivity: renderer.runtimeActivity as Parameters<typeof mountRunLanes>[0]["transcript"]["runtimeActivity"],
+    appendSavedActivities: renderer.appendSavedActivities as Parameters<typeof mountRunLanes>[0]["transcript"]["appendSavedActivities"],
+    runtimeDivider: renderer.runtimeDivider as Parameters<typeof mountRunLanes>[0]["transcript"]["runtimeDivider"],
+    modelIdentity: renderer.modelIdentity as Parameters<typeof mountRunLanes>[0]["transcript"]["modelIdentity"],
+  },
+});
+
+const settingsRail = mountSettingsRail({ $, state, show, focusComposer });
 
 // ---- Controls -------------------------------------------------------------------
 
@@ -510,6 +555,11 @@ const onboarding: ReturnType<typeof mountOnboarding> = mountOnboarding({
   permissionPresets, defaultPermissionPreset, permissionShell, trustDescription,
   get routeReady() { return navigation.routeReady; },
   get permissionSave() { return permissionSave; },
+  runtimeReady: () => {
+    const info = runtimeInfo();
+    return info ? info.installed : null;
+  },
+  currentDock: () => dockOf(chat.currentView as Parameters<typeof dockOf>[0]),
 });
 
 const desktopReady = boot.start();

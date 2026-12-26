@@ -1,0 +1,134 @@
+      <section id="runs" class="view" aria-labelledby="runs-title" hidden>
+        <h1 id="runs-title" class="sr-only" tabindex="-1">Runs</h1>
+        <div class="runs-shell">
+          <aside class="runs-inbox" data-empty="true" aria-label="Approval inbox">
+            <header class="runs-inbox-head"><h2>Approval inbox</h2><span class="runs-inbox-pos">0 / 0</span></header>
+            <div class="runs-inbox-list"></div>
+          </aside>
+          <div class="run-lanes" data-count="0"></div>
+        </div>
+      </section>
+      <section id="integrations" class="view sheet" aria-labelledby="integrations-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title"><h1 id="integrations-title">Integrations</h1><p class="hub-state" data-hub-state="all"></p></div>
+          <div id="hub-overview">
+            <div class="integrations-overview" data-integration-context="overview" aria-label="Integrations overview"></div>
+            <section id="hub-attention" aria-labelledby="hub-attention-title" hidden><h2 id="hub-attention-title">Needs attention</h2><div id="hub-attention-list"></div></section>
+          </div>
+          <div id="hub-catalog" data-catalog-host hidden></div>
+        </div>
+      </section>
+      <section id="files" class="view sheet" aria-labelledby="files-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title"><h1 id="files-title">Files and sources</h1><p id="project-path"></p></div>
+          <section aria-labelledby="project-sources-title">
+            <div class="section-actions"><h2 id="project-sources-title">Project sources</h2><button id="edit-project-sources" type="button" disabled>Edit sources</button></div>
+            <p class="muted">Available to every chat in this project.</p>
+            <div id="project-sources"></div>
+          </section>
+          <section class="section-block" aria-labelledby="attachments-title">
+            <div class="section-actions"><h2 id="attachments-title">Chat sources</h2><button id="edit-attachments" type="button" disabled>Edit sources</button></div>
+            <p class="muted">Sources added here are available to the whole conversation.</p>
+            <div id="chat-attachments"></div>
+          </section>
+        </div>
+      </section>
+      <section id="memory" class="view sheet" aria-labelledby="memory-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title section-actions">
+            <div><h1 id="memory-title">Project memory</h1><p>Save decisions and conventions Penguin can find in future chats.</p></div>
+            <div class="row-actions">
+              <button id="import-note" type="button" data-edit disabled>Import Markdown…</button>
+              <button id="add-note" type="button" class="primary" data-edit disabled>New note</button>
+            </div>
+          </div>
+          <div class="section-actions memory-toolbar">
+            <code id="memory-directory"></code>
+            <button id="refresh-memory" type="button" class="quiet-button">Refresh</button>
+          </div>
+          <p id="memory-status" class="empty-row" role="status"></p>
+          <ul id="memory-files" aria-label="Project notes"></ul>
+        </div>
+      </section>
+      <section id="plugins" class="view sheet" aria-labelledby="plugins-title" hidden>
+        <fieldset id="plugin-controls" class="sheet-inner" aria-labelledby="plugins-title" disabled>
+          <div class="section-title"><h1 id="plugins-title">Plugins</h1><p>Discover plugins and manage their permissions and runtime access.</p></div>
+          <nav class="row-actions plugin-views" aria-label="Plugin views">
+            <button type="button" id="plugins-installed-tab" aria-pressed="true" aria-controls="plugins-installed">Installed</button>
+            <button type="button" id="plugins-catalog-tab" aria-pressed="false" aria-controls="plugins-catalog">Catalog</button>
+            <button type="button" id="plugins-claude-tab" aria-pressed="false" aria-controls="plugins-claude">Import from Claude Code</button>
+          </nav>
+          <p class="hub-state" data-hub-state="plugins"></p>
+          <div id="plugins-installed">
+            <div class="section-actions"><h2>Installed plugins</h2><button id="install-plugin" type="button" class="primary">Install plugin…</button></div>
+            <div id="plugin-list"></div>
+            <details class="section-block">
+              <summary>Built-in tools</summary>
+              <div id="builtin-tools"></div>
+            </details>
+          </div>
+          <div id="plugins-catalog" hidden>
+            <div class="row-actions">
+              <label>Search <input id="plugin-catalog-search" type="search" placeholder="Find a plugin"></label>
+              <label>Format <select id="plugin-catalog-format"><option value="">All formats</option><option value="openai">OpenAI / Codex</option><option value="claude-code">Claude Code</option></select></label>
+              <label>Category <select id="plugin-catalog-category" disabled></select></label>
+            </div>
+            <p id="plugin-catalog-status" role="status"></p>
+            <div id="plugin-catalog-list" class="plugin-grid"></div>
+          </div>
+          <div id="plugins-claude" hidden>
+            <div class="section-actions"><h2>Local Claude Code plugins</h2><button id="refresh-claude-plugins" type="button">Refresh</button></div>
+            <p id="plugin-claude-status" role="status"></p>
+            <div id="plugin-claude-list" class="plugin-grid"></div>
+          </div>
+        </fieldset>
+      </section>
+      <section id="agents" class="view sheet" aria-labelledby="agents-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title"><h1 id="agents-title">Agents</h1><p>Follow the work Code Penguin delegates in this workspace.</p></div>
+          <div id="agent-live"></div>
+          <div id="agent-history"></div>
+          <section class="section-block"><h2>Available helpers</h2><p>Code Penguin chooses a helper when a task can be delegated.</p><div id="agent-roster"></div></section>
+        </div>
+      </section>
+      <section id="mcp" class="view sheet" aria-labelledby="mcp-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title section-actions"><div><h1 id="mcp-title">MCP servers</h1><p>All projects can see global servers. Each project chooses which servers it can use.</p></div><button id="add-mcp" class="primary" disabled>Add server</button></div>
+          <p class="hub-state" data-hub-state="mcp"></p><div class="hub-filters" data-hub-filters="mcp" role="group" aria-label="Filter by status"></div>
+          <nav class="row-actions mcp-views" aria-label="MCP views">
+            <button type="button" id="mcp-configured-tab" aria-pressed="true" aria-controls="mcp-configured">Configured servers</button>
+            <button type="button" id="mcp-catalog-tab" aria-pressed="false" aria-controls="mcp-catalog">Catalog</button>
+          </nav>
+          <div id="mcp-configured">
+            <div id="servers"></div>
+            <div class="section-block"><button id="discover" disabled>Check connections</button><div id="mcp-result"></div></div>
+          </div>
+          <div id="mcp-catalog" hidden>
+            <div class="row-actions"><label>Search <input id="mcp-search" type="search" placeholder="Find an MCP server"></label><label>Category <select id="mcp-category" disabled></select></label></div>
+            <p id="mcp-catalog-status" role="status"></p>
+            <div id="mcp-catalog-list"></div>
+          </div>
+        </div>
+      </section>
+      <section id="skills" class="view sheet" aria-labelledby="skills-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title section-actions"><div><h1 id="skills-title">Skills</h1><p>Changes apply to the next run. Select a skill to inspect its instructions.</p></div><div class="row-actions"><button id="import-skill" type="button" disabled>Import skill…</button><button id="add-skill" class="primary" disabled>Add skill</button></div></div>
+          <p class="hub-state" data-hub-state="skills"></p>
+          <div class="catalog-search-field" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg><input id="skills-search" class="catalog-search" type="search" aria-label="Search skills" placeholder="Search skills" autocomplete="off" spellcheck="false"></div>
+          <div class="hub-filters" data-hub-filters="skills" role="group" aria-label="Filter by status"></div>
+          <div>
+            <div id="skills-list"></div>
+            <div id="skills-empty" hidden></div>
+          </div>
+        </div>
+      </section>
+      <section id="hooks" class="view sheet" aria-labelledby="hooks-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title section-actions"><div><h1 id="hooks-title">Hooks</h1><p>Run a shell command when a specific event occurs.</p></div><button id="add-hook" class="primary" disabled>Add hook</button></div>
+          <p class="hub-state" data-hub-state="hooks"></p><div class="hub-filters" data-hub-filters="hooks" role="group" aria-label="Filter by status"></div>
+          <div>
+            <div id="hooks-list"></div>
+            <div id="hooks-empty" hidden></div>
+          </div>
+        </div>
+      </section>

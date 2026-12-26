@@ -222,8 +222,11 @@ export function mountRunStatus(deps: RunCockpitDeps, runCommand: (text: string) 
       } else if (timer.textContent !== "Expired") {
         const panel = timer.closest("form")!;
         const actions = panel.querySelector(".row-actions")!;
-        if (document.activeElement!.closest(".row-actions, .secret-field")?.closest("form") === panel) panel.querySelector<HTMLElement>(".approval-links button")?.focus();
-        for (const control of actions.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = true;
+        const focused = document.activeElement!;
+        if (!focused.matches(".inbox-jump") && focused.closest(".row-actions, .secret-field")?.closest("form") === panel) {
+          panel.querySelector<HTMLElement>(".approval-links button, .inbox-jump")?.focus();
+        }
+        for (const control of actions.querySelectorAll<HTMLButtonElement>("button:not(.inbox-jump)")) control.disabled = true;
         // An expired form cannot be sent, so it keeps no secret.
         for (const field of panel.querySelectorAll(".secret-field")) {
           field.querySelector("input")!.value = "";

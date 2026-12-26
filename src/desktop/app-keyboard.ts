@@ -16,7 +16,7 @@ const fixedKeys = new Set<string>(["send", "newline", "older", "newer", "escape"
 
 type KeyboardDeps = Pick<AppContext,
   "state" | "request" | "notice" | "modal" | "chatFind" | "activeProject" | "permissionSave" | "settings" | "models" | "chat" | "composer" |
-  "sidebar" | "runtimePicker" | "permissions" | "approvals" | "hub" | "palettes" | "dictation" | "openCommandPalette" | "workbench">;
+  "sidebar" | "runtimePicker" | "permissions" | "approvals" | "settingsRail" | "hub" | "palettes" | "dictation" | "openCommandPalette" | "workbench">;
 
 export function mountAppKeyboard(deps: KeyboardDeps) {
   const { state, request, notice, modal, chatFind, activeProject } = deps;
@@ -321,6 +321,11 @@ export function mountAppKeyboard(deps: KeyboardDeps) {
       } else {
         pendingEscape = { run: state.run, time: now };
       }
+      return;
+    }
+    if (event.key === "Escape" && !event.repeat && deps.settingsRail.active()) {
+      event.preventDefault();
+      deps.settingsRail.exit();
       return;
     }
     if (matchesKey(event, "settings")) {

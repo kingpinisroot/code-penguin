@@ -1,6 +1,8 @@
 import { $, button, choices, copyText, el, field, icon, statePanel } from "./app-dom.js";
+import { mountAppearanceDrawer, type WallpaperSnapshot } from "./appearance-drawer-ui.js";
 import { mountAppearance } from "./appearance.js";
 import { desktopModelName } from "../llm/model-names.js";
+import { SETTINGS_RAIL_VIEWS } from "./settings-rail-ui.js";
 import { mountSettings } from "./settings-ui.js";
 import { displayText } from "./threads-ui.js";
 import type { AppContext } from "./app-types.js";
@@ -53,6 +55,15 @@ export function mountAppSettings(deps: SettingsDeps) {
   // ---- Wallpaper ------------------------------------------------------------------
 
   let wallpaperUrl: string | null | undefined, wallpaperVersion: string | undefined;
+  let wallpaperSnapshot: WallpaperSnapshot = { enabled: false, dim: 0, blur: 0, version: null };
+  function syncWallpaperSnapshot() {
+    wallpaperSnapshot = {
+      enabled: $("wallpaper-enabled").checked,
+      dim: $("wallpaper-dim").valueAsNumber || 0,
+      blur: $("wallpaper-blur").valueAsNumber || 0,
+      version: wallpaperVersion ?? null,
+    };
+  }
   function previewWallpaper() {
     const chat = $("chat");
     chat.classList.toggle("has-wallpaper", Boolean(wallpaperUrl && $("wallpaper-enabled").checked));
@@ -64,7 +75,7 @@ export function mountAppSettings(deps: SettingsDeps) {
       $("wallpaper-preview").style.setProperty("--wallpaper-" + key, value);
     }
   }
-  async function wallpaper(method: HttpMethod, data?: object) {
+  async function wallpaper(method: HttpMethod, data?: object): Promise<boolean> {
     const controls = $("wallpaper-controls");
     const status = $("wallpaper-status");
     controls.disabled = true;
@@ -83,8 +94,12 @@ export function mountAppSettings(deps: SettingsDeps) {
       $("wallpaper-dim").value = String(item?.dim ?? 0);
       $("wallpaper-blur").value = String(item?.blur ?? 0);
       previewWallpaper();
+      syncWallpaperSnapshot();
+      if (method === "PUT" || method === "DELETE") appearanceDrawer?.invalidate();
+      return true;
     } catch (error) {
       status.textContent = (error as Error).message;
+      return false;
     } finally {
       controls.disabled = false;
     }
@@ -99,16 +114,26 @@ export function mountAppSettings(deps: SettingsDeps) {
       return;
     }
     const reader = new FileReader();
-    reader.onload = () => wallpaper("PUT", { input: reader.result });
+    reader.onload = () => void wallpaper("PUT", { input: reader.result });
     reader.onerror = () => { $("wallpaper-status").textContent = "Could not read the file."; };
     if (/\.(json|css)$/i.test(file.name)) reader.readAsText(file);
     else reader.readAsDataURL(file);
   };
-  $("wallpaper-remove").onclick = () => wallpaper("DELETE");
+  $("wallpaper-remove").onclick = () => void wallpaper("DELETE");
   for (const key of ["enabled", "dim", "blur"]) {
     const control = $<HTMLInputElement>("wallpaper-" + key);
-    control.oninput = previewWallpaper;
-    control.onchange = () => wallpaper("PATCH", { [key]: key === "enabled" ? control.checked : control.valueAsNumber });
+    control.oninput = () => {
+      appearanceDrawer?.beforeEdit();
+      previewWallpaper();
+      syncWallpaperSnapshot();
+      appearanceDrawer?.afterEdit();
+    };
+    control.onchange = () => {
+      appearanceDrawer?.beforeEdit();
+      syncWallpaperSnapshot();
+      appearanceDrawer?.afterEdit();
+      void wallpaper("PATCH", { [key]: key === "enabled" ? control.checked : control.valueAsNumber });
+    };
   }
 
   // ---- Runtime settings -----------------------------------------------------------
@@ -275,6 +300,7 @@ export function mountAppSettings(deps: SettingsDeps) {
   // ---- Pages ----------------------------------------------------------------------
 
   let renderAppearance: ReturnType<typeof mountAppearance>;
+  let appearanceDrawer: ReturnType<typeof mountAppearanceDrawer> | undefined;
   let settingsUi: SettingsUi;
   let settingsAnchor: { section: string; anchor?: string } | null | undefined;
 
@@ -292,6 +318,9 @@ export function mountAppSettings(deps: SettingsDeps) {
   }
 
   function selectSettings(section: string, anchor?: string | null, options?: { restoring?: boolean }) {
+    if (!options?.restoring && SETTINGS_RAIL_VIEWS.has(state.view) && state.view !== "settings") {
+      deps.navigation.show("settings");
+    }
     const target = settingsUi.resolve(section, anchor as string | undefined);
     settingsAnchor = target.anchor ? target : null;
     settingsUi.select(target.section, target.anchor, options);
@@ -301,15 +330,30 @@ export function mountAppSettings(deps: SettingsDeps) {
   function mountPages() {
     renderAppearance = mountAppearance({ $, state, request,
       onState: (value, id = "appearance", retry) => settingsUi.setState(id, value, retry),
+      onBeforeEdit: () => appearanceDrawer?.beforeEdit(),
+      onAfterEdit: () => appearanceDrawer?.afterEdit(),
+      onInvalidate: () => appearanceDrawer?.invalidate(),
       ui: { el, button, icon, statePanel, modal, field, notice, copy: copyText, menu: (...args) => settingsUi.openPopover(...args),
         action: (...args) => settingsUi.action(...args), linkActions: id => settingsUi.linkActions(id) } });
+    appearanceDrawer = mountAppearanceDrawer({
+      $,
+      readLook: () => renderAppearance.currentLook(),
+      readSlots: () => renderAppearance.themes.slots(),
+      readWallpaper: () => wallpaperSnapshot,
+      restoreLook: look => renderAppearance.restoreLook(look),
+      restoreSlots: slots => renderAppearance.themes.restoreSlots(slots),
+      restoreWallpaper: target => wallpaper("PATCH", { enabled: target.enabled, dim: target.dim, blur: target.blur }),
+      announce: message => renderAppearance.announce(message),
+    });
     settingsUi = mountSettings({ $, show: deps.navigation.show, button, el, icon, notice, copy: copyText, navigate: selectSettings,
       onNavigate: (push, restoring) => {
-        if (settingsAnchor?.section !== deps.navigation.selectedSection()?.dataset.settings) settingsAnchor = null;
-        if (["catalog", "models"].includes(deps.navigation.selectedSection()?.dataset.settings!)) deps.hub.catalogUi.open();
-        if (deps.navigation.selectedSection()?.dataset.settings === "voice") void deps.dictation.refresh();
+        const currentSection = deps.navigation.selectedSection()?.dataset.settings;
+        appearanceDrawer?.syncSection(currentSection);
+        if (settingsAnchor?.section !== currentSection) settingsAnchor = null;
+        if (["catalog", "models"].includes(currentSection!)) deps.hub.catalogUi.open();
+        if (currentSection === "voice") void deps.dictation.refresh();
         // The tray can appear after the app started, for example at login.
-        if (deps.navigation.selectedSection()?.dataset.settings === "background") {
+        if (currentSection === "background") {
           void request<BootPayload>("/api/bootstrap").then(data => renderBackground(data.background), () => {});
         }
         if (state.view !== "settings") return;

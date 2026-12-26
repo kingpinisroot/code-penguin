@@ -113,10 +113,15 @@ test("the way to an approval follows a changed shortcut and the command palette 
   await until('q("#command-palette").open');
   const search = text => evaluate(`q("#command-query").value = "${text}"; q("#command-query").dispatchEvent(new Event("input"));
     [...document.querySelectorAll("#command-results [role=group]")].map(group => group.getAttribute("aria-label"))`);
-  assert.equal((await search("approv"))[0], "Runs and approvals");
-  assert.equal(await evaluate('q("#command-results [aria-selected=true]").dataset.id'), "approval:one");
+  // Unprefixed search ranks chat titles first; the approval is in the live group.
+  const approvalGroups = await search("approv");
+  assert.equal(approvalGroups[0], "Chats");
+  assert.ok(approvalGroups.includes("Runs and approvals"), JSON.stringify(approvalGroups));
+  assert.match(await evaluate('q("#command-results [aria-selected=true]").dataset.id'), /^chat:/);
   assert.equal((await search("settings"))[0], "Commands", "commands stay on top of a search that finds no approval");
-  await search("approv");
+  // A query that matches only the live approval row selects it and Enter focuses its deny button.
+  assert.equal((await search("bash"))[0], "Runs and approvals");
+  assert.equal(await evaluate('q("#command-results [aria-selected=true]").dataset.id'), "approval:one");
   await press("Enter");
   await until('!q("#command-palette").open && focused() === "one deny"');
   assert.deepEqual(await decisions(), []);

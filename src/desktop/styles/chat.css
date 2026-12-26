@@ -48,7 +48,7 @@
   clip-path: polygon(50% 17%, 64% 25%, 67% 37%, 74% 48%, 77% 73%, 67% 64%, 63% 70%, 69% 81%, 30% 81%, 37% 70%, 33% 64%, 23% 73%, 26% 48%, 33% 37%, 36% 25%);
 }
 .icefield { width: 100%; color: var(--accent); opacity: .63; mask-image: linear-gradient(90deg, transparent, var(--text) 30% 41%, transparent 47% 53%, var(--text) 59% 70%, transparent); }
-#messages { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--turn-gap); padding: var(--space-6) 0; }
+#messages, .lane-messages { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--turn-gap); padding: var(--space-6) 0; }
 .message { min-width: 0; }
 .message.user {
   justify-self: end;

@@ -549,9 +549,9 @@ img.skill-art { padding: 1px; border-radius: 4px; background: var(--well); }
 .session-row[aria-current] .session { color: var(--text); }
 .session-row.running .session::before { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-surface); }
 .session-row.awaiting .session::before { border-radius: 0; transform: rotate(45deg); background: var(--warn); }
-#messages .code-head, #messages .markdown-header { background: var(--raised); }
-#messages .code-block pre { font-size: 13px; }
-#messages .activity[open] { background: var(--surface); }
+:is(#messages, .lane-messages) :is(.code-head, .markdown-header) { background: var(--raised); }
+:is(#messages, .lane-messages) .code-block pre { font-size: 13px; }
+:is(#messages, .lane-messages) .activity[open] { background: var(--surface); }
 .wb-top [role="tablist"] {
   display: flex;
   flex: 1;

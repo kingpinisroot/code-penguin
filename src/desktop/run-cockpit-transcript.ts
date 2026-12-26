@@ -64,11 +64,15 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
     startActivity(group, action);
   }
 
+  /** The element to keep at its end, or null when the reader scrolled away or the chat is not on screen. */
+  function followed() {
+    const scroll = view.scroll ?? $("scroll");
+    return (view.scroll || visible()) && deps.followingChat(scroll) ? scroll : null;
+  }
   function keepFollowing(change: () => void) {
-    const scroll = $("scroll");
-    const follow = visible() && deps.followingChat(scroll);
+    const scroll = followed();
     change();
-    if (follow) scroll.scrollTop = scroll.scrollHeight;
+    if (scroll) scroll.scrollTop = scroll.scrollHeight;
   }
   const responseBlock = (turn: ChatTurn) => preview ?? turns.assistant(turn, runtime);
   function append(item: HTMLElement | null, turn = turns.resolve()) {
@@ -161,8 +165,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
     renderTimer = setTimeout(() => {
       renderTimer = 0;
       lastPaint = performance.now();
-      const scroll = $("scroll");
-      const follow = visible() && deps.followingChat(scroll);
+      const scroll = followed();
       for (const entry of pending.values()) {
         if (entry.textReplaced || entry.textDirtyFrom !== undefined || entry.text.length !== entry.renderedTextLen) {
           const plain = entry.text.length > PLAIN_ANSWER_LIMIT;
@@ -185,7 +188,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
           entry.reasoningDirtyFrom = undefined;
         }
       }
-      if (follow) scroll.scrollTop = scroll.scrollHeight;
+      if (scroll) scroll.scrollTop = scroll.scrollHeight;
     }, wait);
   }
   function clearPending() {
@@ -351,11 +354,10 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
         run.sent = true;
       }
       if (data.guidance?.id) guidance.delivered(data.guidance.id);
-      const scroll = $("scroll");
-      const follow = visible() && deps.followingChat(scroll);
-      deps.appendUser(turns, data, view.session, view.activity);
-      deps.turnRail.sync();
-      if (follow) scroll.scrollTop = scroll.scrollHeight;
+      keepFollowing(() => {
+        deps.appendUser(turns, data, view.session, view.activity);
+        deps.turnRail.sync();
+      });
       status.textContent = "Waiting for the model…";
     } else if (data.role === "tool") {
       const turn = turns.resolve(data.turnId);

@@ -1,0 +1,132 @@
+@layer components {
+.palette-group {
+  margin: 4px 0 2px;
+  padding: 2px 9px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.palette-group:not(:first-child) {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+#command-palette {
+  width: min(720px, calc(100vw - var(--space-6)));
+  max-height: min(620px, 64dvh);
+  margin: min(7dvh, var(--space-16)) auto auto;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-2xl);
+  background: var(--overlay);
+  box-shadow: var(--elev-3);
+  overscroll-behavior: contain;
+}
+/* Let short lists hug their results. Leave space above the live composer,
+   including its setup card, while keeping at least one result reachable. */
+@supports (bottom: anchor(--composer-wrap top)) and (max-height: stretch) {
+  @media (height >= 480px) {
+    .composer-wrap { anchor-name: --composer-wrap; }
+    #command-palette {
+      position: fixed;
+      top: 0;
+      bottom: clamp(max(29dvh, 100dvh - 684px), anchor(--composer-wrap top, 0px), 100dvh - 264px);
+      height: fit-content;
+      max-height: stretch;
+    }
+  }
+}
+#command-palette::backdrop { background: var(--scrim); backdrop-filter: blur(var(--space-1)); }
+#command-palette[open] { display: flex; flex-direction: column; }
+.command-bar, .command-footer, .command-option { display: flex; align-items: center; gap: var(--space-2); }
+.command-bar { padding: var(--space-3) var(--space-4); color: var(--text-muted); }
+#command-query {
+  flex: 1;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+  padding: var(--space-1_5);
+  font: var(--type-heading);
+  font-size: 18px;
+}
+#command-scope, #command-modes {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--space-1);
+  padding: 0 var(--space-3) var(--space-2);
+  color: var(--text-muted);
+}
+#command-scope:empty { display: none; }
+#command-scope button {
+  min-width: 0;
+  padding: var(--space-1);
+  font: var(--type-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+#command-modes { overflow-x: auto; border-bottom: 1px solid var(--hairline); }
+#command-modes button {
+  flex: none;
+  min-height: var(--space-8);
+  padding: var(--space-1) var(--space-1_5);
+  border-color: transparent;
+  background: transparent;
+  font: var(--type-small);
+}
+#command-modes button:focus-visible { outline-offset: var(--focus-inset); }
+#command-modes button:hover { background: var(--raised); }
+#command-modes button[aria-pressed="true"] { background: var(--accent-surface); color: var(--accent); }
+#command-modes kbd { font-weight: var(--weight-semibold); color: var(--accent); }
+#command-results {
+  min-height: 0;
+  max-height: min(440px, 44dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-2);
+}
+#command-results:empty { display: none; }
+#command-results .palette-group { margin-block: var(--space-2); font: var(--type-micro); letter-spacing: var(--tracking-micro); }
+.command-option { cursor: pointer; border-radius: var(--radius-md); padding: var(--space-2) var(--space-3); font: var(--type-body); }
+.command-option:hover { background: var(--raised); }
+.command-option[aria-selected="true"] { background: var(--accent-surface); color: var(--accent); }
+.command-option svg { flex: none; }
+.command-option span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.command-option span + span { margin-left: auto; color: var(--muted); max-width: 50%; font-size: 12px; }
+.command-option[data-kind="message"] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  row-gap: 3px;
+}
+.command-option[data-kind="message"] span + span { max-width: none; }
+.command-option[data-kind="message"] span:last-child { grid-column: 2 / -1; margin-left: 0; }
+.command-option mark { background: transparent; color: var(--accent); font-weight: 700; text-decoration: underline; }
+.command-option .status-chip { flex: none; margin-left: 6px; }
+.command-empty { text-align: center; padding: 28px 8px; color: var(--muted); }
+.command-footer { flex-wrap: wrap; justify-content: space-between; padding: 9px 14px; border-top: 1px solid var(--hairline); color: var(--muted); font-size: 11px; }
+.command-option .command-project-tag {
+  flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 28%;
+  padding: var(--space-0_5) var(--space-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-full);
+  background: var(--project);
+  color: var(--text);
+  font: var(--type-small);
+}
+@media (width < 680px) {
+  #command-palette { margin-top: var(--space-3); }
+  #command-query { font-size: 16px; }
+  .command-bar { padding: var(--space-2); }
+  .command-footer { row-gap: var(--space-1); }
+}
+@media (height < 480px) {
+  #command-palette { margin-top: var(--space-2); max-height: calc(100dvh - var(--space-4)); }
+}
+}

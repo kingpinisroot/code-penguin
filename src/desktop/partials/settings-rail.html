@@ -1,0 +1,43 @@
+    <aside id="settings-rail" class="settings-navigation" data-page="detail" aria-label="Settings" hidden>
+      <button type="button" id="settings-exit" class="quiet-button" aria-label="Back to chat" title="Back to chat"><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg>Back to chat<kbd aria-hidden="true">Esc</kbd></button>
+      <h1 id="settings-title">Settings</h1>
+      <div class="settings-search"><label><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg><input id="settings-search" type="search" aria-label="Search settings" placeholder="Search settings" autocomplete="off"></label><button type="button" id="settings-filter" class="icon" popovertarget="settings-filter-menu" title="Search filters" aria-label="Search filters"><svg class="icon-svg" aria-hidden="true"><use href="#i-adjustments"></use></svg></button></div>
+      <div id="settings-filter-menu" class="setting-popover" popover role="group" aria-label="Search filters"></div>
+      <div id="settings-count" role="status"></div>
+      <nav id="settings-categories" aria-label="Settings categories">
+        <button type="button" data-settings="overview" aria-current="true" title="Overview"><svg class="icon-svg" aria-hidden="true"><use href="#i-grid"></use></svg><span>Overview</span><i class="nav-dot" data-nav-dot="overview" role="img" hidden></i></button>
+        <div role="group" aria-labelledby="settings-group-general">
+          <p id="settings-group-general" class="settings-group">General</p>
+          <button type="button" data-settings="interface" title="Interface"><svg class="icon-svg" aria-hidden="true"><use href="#i-interface"></use></svg><span>Interface</span><i class="nav-dot" data-nav-dot="interface" role="img" hidden></i></button>
+          <button type="button" data-settings="chat-input" title="Chat &amp; Input"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg><span>Chat &amp; Input</span><i class="nav-dot" data-nav-dot="chat-input" role="img" hidden></i></button>
+          <button type="button" data-settings="voice" title="Voice"><svg class="icon-svg" aria-hidden="true"><use href="#i-microphone"></use></svg><span>Voice</span><i class="nav-dot" data-nav-dot="voice" role="img" hidden></i></button>
+          <button type="button" data-settings="notifications" title="Notifications"><svg class="icon-svg" aria-hidden="true"><use href="#i-bell"></use></svg><span>Notifications</span><i class="nav-dot" data-nav-dot="notifications" role="img" hidden></i></button>
+          <button type="button" data-settings="background" title="Background"><svg class="icon-svg" aria-hidden="true"><use href="#i-workbench"></use></svg><span>Background</span><i class="nav-dot" data-nav-dot="background" role="img" hidden></i></button>
+          <button type="button" data-settings="shortcuts" title="Shortcuts"><svg class="icon-svg" aria-hidden="true"><use href="#i-keyboard"></use></svg><span>Shortcuts</span><i class="nav-dot" data-nav-dot="shortcuts" role="img" hidden></i></button>
+        </div>
+        <div role="group" aria-labelledby="settings-group-intelligence">
+          <p id="settings-group-intelligence" class="settings-group">Intelligence</p>
+          <button type="button" data-settings="models" title="Models &amp; Providers"><svg class="icon-svg" aria-hidden="true"><use href="#i-models"></use></svg><span>Models &amp; Providers</span><i class="nav-dot" data-nav-dot="models" role="img" hidden></i></button>
+          <button type="button" data-settings="agent" title="Agent"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg><span>Agent</span><i class="nav-dot" data-nav-dot="agent" role="img" hidden></i></button>
+          <button type="button" data-settings="prompt" title="Prompt &amp; Instructions"><svg class="icon-svg" aria-hidden="true"><use href="#i-edit"></use></svg><span>Prompt &amp; Instructions</span><i class="nav-dot" data-nav-dot="prompt" role="img" hidden></i></button>
+        </div>
+        <div role="group" aria-labelledby="settings-group-extensions">
+          <p id="settings-group-extensions" class="settings-group">Extensions</p>
+          <button type="button" data-settings="integrations" title="Integrations"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg><span>Integrations</span><i class="nav-dot" data-nav-dot="integrations" role="img" hidden></i></button>
+          <button type="button" data-settings="catalog" title="Catalog"><svg class="icon-svg" aria-hidden="true"><use href="#i-archive"></use></svg><span>Catalog</span><i class="nav-dot" data-nav-dot="catalog" role="img" hidden></i></button>
+        </div>
+        <div role="group" aria-labelledby="settings-group-workspace">
+          <p id="settings-group-workspace" class="settings-group">Workspace</p>
+          <button type="button" data-settings="workspace" title="Project &amp; Trust"><svg class="icon-svg" aria-hidden="true"><use href="#i-workspace"></use></svg><span>Project &amp; Trust</span><i class="nav-dot" data-nav-dot="workspace" role="img" hidden></i></button>
+          <button type="button" data-settings="memory" title="Memory &amp; Sources"><svg class="icon-svg" aria-hidden="true"><use href="#i-memory"></use></svg><span>Memory &amp; Sources</span><i class="nav-dot" data-nav-dot="memory" role="img" hidden></i></button>
+        </div>
+        <div role="group" aria-labelledby="settings-group-system">
+          <p id="settings-group-system" class="settings-group">System</p>
+          <button type="button" data-settings="security" title="Security"><svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg><span>Security</span><i class="nav-dot" data-nav-dot="security" role="img" hidden></i></button>
+          <button type="button" data-settings="advanced" title="Advanced"><svg class="icon-svg" aria-hidden="true"><use href="#i-adjustments"></use></svg><span>Advanced</span><i class="nav-dot" data-nav-dot="advanced" role="img" hidden></i></button>
+          <button type="button" data-settings="about" title="About"><svg class="icon-svg" aria-hidden="true"><use href="#i-info"></use></svg><span>About</span><i class="nav-dot" data-nav-dot="about" role="img" hidden></i></button>
+        </div>
+      </nav>
+      <div id="settings-results" hidden></div>
+      <div id="settings-save-state" data-state="saved"><span role="status">All changes saved</span><button type="button" class="quiet-button" hidden></button></div>
+    </aside>

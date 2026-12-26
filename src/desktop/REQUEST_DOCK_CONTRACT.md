@@ -10,6 +10,9 @@ and focus belong to the renderer modules that draw them.
 | Dock state, order and outcomes | `src/desktop/request-dock-state.ts` |
 | Dock of a chat view, client for remembered approvals | `src/desktop/run-cockpit-dock.ts` |
 | Inbox entries | `src/desktop/approval-inbox-model.ts` |
+| Skip, Next and the remembered approvals of one run | `src/desktop/approval-inbox-nav.ts` |
+| Setup steps | `src/desktop/setup-dock-state.ts` |
+| Lanes and `canReply` | `src/desktop/run-lanes-state.ts` |
 | Sandbox label and "Needs you" | `src/desktop/sandbox-status.ts` |
 | Remembered approvals of a run | `src/desktop/approval-run-cache.ts` |
 | Their routes | `src/desktop/approval-cache-api.ts` |
@@ -95,7 +98,14 @@ that draw the dock do the rest:
   block the next run, `untrusted` when they are only left out;
 - call `setSetup({ needs })` while no message can be sent;
 - subscribe to the shown view's dock and drop the subscription when the view
-  changes.
+  changes;
+- with several chats side by side, check `canReply` right before a decision is
+  sent (`CONCURRENT_RUNS_CONTRACT.md`, "Replies").
+
+`setupDockOf(input)` gives the value for `setSetup`, and `setupProgress(input)`
+the step of three (project, provider, runtime). These steps are not the five of
+the "Getting started" checklist. Read the item with `setupItem(snapshot)`: in an
+untrusted project it is in `waiting`, because trust comes first.
 
 `continuation.actions` lists what to offer, the main action first: `continue`,
 `instruct` (continue with a message) and `settings` (the turn limit). `settings`
@@ -115,6 +125,22 @@ have no continuation. `outcomes` (what this window saw) counts more than
   Every listed copy hides part of the command, so the inbox may only deny it or
   open the chat. It is also false for a continuation.
 - `jump` has the fields of `focusRun`. It is null while a new chat has no ID.
+
+### Skip and Next
+
+`createInboxNav()` walks through the entries of all chats, one at a time.
+**Neither step sends anything to the server or decides a request.** A skipped
+request stays open and still expires at its time limit.
+
+| Call | Effect |
+| --- | --- |
+| `next()` | Moves the cursor to the next entry, from the last one back to the first |
+| `skip()` | Puts the current entry last in this window's order and moves to the next one. Entries that arrive later come before it. |
+| `sync(entries)` | Takes a new list. The cursor stays on its entry (`key`). Once that is gone, it moves to the one that came after it. |
+
+`position.index` counts from 0 and is -1 when the inbox is empty. Before a
+decision, check that `current` is still the entry the button was drawn for,
+since `sync` can move the cursor.
 
 `sessionNeedsAttention` applies the same rule to one chat for "Needs you":
 an open request, otherwise a last run that stopped at its turn limit, was paused
@@ -141,6 +167,11 @@ Errors are 400 `invalid_scope` for a missing or unknown scope and 400
 `invalid_scope_id` (`details: { scope }`) for a missing ID. Clearing never falls
 back to a wider scope. A run that has ended remembers nothing, so naming one
 returns `cleared: 0`.
+
+The inbox shows and clears one run at a time. `clearTarget` builds `{ scope:
+"run" | "entry", id }` and has no form for `all`. `clear` answers with the
+entries left in all runs, so pass its result through `cacheRows(entries, runId)`
+as well before showing it.
 
 Clearing applies to later requests. It does not stop an action that is already
 running. `approvalCacheClient(request)` wraps both routes for the renderer.

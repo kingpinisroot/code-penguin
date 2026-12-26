@@ -220,6 +220,14 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       $("response-announcement").textContent = "";
       $("action-announcement").textContent = "";
       chatFind.close();
+      // A peer lane view carries lane-scoped IDs and its own scroll hook; restore canonical IDs when focusing it.
+      view.messages.id = "messages";
+      view.messages.classList.remove("lane-messages");
+      view.status.id = "run-status";
+      view.timing.id = "run-timing";
+      view.approval.id = "approval";
+      delete (view as { scroll?: HTMLElement }).scroll;
+      delete (view as { drawTranscript?: unknown }).drawTranscript;
       old.messages.replaceWith(view.messages);
       old.status.replaceWith(view.status);
       old.timing.replaceWith(view.timing);

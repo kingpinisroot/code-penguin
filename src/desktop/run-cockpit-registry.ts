@@ -58,7 +58,8 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     return [project?.name, title].filter(Boolean).join(" / ");
   }
 
-  async function focusRun(target: RunTarget, permissions = false) {
+  /** `stay` keeps the current view, for the lanes. */
+  async function focusRun(target: RunTarget, permissions = false, stay = false) {
     if ($<HTMLDialogElement>("approval-inbox").open) $<HTMLDialogElement>("approval-inbox").close();
     if ($("run-cockpit").matches(":popover-open")) $("run-cockpit").hidePopover();
     deps.workbench.exitBrowserFullscreen();
@@ -75,7 +76,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
         await changeProject("/api/projects/active", "PUT", { id: projectId });
         if (projectId !== activeProject()?.id) return notice("Could not switch to the run’s project.");
       }
-      await openSession(sessionId);
+      await openSession(sessionId, undefined, { stay });
       if (state.session?.id !== sessionId) return;
       if (permissions) return openChatPermissions();
       deps.workbench.activity.dismissOverlay();
@@ -98,6 +99,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     const list = $("run-list");
     updateRunCount("run-count", deps.runSummaries.length);
     $("run-cockpit-open").setAttribute("aria-label", "Running conversations · " + deps.runSummaries.length);
+    deps.onCockpitUpdate?.();
     for (const card of list.querySelectorAll<HTMLElement>(".run-card")) {
       if (deps.runSummaries.some(run => run.id === card.dataset.runId)) continue;
       if (card.contains(document.activeElement)) $("run-cockpit-close").focus();
@@ -151,6 +153,37 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
       if (controls.contains(focused) && (focused as HTMLButtonElement).disabled) (jump.disabled ? $("run-cockpit-close") : jump).focus();
     }
     updateTimers();
+  }
+
+  // ---- Lanes without the focus --------------------------------------------------
+  // They stand beside the focused chat. `state.session` and the controls below the chat belong to that one, so nothing here
+  // touches them. Contract: CONCURRENT_RUNS_CONTRACT.md, "Lanes".
+  const inLane = (view: CockpitView) => view !== deps.currentView && Boolean(view.scroll);
+
+  /** Numbers the reads of a view's saved chat, so that a slow answer never replaces a newer one. */
+  const transcriptReads = new WeakMap<CockpitView, number>();
+  async function readTranscript(view: CockpitView) {
+    const read = (transcriptReads.get(view) ?? 0) + 1;
+    transcriptReads.set(view, read);
+    const session = await request<SavedSessionDetail>("/api/sessions/" + encodeURIComponent(view.sessionId!));
+    return transcriptReads.get(view) === read ? session : null;
+  }
+
+  function drawLane(view: CockpitView, session: SavedSessionDetail) {
+    const scroll = view.scroll!;
+    const follow = deps.followingChat(scroll);
+    view.session = session;
+    view.drawTranscript?.(session);
+    if (follow) scroll.scrollTop = scroll.scrollHeight;
+  }
+
+  /** Reads and draws the saved chat of a lane, for a lane that was just mounted and for one whose run ended. */
+  async function refreshLane(view: CockpitView) {
+    if (!inLane(view) || !view.sessionId) return;
+    try {
+      const session = await readTranscript(view);
+      if (session && inLane(view) && view.sessionId === session.id) drawLane(view, session);
+    } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
   }
 
   // ---- Restored runs ----------------------------------------------------------
@@ -230,6 +263,10 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
           }
         } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
       }
+    } else if (inLane(view)) {
+      view.status.textContent = view.info = "";
+      delete view.status.dataset.state;
+      if (!deleting) await refreshLane(view);
     }
     const waiting = deps.followUps.peekFollowUp(view.sessionId);
     if (view.id !== id || !waiting) return;
@@ -282,7 +319,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
           if (view !== deps.currentView) deps.mountConversation(state.session);
           state.steer = view.steer;
           restoredStatus(view);
-        }
+        } else if (inLane(view)) restoredStatus(view);
       }
       for (const [id, view] of runs) {
         if (!view.restored || active.some(run => run.id === id)) continue;
@@ -403,15 +440,18 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     view.preview = preview;
     let text = "";
     let frame: number | null | undefined;
-    let transcriptGeneration = 0;
     function refreshTranscript() {
-      if (view !== deps.currentView || !view.sessionId || view.transcriptTimer) return;
+      if ((view !== deps.currentView && !inLane(view)) || !view.sessionId || view.transcriptTimer) return;
       view.transcriptTimer = setTimeout(async () => {
         view.transcriptTimer = null;
-        const generation = ++transcriptGeneration;
         try {
-          const session = await request<SavedSessionDetail>("/api/sessions/" + encodeURIComponent(view.sessionId!));
-          if (generation !== transcriptGeneration || view !== deps.currentView || !view.running || view.finished || !view.restored) return;
+          const session = await readTranscript(view);
+          if (!session || !view.running || view.finished || !view.restored) return;
+          // The focus may have moved while the chat was read.
+          if (view !== deps.currentView) {
+            if (inLane(view)) drawLane(view, session);
+            return;
+          }
           const follow = deps.followingChat($("scroll"));
           state.session = session;
           deps.renderMessages();
@@ -453,10 +493,11 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
             frame = null;
             if (!text || !view.running || !view.restored) return;
             preview.textContent = text;
-            if (view !== deps.currentView) return;
-            const follow = deps.followingChat($("scroll"));
+            if (view !== deps.currentView && !inLane(view)) return;
+            const scroll = view.scroll ?? $("scroll");
+            const follow = deps.followingChat(scroll);
             if (!preview.isConnected) view.messages.append(preview);
-            if (follow) $("scroll").scrollTop = $("scroll").scrollHeight;
+            if (follow) scroll.scrollTop = scroll.scrollHeight;
           });
         } else if (type === "message") {
           if (data.role === "assistant") {
@@ -493,5 +534,5 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     void restoreRuns();
   }
 
-  return { runTitle, focusRun, updateRunCount, restoreRuns, reattachRun, approvalCache: approvalCacheClient(request) };
+  return { runTitle, focusRun, updateRunCount, restoreRuns, refreshLane, reattachRun, approvalCache: approvalCacheClient(request) };
 }

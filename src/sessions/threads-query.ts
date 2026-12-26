@@ -387,6 +387,10 @@ function phraseValue(title: string, phrase: string, terms: number): number {
  * must match some field; a title with the whole query as one phrase ranks
  * first. Archived threads match but rank lower. An empty
  * query returns the most recently updated threads (pinned first).
+ *
+ * `titlesOnly` searches the redacted title and nothing else, so every hit has
+ * the field `title` and no snippet. Threads of projects that are not in
+ * `projects` are left out then.
  */
 export async function searchThreads(options: {
   penguinHome?: string;
@@ -394,14 +398,16 @@ export async function searchThreads(options: {
   projectId?: string;
   query: string;
   limit?: number;
+  titlesOnly?: boolean;
   /** Stops the search between files (rejects with the signal's reason). */
   signal?: AbortSignal;
 }): Promise<{ hits: ThreadSearchHit[]; total: number }> {
   const limit = Math.max(1, Math.min(THREAD_SEARCH_LIMIT, Math.floor(options.limit ?? 8)));
   const query = options.query.trim().toLowerCase().slice(0, 200);
   const terms = searchTerms(query);
-  const summaries = (await readThreadSummaries(options))
-    .filter((summary) => !options.projectId || summary.projectId === options.projectId);
+  const known = options.titlesOnly ? new Set(options.projects?.map(({ id }) => id)) : undefined;
+  const summaries = (await readThreadSummaries(options)).filter((summary) =>
+    (!options.projectId || summary.projectId === options.projectId) && (!known || known.has(summary.projectId ?? "")));
   const hits: ThreadSearchHit[] = [];
   for (const summary of summaries) {
     if (!terms.length) {
@@ -409,7 +415,9 @@ export async function searchThreads(options: {
       hits.push({ summary, score: summary.pinned ? 1 : 0, field: "title" });
       continue;
     }
-    const fields: Array<[ThreadSearchHit["field"], string, number]> = [
+    const fields: Array<[ThreadSearchHit["field"], string, number]> = options.titlesOnly ? [
+      ["title", redactSecretsInString(summary.title ?? "").toLowerCase(), 40],
+    ] : [
       ["title", (summary.title ?? "").toLowerCase(), 40],
       ["tags", summary.tags.join(" ").toLowerCase(), 25],
       ["firstPrompt", (summary.preview.firstPrompt ?? "").toLowerCase(), 15],

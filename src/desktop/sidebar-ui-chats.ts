@@ -16,6 +16,8 @@ interface OpenSessionOptions {
   /** Drops the result when the caller has moved on. */
   isStale?: () => boolean;
   findQuery?: string;
+  /** Keeps the current view, for a lane that opens its chat beside the others. */
+  stay?: boolean;
 }
 
 /** Scroll position of a chat, relative to the first visible message. */
@@ -74,7 +76,7 @@ export function mountChats(deps: SidebarDeps, { renderSessions, refreshSessions 
   // ---- Open a chat ---------------------------------------------------------
   // Keep a bounded set of reading positions, never whole offscreen chat trees.
   const readingPositions = new Map<string, ReadingPosition>();
-  function renderChat() {
+  function renderChat(stay = false) {
     const scroll = $("scroll");
     const oldId = deps.currentView.sessionId;
     if (oldId && scroll.clientHeight) {
@@ -94,7 +96,7 @@ export function mountChats(deps: SidebarDeps, { renderSessions, refreshSessions 
     renderSessions();
     renderSources();
     renderModel();
-    show("chat", { cancelRestore: false });
+    if (!stay) show("chat", { cancelRestore: false });
     const saved = readingPositions.get(state.session?.id!);
     const anchor = saved?.index && deps.responseNode(saved.index);
     scroll.scrollTop = anchor ? scroll.scrollTop + anchor.getBoundingClientRect().top -
@@ -102,7 +104,7 @@ export function mountChats(deps: SidebarDeps, { renderSessions, refreshSessions 
     deps.syncJump();
   }
 
-  function selectSession(session: OpenSession) {
+  function selectSession(session: OpenSession, stay = false) {
     if (state.session?.id !== session.id) {
       state.permission = session.settings?.permissionPreset;
       state.permissionConfirmedFullAccess = false;
@@ -116,7 +118,7 @@ export function mountChats(deps: SidebarDeps, { renderSessions, refreshSessions 
     resetCodeComposer();
     state.session = session;
     if (pendingHandoff()) state.catalog = pendingHandoff()!.catalog;
-    renderChat();
+    renderChat(stay);
     void loadCommands();
     deps.updateCommandHint();
     deps.syncDraft();
@@ -134,12 +136,12 @@ export function mountChats(deps: SidebarDeps, { renderSessions, refreshSessions 
   }
 
   async function openSession(id: string, eventIndex?: number,
-    { expectedProjectId, fromRoute = false, isStale, findQuery }: OpenSessionOptions = {}): Promise<OpenSession | null> {
+    { expectedProjectId, fromRoute = false, isStale, findQuery, stay = false }: OpenSessionOptions = {}): Promise<OpenSession | null> {
     if (id !== state.session?.id && !deps.workbench.leaveEditor()) return null;
     if (!fromRoute) cancelRouteRestore();
     if (deps.navigationLocked() || (deps.currentView.running && id === state.session?.id)) {
       if (id === state.session?.id) {
-        show("chat", { cancelRestore: !fromRoute });
+        if (!stay) show("chat", { cancelRestore: !fromRoute });
         if (findQuery) revealChatEvent(eventIndex, findQuery);
       }
       return null;
@@ -154,7 +156,7 @@ export function mountChats(deps: SidebarDeps, { renderSessions, refreshSessions 
         return null;
       }
       if (!fromRoute) deps.workbench.dismissOverlay({ navigate: false });
-      selectSession(session);
+      selectSession(session, stay);
       if (alreadyVisible) await deps.threads.shown();
       if (generation !== state.tracking || isStale?.()) return null;
       revealChatEvent(eventIndex, findQuery);

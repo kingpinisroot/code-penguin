@@ -16,7 +16,7 @@ import type { ChatTurn, ConversationTurns } from "./chat-turns.js";
 import type {
   ApiError, ApprovalRequest, ArtifactRecord, ChatSettings, ComposerAttachment, ContextDraft, ContextToken, DraftState, HttpMethod, InboxItem,
   LiveModel, MemoryDraftRecord, ModelSelection, PendingHandoff, PermissionPreset, ProviderProfile, ReadEventsFn, ReasoningMode, RendererDeps,
-  RunAgentState, RunSummary, RunView, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeModelOption, SessionDetail,
+  RunAgentState, RunSummary, RunView, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeModelOption, SavedSessionDetail, SessionDetail,
   SessionEvent, ShellMode, SkillDetail, StreamEvent, StreamFn, TimelineMessage, ViewName,
 } from "./renderer-types.js";
 import type { DockClosed, RequestDock } from "./request-dock-state.js";
@@ -93,6 +93,10 @@ export interface CockpitView extends RunView {
   guidance: GuidanceQueue;
   /** What the chat wants from its user. The renderer creates views without one: read it with `dockOf` (run-cockpit-dock.ts). */
   dock?: RequestDock;
+  /** The element that scrolls this chat while it is in a lane without the focus. The focused chat has none and uses `#scroll`. */
+  scroll?: HTMLElement;
+  /** Draws the saved chat into `messages` of such a lane. `renderMessages` only draws the focused chat. */
+  drawTranscript?: (session: SavedSessionDetail) => void;
   options?: RunOptions;
   info?: string;
   error?: string;
@@ -484,7 +488,7 @@ export interface RunCockpitDeps extends SharedDeps {
   updateBeacon(): void;
   renderSessions(): void;
   refreshSessions(): Promise<void>;
-  openSession(id: string): Promise<unknown>;
+  openSession(id: string, eventIndex?: number, options?: { stay?: boolean }): Promise<unknown>;
   newChat(): Promise<void>;
   changeProject(path: string, method: HttpMethod, data: object): Promise<unknown>;
   loadCommands(): Promise<void>;
@@ -585,4 +589,6 @@ export interface RunCockpitDeps extends SharedDeps {
   readonly onboardingDetectedSet: () => Set<string>;
   readonly onboardingUi: { pending: boolean };
   readonly syncOnboarding: () => Promise<void>;
+  /** Notifies titlebar slots and multi-run lanes when active runs change. */
+  readonly onCockpitUpdate?: () => void;
 }

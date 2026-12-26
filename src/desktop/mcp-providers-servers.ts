@@ -1,5 +1,6 @@
 import type { McpServerConfig } from "../config/types.js";
 import { DEFAULT_MCP_CALL_LIMIT_MS, MAX_MCP_CALL_LIMIT_MS, MIN_MCP_CALL_LIMIT_MS } from "../mcp/limits.js";
+import { renderIntegrationsTable } from "./integrations-table-ui.js";
 import type { CatalogEntry, McpCatalogData, McpProvidersDeps, McpServer } from "./mcp-providers-types.js";
 import type { ChoiceOption, FieldLabel, NextRunResult, NoticeSeverity, RequestFailure } from "./renderer-types.js";
 
@@ -36,10 +37,11 @@ export type McpServersUi = ReturnType<typeof mountMcpServers>;
 export function mountMcpServers(deps: McpProvidersDeps) {
   const {
     $, el, button, state, request, notice, savedNotice, statePanel, modal, field, editorButton, settingsBusy, save, reloadBoot,
-    syncControls, choices, activeProject, usageTable, isReservedOrchestratorName, rowFocus, discover, record, integrationItemFor,
+    syncControls, choices, activeProject, usageTable, isReservedOrchestratorName, rowFocus, discover, statusChip, integrationItemFor,
     mcpStepper, runtimeMatrix, applyHubFilter, copyButton,
   } = deps;
   const mcpConnections = new Map<string, ConnectionState>();
+  const mcpToolCounts = new Map<string, number>();
 
   // ---- Catalog ------------------------------------------------------------
   function showMcpCatalog(open: boolean, data?: McpCatalogData) {
@@ -194,77 +196,53 @@ export function mountMcpServers(deps: McpProvidersDeps) {
   function renderServers() {
     const restore = rowFocus($("servers"), "data-server");
     const container = $("servers");
-    container.replaceChildren(...state.boot!.mcp.map((server) => {
-      const remote = server.transport === "http";
-      const endpoint = remote && URL.canParse(server.url!) ? new URL(server.url!) : null;
-      const transport = endpoint ? endpoint.protocol.slice(0, -1).toUpperCase() : remote ? "HTTP(S)" : "Local process";
-      const scope = server.scope ?? (server.custom ? "project" : "config");
-      const global = scope === "global";
-      const actions = scope !== "config" ? [
-        editorButton("Edit", () => mcpDialog(server)),
-        ...(!global || server.disabled ? [editorButton(server.disabled ? "Enable server" : "Disable server",
-          () => save({ kind: "toggleMcp", name: server.name }).catch((error) => notice((error as RequestFailure).message)))] : []),
-        editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], global ? "Remove " + server.name + " from all projects?" : server.name), "danger"),
-      ] : [];
-      if (!server.disabled && server.enabledInProject !== false) actions.unshift(editorButton("Check connection", () => void discover(server.name)));
-      if (remote && !server.disabled && server.oauthStatus !== "connected") {
-        const waiting = oauthPolls.has(server.name);
-        actions.unshift(editorButton(waiting ? "Restart browser sign-in…" : "Sign in with browser…", () => {
-          if (waiting) stopOAuth(server.name);
-          void oauthConnect(server);
-        }));
-      }
-      if (remote && ["connected", "expired"].includes(server.oauthStatus!)) {
-        actions.push(editorButton("Disconnect OAuth", () => void oauthDisconnect(server)));
-      }
-      const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, actions,
-        server.disabled ? "Disabled" : server.projectOptIn ? "Opt-in required" : server.enabledInProject === false ? "Off here" : connectionLabel[mcpConnections.get(server.name)!] ?? "Connection not checked");
-      row.dataset.scope = scope;
-      row.dataset.server = server.name;
-      row.classList.add("mcp-server-row");
-      const copy = row.firstElementChild;
-      const heading = copy.querySelector("h3")!;
-      if (/^\/provider-logos\/[a-z0-9-]+\.svg$/.test(server.logoUrl ?? "")) {
-        const logo = el("span", undefined, "catalog-logo mcp-server-logo");
-        logo.setAttribute("aria-hidden", "true");
-        const image = el("img");
-        image.alt = "";
-        image.src = server.logoUrl!;
-        logo.append(image);
-        heading.prepend(logo);
-      }
-      heading.append(el("span", global ? "All projects" : scope === "project" ? "This project only" : "penguin.json", "mcp-scope"));
-      copy.append(mcpStepper(server));
-      row.dataset.integrationStatus = integrationItemFor("mcp", "mcp:" + server.name)?.status ??
-        (server.disabled || server.enabledInProject === false ? "off" : "active");
-      if (global) {
-        if (!server.disabled) copy.append(projectMcpSwitch(server));
-        copy.append(el("small", "Access is granted per project. " + (remote ? "Browser sign-in is shared by enabled projects." : "Runs in the calling project’s sandbox.")));
-      } else if (scope === "project") copy.append(el("small", "Legacy workspace entry. A local definition takes precedence over a global one with the same name."));
-      if (!(remote && server.oauthStatus === "connected" && server.credentialSource === "none")) copy.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
-      if (remote) {
-        const status = server.oauthStatus ?? "disconnected";
-        const badge = el("small", `OAuth · ${status}`, "oauth-state");
-        badge.dataset.status = status;
-        row.firstElementChild.append(badge);
-        if (oauthPolls.has(server.name)) row.firstElementChild.append(el("small", "Waiting for browser authorization…"));
-        if (server.disabled) row.firstElementChild.append(el("small", "Enable the server to try browser sign-in."));
-      }
-      const shared = sharedMcpRuntimes(server).map(({ label }) => label);
-      if (shared.length) copy.append(el("small", "Shared with " + shared.join(", ") + " · Manage project access in Runtime access above"));
-      const matrix = runtimeMatrix(server);
-      if (matrix) copy.append(matrix);
-      return row;
-    }));
-    applyHubFilter("mcp");
-    restore();
-    if (!state.boot!.mcp.length) {
+    const servers = state.boot!.mcp;
+    if (!servers.length) {
       const native = Boolean(state.boot!.native);
-      container.append(statePanel("empty", "No MCP servers configured",
+      container.replaceChildren(statePanel("empty", "No MCP servers configured",
         "No MCP servers are configured for this workspace. Add a server or browse the catalog for supported integrations.",
         native ? "Add server" : "Browse MCP catalog",
         () => native ? mcpDialog() : showMcpCatalog(true), { id: "mcp-empty" }));
+      applyHubFilter("mcp");
+      restore();
+      return;
     }
+    const items = servers.map(server => integrationItemFor("mcp", "mcp:" + server.name)).filter((item): item is NonNullable<typeof item> => Boolean(item));
+    const table = renderIntegrationsTable({
+      el, statusChip, integrationItemFor, mcpStepper, runtimeMatrix,
+      projectSwitch: projectMcpSwitch,
+      serverActions(server) {
+        const remote = server.transport === "http";
+        const scope = server.scope ?? (server.custom ? "project" : "config");
+        const global = scope === "global";
+        const actions = scope !== "config" ? [
+          editorButton("Edit", () => mcpDialog(server)),
+          ...(!global || server.disabled ? [editorButton(server.disabled ? "Enable server" : "Disable server",
+            () => save({ kind: "toggleMcp", name: server.name }).catch((error) => notice((error as RequestFailure).message)))] : []),
+          editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], global ? "Remove " + server.name + " from all projects?" : server.name), "danger"),
+        ] : [];
+        if (!server.disabled && server.enabledInProject !== false) actions.unshift(editorButton("Check connection", () => void discover(server.name)));
+        if (remote && !server.disabled && server.oauthStatus !== "connected") {
+          const waiting = oauthPolls.has(server.name);
+          actions.unshift(editorButton(waiting ? "Restart browser sign-in…" : "Sign in with browser…", () => {
+            if (waiting) stopOAuth(server.name);
+            void oauthConnect(server);
+          }));
+        }
+        if (remote && ["connected", "expired"].includes(server.oauthStatus!)) {
+          actions.push(editorButton("Disconnect OAuth", () => void oauthDisconnect(server)));
+        }
+        return actions;
+      },
+      sharedRuntimes: server => sharedMcpRuntimes(server).map(({ label }) => label),
+      connectionText: server => server.disabled ? "Disabled" : server.projectOptIn ? "Opt-in required" : server.enabledInProject === false ? "Off here" : connectionLabel[mcpConnections.get(server.name)!] ?? "Connection not checked",
+      credentialText: server => (server.transport === "http" && server.oauthStatus === "connected" && server.credentialSource === "none")
+        ? null : (credentialLabel[server.credentialSource] ?? "Credential status unknown"),
+      isOAuthPending: name => oauthPolls.has(name),
+    }, { servers, items, toolCounts: mcpToolCounts });
+    container.replaceChildren(table);
+    applyHubFilter("mcp");
+    restore();
   }
 
   // ---- Browser sign-in ----------------------------------------------------
@@ -505,7 +483,7 @@ export function mountMcpServers(deps: McpProvidersDeps) {
   }
 
   return {
-    mcpConnections, showMcpCatalog, loadMcpCatalog, catalogLink, renderMcpCatalog, projectSwitch, renderServers, oauthPolls, stopOAuth,
+    mcpConnections, mcpToolCounts, showMcpCatalog, loadMcpCatalog, catalogLink, renderMcpCatalog, projectSwitch, renderServers, oauthPolls, stopOAuth,
     mcpDialog,
   };
 }

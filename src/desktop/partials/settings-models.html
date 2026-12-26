@@ -1,0 +1,210 @@
+            <div data-settings-panel="models" hidden>
+              <section id="default-model-card" class="section-block" data-subsection="default" data-label="Default model" aria-label="Default model">
+                <div id="model-hero" data-setting-id="models.default"></div>
+                <form id="defaults" data-save="manual">
+                  <div class="fields">
+                    <div class="setting" data-setting-id="models.default-provider"><label>Default provider<select name="provider" id="default-provider"></select></label></div>
+                    <div class="setting" data-setting-id="models.default-model"><label>Default model<select name="model" id="default-model"></select></label></div>
+                    <div class="setting" data-setting-id="models.max-turns"><label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="Unlimited"></label></div>
+                    <div class="setting" data-setting-id="models.auto-continue"><label>Automatic continuations<input type="number" name="autoContinue" min="0" max="10" required value="0"></label></div>
+                  </div>
+                  <div class="row-actions save-footer"><button class="primary" type="submit" disabled>Save defaults</button><button type="button" data-discard hidden>Discard changes</button><span class="save-hint" data-save-status>Saved when you choose Save defaults</span></div>
+                </form>
+              </section>
+              <section id="model-chat-strip" data-scope-strip="chat" data-setting-id="models.chat" aria-label="This chat" hidden></section>
+              <section class="section-block" data-subsection="usage" data-label="Usage &amp; limits" data-setting-id="models.usage">
+                <div class="section-actions"><h2>Usage &amp; Limits</h2><button id="settings-limits" type="button">Subscription limits</button></div>
+                <div class="section-actions"><span class="settings-context"><span class="context-ring" aria-hidden="true"></span><span class="muted" id="settings-context">Current chat</span></span><button id="settings-usage" type="button">Token usage</button></div>
+              </section>
+              <section class="section-block" data-subsection="providers" data-label="Providers &amp; models" data-setting-id="models.providers" data-save="auto">
+                <div class="section-actions"><h2>Providers &amp; Models <button type="button" class="scope" data-scope-chip="global">Global</button></h2><button id="add-provider" data-setting-focus class="primary" type="button" disabled>Add provider</button></div>
+                <div id="atelier-toolbar">
+                  <label class="atelier-search"><span class="sr-only">Search models</span><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg><input id="model-filter-search" type="search" placeholder="Search models and providers" autocomplete="off"></label>
+                  <div id="model-filters" role="group" aria-label="Filter models"></div>
+                  <div id="atelier-views" role="group" aria-label="View"></div>
+                </div>
+                <p id="atelier-status" class="save-hint" data-save-status role="status">Model switches and reasoning save automatically</p>
+                <div id="providers"></div>
+                <div id="reasoning-matrix" data-setting-id="models.reasoning" hidden></div>
+                <div id="pricing-table" data-setting-id="models.pricing" hidden></div>
+              </section>
+              <section class="section-block" data-subsection="quick-setup" data-label="Quick setup" data-setting-id="models.quick-setup">
+                <h2>Quick setup</h2>
+                <p>Suggested models with the provider details filled in. You only add your API key.</p>
+                <div data-catalog-host="model"></div>
+              </section>
+              <form id="fallback-form" class="section-block" data-subsection="fallbacks" data-label="Fallbacks" data-setting-id="models.fallbacks" data-save="manual">
+                <h2>Fallback routing <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
+                <p>Penguin tries these models in order when the selected provider fails before showing any output. It never switches models after output has started.</p>
+                <ol id="fallback-list"></ol>
+                <div id="fallback-picker" hidden></div>
+                <div class="row-actions save-footer"><button id="edit-fallbacks" data-setting-focus type="button" data-edit disabled>Add fallback…</button><button class="primary" type="submit" disabled>Save fallback order</button><button type="button" data-discard hidden>Discard changes</button><span class="save-hint" data-save-status></span></div>
+              </form>
+              <section class="section-block" data-subsection="runtimes" data-label="Runtimes" data-setting-id="models.runtimes">
+                <h2>Runtimes <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
+                <div id="settings-runtimes"></div>
+              </section>
+              <section class="section-block danger-zone" data-subsection="models-danger" data-label="Danger zone" data-save="danger">
+                <h2>Danger zone</h2>
+                <div id="models-danger"></div>
+              </section>
+            </div>
+            <div data-settings-panel="agent" hidden>
+              <form id="agent-settings" class="section-block" data-subsection="behavior" data-label="Behavior" data-save="auto">
+                <div class="section-actions"><h2>Behavior <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
+                <fieldset disabled>
+                  <div class="setting" data-setting-id="agent.autonomy">
+                    <div><label for="autonomy">Autonomy <output id="autonomy-value" for="autonomy"></output></label>
+                      <input id="autonomy" name="autonomy" type="range" min="0" max="100" step="1" value="50" aria-describedby="autonomy-description">
+                      <div class="autonomy-scale" aria-hidden="true"><span>Conservative</span><span>Balanced</span><span>Autonomous</span></div>
+                      <p id="autonomy-description"></p>
+                    </div>
+                  </div>
+                  <div class="setting" data-setting-id="agent.communication"><label>Communication<select name="communication"><option value="adaptive">Adaptive</option><option value="concise">Concise</option><option value="detailed">Detailed</option></select></label></div>
+                  <div class="setting" data-setting-id="agent.max-concurrent-delegates">
+                    <label>Parallel subagents<select name="maxConcurrentDelegates" aria-describedby="delegate-limit-hint">
+                      <option value="1">1 · One at a time</option><option value="2">2</option><option value="3">3</option><option value="4" selected>4 · Default</option>
+                    </select></label>
+                    <p id="delegate-limit-hint" class="muted">Limit simultaneous subagents per run. Extra tasks wait for a free slot.</p>
+                  </div>
+                  <div class="runtime-checks">
+                    <h3>Planning and confirmation</h3>
+                    <div class="setting" data-setting-id="agent.always-plan"><label class="runtime-check"><input type="checkbox" name="alwaysPlan"> Always plan first</label></div>
+                    <div class="setting" data-setting-id="agent.plan-complex"><label class="runtime-check"><input type="checkbox" name="planComplex" checked> Automatically plan complex tasks</label></div>
+                    <div class="setting" data-setting-id="agent.clarify-early"><label class="runtime-check"><input type="checkbox" name="clarifyEarly" checked> Ask early when essential requirements are ambiguous</label></div>
+                    <div class="setting" data-setting-id="agent.implement-after-confirmation"><label class="runtime-check"><input type="checkbox" name="implementAfterConfirmation" checked> Implement after confirmation</label></div>
+                    <div class="setting" data-setting-id="agent.confirm-approach"><label class="runtime-check"><input type="checkbox" name="confirmApproach" checked> Ask before choosing between materially different approaches</label></div>
+                  </div>
+                </fieldset>
+                <p class="muted">These preferences guide the agent on its next turn. They don’t change tool permissions or sandbox rules.</p>
+              </form>
+            </div>
+            <div data-settings-panel="prompt" hidden>
+              <form id="prompt-settings" class="section-block" data-subsection="instructions" data-label="Instructions" data-save="manual">
+                <h2>System Prompt <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
+                <p class="muted">Custom and workflow instructions apply to the built-in Penguin agent. External agents use their own system prompts.</p>
+                <details data-setting-id="prompt.core-prompt"><summary id="core-prompt-version">Protected core prompt</summary><pre id="core-prompt"></pre></details>
+                <fieldset disabled>
+                  <div class="setting" data-setting-id="prompt.system-prompt"><label>Mode<select name="promptMode"><option value="standard">Standard</option><option value="customize">Customize</option><option value="advanced">Advanced</option></select></label></div>
+                  <div class="setting" id="custom-instructions" data-setting-id="prompt.custom-instructions"><label>Custom instructions<textarea name="customInstructions" rows="5" maxlength="12000"></textarea></label></div>
+                  <div class="setting" id="workflow-instructions" data-setting-id="prompt.workflow-instructions"><label>Workflow instructions<textarea name="workflowInstructions" rows="5" maxlength="12000"></textarea></label></div>
+                  <div class="row-actions save-footer"><button class="primary" type="submit">Save instructions</button><button type="button" data-discard hidden>Discard changes</button><button type="button" id="reset-prompt">Reset to default</button><span class="save-hint" data-save-status>Saved when you choose Save instructions</span></div>
+                </fieldset>
+              </form>
+            </div>
+            <div data-settings-panel="integrations" hidden>
+              <section class="section-block" data-subsection="integrations" data-label="Integrations" data-setting-id="integrations.overview">
+                <h2>Integrations <span class="attention-pill" data-attention-pill hidden></span></h2>
+                <p id="settings-integrations-summary" class="muted">Loading integration status…</p>
+                <div id="settings-integrations" class="settings-links">
+                  <button type="button" data-open-view="mcp"><svg class="icon-svg" aria-hidden="true"><use href="#i-mcp"></use></svg>MCP servers<span class="integration-meta" data-settings-integration="mcp"></span><span class="scope">Global / Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                  <button type="button" data-open-view="skills"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg>Skills<span class="integration-meta" data-settings-integration="skills"></span><span class="scope">Global / Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                  <button type="button" data-open-view="hooks"><svg class="icon-svg" aria-hidden="true"><use href="#i-hook"></use></svg>Hooks<span class="integration-meta" data-settings-integration="hooks"></span><span class="scope">Global and project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                  <button type="button" data-open-view="plugins"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg>Plugins<span class="integration-meta" data-settings-integration="plugins"></span><span class="scope">Global</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                </div>
+                <div class="row-actions"><button type="button" data-open-view="integrations">Open integrations hub</button></div>
+              </section>
+            </div>
+            <div data-settings-panel="catalog" hidden>
+              <section class="section-block" data-subsection="catalog" data-label="Catalog" data-setting-id="catalog.browse">
+                <h2>Catalog</h2>
+                <div data-catalog-host></div>
+              </section>
+            </div>
+            <div data-settings-panel="workspace" hidden>
+              <form id="project-behavior" class="section-block" data-subsection="project" data-label="Project behavior" data-save="manual">
+                <h2>Project-specific behavior <button type="button" class="scope" data-scope-chip="project">Project</button></h2>
+                <p id="runtime-project-folder" class="muted"></p>
+                <fieldset disabled>
+                  <div class="setting" data-setting-id="workspace.project-instructions"><label>Project instructions<textarea name="instructions" rows="7" maxlength="12000"></textarea></label></div>
+                  <div class="setting" data-setting-id="workspace.load-instruction-files"><label class="runtime-check"><input type="checkbox" name="loadInstructionFiles" checked> Read project AGENTS.md and PENGUIN.md</label></div>
+                  <div class="row-actions save-footer"><button class="primary" type="submit">Save project context</button><button type="button" data-discard hidden>Discard changes</button><span class="save-hint" data-save-status>Saved when you choose Save project context</span></div>
+                </fieldset>
+              </form>
+              <section class="section-block" data-subsection="project-trust" data-label="Project trust" data-setting-id="workspace.trust">
+                <h2>Project trust <button type="button" class="scope" data-scope-chip="project">Project</button></h2>
+                <p id="settings-trust" data-search="Project trust" tabindex="-1"></p>
+                <button id="manage-trust" type="button">Manage trusted folders</button>
+              </section>
+            </div>
+            <div data-settings-panel="memory" hidden>
+              <section class="section-block" data-subsection="memory" data-label="Memory &amp; sources" data-setting-id="memory.links">
+                <h2>Memory and sources <button type="button" class="scope" data-scope-chip="project">Project</button></h2>
+                <p>Memory notes and sources belong to the selected project. Changes take effect right away.</p>
+                <div class="settings-links">
+                  <button type="button" data-open-view="memory"><svg class="icon-svg" aria-hidden="true"><use href="#i-memory"></use></svg>Project memory<span class="scope">Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                  <button type="button" data-open-view="files"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Files and sources<span class="scope">Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                </div>
+              </section>
+            </div>
+            <div data-settings-panel="security" hidden>
+              <section class="section-block" data-subsection="permissions" data-label="Permissions" data-setting-id="security.permissions" data-save="auto">
+                <div class="section-actions"><h2>Permissions and sandbox <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
+                <div class="setting" data-setting-id="security.default-permission-preset"><label class="field-row" for="default-permission-preset">
+                  <span>Default for new chats</span>
+                  <select id="default-permission-preset" data-search="Default for new chats" aria-describedby="default-permission-note" disabled>
+                    <option value="read-only">Read Only</option>
+                    <option value="workspace-write">Workspace Write</option>
+                    <option value="full-access">Full Access</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                </label></div>
+                <p id="default-permission-note" class="muted">New chats inherit this default. You can override permissions for each chat in the composer.</p>
+                <p id="runtime-sandbox-summary" data-search="Saved sandbox policy" tabindex="-1"></p>
+                <p id="legacy-sandbox-policy" class="muted" hidden>Using the desktop isolation mode saved by an earlier release.</p>
+                <p id="settings-permissions" class="muted"></p>
+                <button id="change-permission" type="button">Change permissions for this chat</button>
+              </section>
+              <details class="section-block" id="runtime-diagnostics" data-subsection="diagnostics" data-label="Diagnostics" data-setting-id="security.diagnostics">
+                <summary>Runtime diagnostics</summary>
+                <div class="sandbox-test"><p id="sandbox-diagnostic" role="status"></p><button id="probe-sandbox" type="button">Test shell isolation</button></div>
+                <p id="sandbox-mcp-status" class="muted"></p>
+              </details>
+              <section class="section-block danger-zone" data-subsection="security-danger" data-label="Danger zone" data-save="danger">
+                <h2>Danger zone</h2>
+                <div id="security-danger"></div>
+              </section>
+            </div>
+            <div data-settings-panel="advanced" hidden>
+              <section class="section-block" data-subsection="export" data-label="Settings data" data-setting-id="advanced.export">
+                <h2>Settings data <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
+                <p>Copy your current settings as JSON for a bug report or a second device. API keys and saved credentials are never included.</p>
+                <button id="copy-settings" type="button">Copy settings as JSON</button>
+              </section>
+              <section class="section-block danger-zone" data-subsection="advanced-danger" data-label="Danger zone" data-save="danger">
+                <h2>Danger zone</h2>
+                <div id="advanced-danger"></div>
+              </section>
+            </div>
+            <div data-settings-panel="about" hidden>
+              <section class="section-block" data-subsection="about" data-label="Code Penguin" data-setting-id="about.version">
+                <h2>Code Penguin</h2>
+                <button type="button" id="onboarding-checklist-open" class="quiet-button" hidden>Getting started <span id="onboarding-progress-label"></span></button>
+                <dl id="about-facts" class="usage"></dl>
+              </section>
+              <details class="section-block" data-subsection="licenses" data-label="Licenses" data-setting-id="about.licenses">
+                <summary>Icon license</summary>
+                <p>Tabler Icons v3.58.0 · MIT</p>
+                <pre>MIT License
+
+Copyright (c) 2020-2026 Paweł Kuna
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</pre>
+              </details>
+            </div>

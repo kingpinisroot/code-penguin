@@ -747,7 +747,7 @@ export interface BootPayload {
 
 /** IDs of the `.view` sections in index.html. */
 export type ViewName =
-  "chat" | "agents" | "files" | "memory" | "settings" | "integrations" | "mcp" | "skills" | "hooks" | "plugins";
+  "chat" | "runs" | "agents" | "files" | "memory" | "settings" | "integrations" | "mcp" | "skills" | "hooks" | "plugins";
 
 /**
  * The mutable state object every module shares. Optional fields are missing

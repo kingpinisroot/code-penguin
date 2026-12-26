@@ -74,17 +74,21 @@ export async function handleAppStateRoute(request: IncomingMessage, response: Se
     const searchConfig = () => cachedBriefly(cacheKey("config"), () => chatConfig(runWorkspace, runPrefs));
     const sources: Record<SearchGroup["kind"], () => Promise<SearchGroup>> = {
       threads: async () => {
-        const { hits, total } = await searchThreads({ penguinHome, projects, projectId, query: search.query, limit, signal });
+        // `allProjects=1` widens this source alone, and only for titles: nothing from inside another project's chats is returned.
+        const allProjects = ["1", "true"].includes(searchParams.get("allProjects") ?? "");
+        const { hits, total } = await searchThreads({ penguinHome, projects, query: search.query, limit, signal,
+          ...(allProjects ? { titlesOnly: true } : { projectId }) });
         return { kind: "threads", total, truncated: total > hits.length, items: hits.map(({ summary, field, snippet }) => ({
           id: `thread:${summary.id}`,
           // Titles default to the start of the first prompt: redact before trimming so no secret fragment survives.
           label: redactSecretsInString(summary.title ?? "").trim() ||
-            redactSecretsInString(summary.preview.firstPrompt ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "New chat",
+            (allProjects ? "" : redactSecretsInString(summary.preview.firstPrompt ?? "").replace(/\s+/g, " ").trim().slice(0, 80)) || "New chat",
           ...(summary.archived ? { sublabel: "Archived" } : summary.pinned ? { sublabel: "Pinned" } : {}),
           icon: summary.archived ? "i-archive" : summary.pinned ? "i-pin" : "i-chat",
           ...(snippet ? { snippet } : {}),
-          payload: { view: "chat", chatId: summary.id, projectId, updatedAt: summary.updatedAt, archived: summary.archived,
-            pinned: summary.pinned, unread: summary.unread, runtime: summary.runtime, matchField: field },
+          payload: { view: "chat", chatId: summary.id, projectId: allProjects ? summary.projectId : projectId,
+            updatedAt: summary.updatedAt, archived: summary.archived, pinned: summary.pinned, unread: summary.unread,
+            runtime: summary.runtime, matchField: field },
         })) };
       },
       messages: async () => {

@@ -133,6 +133,10 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
       return tools.scrollWidth <= tools.clientWidth + 1 && list.scrollWidth <= list.clientWidth + 1 &&
         tools.getBoundingClientRect().bottom <= list.getBoundingClientRect().top + 1;
     })()`), "hub catalog fits 480px");
+    // The settings rail replaces the sidebar on integration views, so check the narrow sidebar
+    // links from the chat view, where the sidebar is still the drawer.
+    await evaluate('document.querySelector("#back-to-chat").click()');
+    await waitFor(() => evaluate('!document.querySelector("#chat").hidden'), "chat before narrow sidebar");
     await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
       if (document.querySelector("#integration-links").hidden) document.querySelector("#integrations-toggle").click();`);
     await waitFor(() => evaluate(`document.querySelector("#sidebar").classList.contains("open") &&

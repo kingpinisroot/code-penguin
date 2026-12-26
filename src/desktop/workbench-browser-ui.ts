@@ -326,7 +326,7 @@ export function mountBrowser($: DomQuery, menus: readonly (HTMLElement & { open:
   }
   function covered() {
     return foreignActive || outsideSlot() || nativeMenus || document.hidden || !host.visible() || !viewport.isConnected ||
-      viewport.closest("[hidden], [inert], .resizing") || Boolean(document.querySelector("dialog[open], :popover-open")) || $("sidebar").classList.contains("open") ||
+      !$("runs").hidden || viewport.closest("[hidden], [inert], .resizing") || Boolean(document.querySelector("dialog[open], :popover-open")) || $("sidebar").classList.contains("open") ||
       menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], details.artifact-menu[open], #alert:not([hidden])") ||
       document.querySelector("#toasts:not([hidden]) > :not([hidden])") ||
       ((overlay.matches || host.fullscreen()) && ($("approval")?.childElementCount ?? 0) > 0);
@@ -386,13 +386,15 @@ export function mountBrowser($: DomQuery, menus: readonly (HTMLElement & { open:
     observer.observe(node, { attributes: true, attributeFilter: ["hidden", "inert", "class", "style"] });
     node.addEventListener("scroll", layout, { passive: true });
   }
-  for (const node of [...menus, $("dialog"), $("onboarding"), $("onboarding-checklist"), $("approval-inbox"), $("quick-dialog"), $("command-palette"), $("skill-picker"), $("model-inspector"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
-    if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
+  for (const node of [...menus, $("dialog"), $("onboarding"), $("onboarding-checklist"), $("approval-inbox"), $("quick-dialog"), $("command-palette"), $("skill-picker"), $("model-inspector"), $("subagent-chat"), $("sidebar"), $("runs"), $("settings-rail"), $("appearance-drawer"), $("setting-popover"), $("settings-filter-menu"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
+    if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class", "data-open"] });
   }
   if ($("composer")?.parentElement) observer.observe($("composer").parentElement!, { subtree: true, childList: true });
   observer.observe($<HTMLElement>("scroll"), { subtree: true, attributes: true, attributeFilter: ["open"] });
   observer.observe($<HTMLElement>("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
   $("run-cockpit").addEventListener("toggle", layout);
+  $("setting-popover")?.addEventListener("toggle", layout);
+  $("settings-filter-menu")?.addEventListener("toggle", layout);
   $("workbench-tabs").addEventListener("toggle", layout);
   document.addEventListener("visibilitychange", layout);
   window.addEventListener("pagehide", () => {

@@ -6,7 +6,8 @@ queue, approvals and provider/model selection. Sidechat is a separate feature
 (`SIDECHAT_CONTRACT.md`) and does not count toward the limits below.
 
 Implementation: `src/desktop/run-registry.ts` (registry and limits) and
-`src/desktop/runs-api.ts` and `src/desktop/server.ts` (routes and wiring). Tests: `test/desktop/concurrent-runs.test.mjs`
+`src/desktop/runs-api.ts` and `src/desktop/server.ts` (routes and wiring). Lanes: `src/desktop/run-lanes-state.ts`
+and `src/desktop/run-cockpit-registry.ts`. Tests: `test/desktop/concurrent-runs.test.mjs`
 and `test/desktop/run-registry.test.mjs`.
 
 ## Limits
@@ -80,6 +81,60 @@ The event never has the arguments, answers, secrets or a cache key.
 | `POST /api/approval { id, allow, runId? }` | Approval IDs are unique across runs. If `runId` is sent and does not own the approval, the response is 409 `approval_expired`. |
 | `GET /api/approvals/cache`, `POST /api/approvals/cache/clear { scope, id }` | Lists what active runs may do without asking again, and takes it back. See `REQUEST_DOCK_CONTRACT.md`. |
 | `GET /api/runs` | `{ limit, runs: [{ id, kind, sessionId, projectId, startedAt, steering, pendingApprovals, subagents? }] }`. `subagents` lists the working helpers. Use it after a renderer reload to reattach state. |
+
+## Lanes
+
+The window can show up to `LANE_LIMIT` (3) chats side by side. `createRunLanes()`
+(`src/desktop/run-lanes-state.ts`) holds which chats have a lane, which one has
+the focus and how much of each is drawn. It has no DOM and makes no requests.
+
+`sync(runs)` takes the active runs, and the open chat even when it is idle
+(`runId: null`). Lanes keep their place. Runs beyond the third are in `overflow`;
+`focus(key)` moves one of them into the place of the last lane without the focus.
+A lane that is gone loses the focus, and no other lane takes it.
+
+A lane's key is its chat ID, or the run ID while a new chat has none. The key
+stays until `rekey(runId, sessionId)`, because element IDs depend on it.
+
+### The focused lane and the others
+
+| | Focused lane | Other lanes |
+| --- | --- | --- |
+| View | `deps.currentView` | Another view of `runs` |
+| Element IDs | `#messages`, `#scroll`, `#approval`, `#run-status`, `#run-timing` | `laneDomId(key, part)`. Never the IDs on the left. |
+| Turns drawn | The latest 50 (`FIRST_TURNS`), as without lanes | The latest 3 (`tailWindow`), then 10 more per step (`olderBatch`) |
+| `view.scroll` | Unset | The element that scrolls the lane |
+| `view.drawTranscript` | Not called | Draws a saved chat into the lane |
+| Global chat state (`state.session`, composer, Stop, run note) | Belongs to it | Never read or written |
+
+When the focus moves, swap the IDs, remove `scroll` from the view that gets the
+focus and set it on the one that loses it. A `scroll` left on the focused view
+would win over `#scroll`.
+
+- `from` of a window is a timeline index. Windows start where `turnCuts` allows
+  it, so a tool call and its result are never separated. The renderer keeps the
+  first drawn message in place when it adds a batch.
+- `from: 0` with `complete: false` means that no window was set yet. Set
+  `tailWindow` when a lane appears and when it loses the focus.
+- A run that this window streams writes into its own view, so its lane needs no
+  reload. A run restored after a reload reads its saved chat after each message
+  and once at its end, stores it in `view.session` and calls `drawTranscript`.
+  Call `refreshLane(view)` for the first drawing. The answer in progress is added
+  below it with the next text.
+
+### Replies
+
+Only the focused lane answers requests. Call `canReply` with the dock's current
+snapshot right before `POST /api/approval`, not when the button is drawn. It is
+true only if all of these hold:
+
+1. The lane has the focus.
+2. The dock still belongs to the run the button was drawn for.
+3. The request is the active, blocking item and is `open`.
+4. It has been active for at least 500 ms.
+
+A click in another lane moves the focus and decides nothing. `POST /api/approval`
+checks the run and the ID again.
 
 ## What waits for what
 

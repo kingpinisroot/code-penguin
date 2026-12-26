@@ -1,8 +1,9 @@
 import { createApprovalFields, type Question, type ReadField, type SchemaField } from "./approval-fields.js";
+import { mountApprovalInbox, type ApprovalInboxDeps } from "./approval-inbox-ui.js";
 import { shortcut } from "./commands.js";
 import type { ApiRequest } from "./api-client.js";
 import type { ApprovalRisk } from "./approval-cache.js";
-import type { ButtonFn, DomQuery, ElFn, IconFn, NoticeFn, RequestFailure } from "./renderer-types.js";
+import type { ButtonFn, DomQuery, ElFn, IconFn, InboxItem, NoticeFn, RequestFailure } from "./renderer-types.js";
 import { allowLocked, revealRequest } from "./request-dock-ui.js";
 import type { DockPhase } from "./request-dock-state.js";
 import { dockOf } from "./run-cockpit-dock.js";
@@ -71,7 +72,11 @@ interface ApprovalsDeps {
   el: ElFn;
   button: ButtonFn;
   icon: IconFn;
-  state: { view: string };
+  state: ApprovalInboxDeps["state"];
+  outcomes: ApprovalInboxDeps["outcomes"];
+  approvalCache: ApprovalInboxDeps["cache"];
+  /** Whether the lanes allow an answer to this request of the focused chat now. */
+  mayReply: (requestId: string, runId: string) => boolean;
   request: ApiRequest;
   notice: NoticeFn;
   pretty: (value: unknown) => string;
@@ -90,6 +95,7 @@ interface ApprovalsDeps {
   readonly runSummaries: RunSummary[];
   clockOffset: number;
   readonly workbench: { exitBrowserFullscreen: () => void; dismissOverlay: () => void };
+  readonly onInboxUpdate?: () => void;
 }
 
 export function mountApprovals(deps: ApprovalsDeps) {
@@ -135,45 +141,22 @@ export function mountApprovals(deps: ApprovalsDeps) {
     else notice(message);
   }
 
+  const inboxUi = mountApprovalInbox({
+    $, el, button, notice, state, runs, outcomes: deps.outcomes, cache: deps.approvalCache, updateTimers,
+    items: () => inboxItems as InboxItem[],
+    card: data => approve(data, runs.get(data.runId!) ?? { id: data.runId! }, removeInboxItem, true),
+    updateMeta: updateApprovalMeta,
+    focusRun: target => focusRun({ approvalId: "", runId: "", ...target }),
+    lockAllow: () => { inboxAllowAfter = performance.now() + 500; },
+  });
+
   function renderInbox(advance = false) {
     const count = inboxItems.length;
     updateRunCount("approval-count", count);
     $("approval-inbox-open").hidden = !count;
     $("approval-inbox-open").setAttribute("aria-label", "Approval inbox · " + count + " pending");
-    const list = $("approval-list");
-    const focused = document.activeElement!;
-    let panelsChanged = advance;
-    for (const panel of list.querySelectorAll<HTMLElement>(".approval")) {
-      if (!inboxItems.some(item => item.id === panel.dataset.requestId)) {
-        panel.remove();
-        panelsChanged = true;
-      }
-    }
-    // Retain pending forms across Escape and reopen, including unsent answers.
-    if (!inbox.open) return;
-    if (!count) {
-      if (!list.childElementCount) list.append(el("p", "No pending approvals.", "muted"));
-      if (advance || !focused.isConnected || focused === document.body) $("approval-inbox-close").focus();
-      return;
-    }
-    list.querySelector(":scope > p")?.remove();
-    for (const data of inboxItems) {
-      const panel = list.querySelector<HTMLElement>('[data-request-id="' + CSS.escape(data.id) + '"]');
-      if (panel) updateApprovalMeta(panel, data);
-      else {
-        list.append(approve(data, runs.get(data.runId!) ?? { id: data.runId! }, removeInboxItem, true));
-        panelsChanged = true;
-      }
-    }
-    // The dialog can recenter every card under the pointer when the list changes.
-    if (panelsChanged) inboxAllowAfter = performance.now() + 500;
-    updateTimers();
-    if (advance) {
-      const panel = list.querySelector(".approval")!;
-      const control = panel.querySelector<HTMLElement>('[data-action="deny"]:enabled') ?? panel.querySelector<HTMLElement>(".approval-links button");
-      control!.focus();
-      panel.scrollIntoView({ block: "nearest" });
-    } else if (!focused.isConnected) $("approval-inbox-close").focus();
+    inboxUi.render(advance);
+    deps.onInboxUpdate?.();
   }
 
   function removeInboxItem(id: string) {
@@ -185,6 +168,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
 
   function syncRestoredApprovals(view: CockpitView, items: ApprovalRequest[]) {
     const countChanged = view.pendingApprovals !== items.length;
+    dockOf(view).retain(items.map(item => item.id));
     for (const [id, entry] of view.approvals) {
       if (!items.some(item => item.id === id)) {
         entry.panel.remove();
@@ -192,6 +176,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
       }
     }
     for (const data of items) {
+      dockOf(view).open(data as unknown as Parameters<ReturnType<typeof dockOf>["open"]>[0]);
       if (view.approvals.has(data.id)) continue;
       const panel = approve(data, view, removeInboxItem);
       view.approval.append(panel);
@@ -246,8 +231,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
   });
 
   function approvalPanels(view: ApprovalOwner, id: string) {
-    return [runs.get(view.id!)?.approvals.get(id)?.panel,
-      $("approval-list").querySelector<HTMLFormElement>('[data-request-id="' + CSS.escape(id) + '"]')].filter(Boolean) as HTMLFormElement[];
+    return [runs.get(view.id!)?.approvals.get(id)?.panel, ...inboxUi.panels(id)].filter(Boolean) as HTMLFormElement[];
   }
 
   /**
@@ -279,7 +263,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     panel.dataset.requestId = data.id;
     panel.dataset.runId = view.id!;
     panel.dataset.tool = data.tool;
-    const body = el("div", undefined, "dock-body");
+    const body = el("div", undefined, inInbox ? "dock-body inbox-card-detail" : "dock-body");
     const meta = el("div", undefined, "approval-meta");
     meta.append(el("span", undefined, "approval-batch"));
     if (Number.isFinite(data.expiresAt)) {
@@ -288,7 +272,6 @@ export function mountApprovals(deps: ApprovalsDeps) {
       countdown.dataset.duration = String(Math.max(1000, data.expiresAt! - (Number.isFinite(data.createdAt) ? data.createdAt! : Date.now() + deps.clockOffset)));
       meta.append(countdown);
     }
-    if (inInbox) body.append(el("strong", runTitle(deps.runSummaries.find(run => run.id === view.id) ?? data)));
     body.append(meta);
     panel.autocomplete = "off";
     panel.dataset.kind = data.kind ?? "approval";
@@ -329,6 +312,11 @@ export function mountApprovals(deps: ApprovalsDeps) {
       body.append(el("small", (data.redacted ? "Redacted · " : "") + "Some details were truncated.", "muted"));
     } else if (data.redacted) body.append(el("small", "Sensitive values are redacted.", "muted"));
     let valid = !denyOnly;
+    // A summary alone is not enough to allow a tool from outside its chat.
+    if (inInbox && data.args === undefined && !risk?.command && !input && !elicitation) {
+      valid = false;
+      body.append(el("p", "The details are not available here. Jump to the chat to decide.", "approval-warning"));
+    }
     try {
       if (input) {
         if (!Array.isArray(args.questions) || !args.questions.length) throw new Error("Missing questions.");
@@ -404,7 +392,19 @@ export function mountApprovals(deps: ApprovalsDeps) {
       valid = false;
       body.append(el("p", (error as Error).message));
     }
-    const controls = el("div", undefined, "row-actions");
+    // In the inbox the decisions sit beside Skip and Next, in a group of their own.
+    const controls = el(inInbox ? "span" : "div", undefined, "row-actions");
+    /** A decision button. In the inbox it names its key. */
+    function decision(label: string, key: string, run: () => unknown, className?: string) {
+      const control = button(inInbox ? undefined : label, run, className);
+      if (inInbox) {
+        const hint = el("kbd", key);
+        hint.ariaHidden = "true";
+        control.append(el("span", label), hint);
+      }
+      return control;
+    }
+    const setDecisionLabel = (control: Element, label: string) => { (control.querySelector("span") ?? control).textContent = label; };
     const instruction = el("input", undefined, "approval-instruction");
     instruction.name = "instruction";
     instruction.placeholder = data.requester
@@ -415,7 +415,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     if (!input && !elicitation && !denyOnly) {
       instruction.oninput = () => {
         const deny = controls.querySelector('[data-action="deny"]');
-        if (deny) deny.textContent = instruction.value.trim() ? "Deny with instruction" : "Deny";
+        if (deny) setDecisionLabel(deny, instruction.value.trim() ? "Deny with instruction" : "Deny");
       };
       body.append(instruction);
       if (data.requester) {
@@ -433,6 +433,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     failure.setAttribute("role", "alert");
     async function decide(allow: boolean, rememberChoice = remember, focusedShortcut = false) {
       if (!inInbox && performance.now() < chatDecisionAfter) return;
+      if (!inInbox && !deps.mayReply(data.id, view.id!)) return;
       if (allow && !focusedShortcut && (performance.now() < (inInbox ? inboxAllowAfter : chatAllowAfter) || allowLocked(panel))) return;
       if (deciding.has(data.id) || panel.hidden || allow && (!valid || !panel.reportValidity())) return;
       const payload: ApprovalDecision = { id: data.id, runId: view.id!, allow, remember: allow && Boolean(rememberChoice) };
@@ -444,7 +445,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
       dockPhase(view.id, data.id, "deciding");
       for (const copy of approvalPanels(view, data.id)) {
         for (const field of copy.querySelectorAll(".secret-field")) setSecretVisibility(field, false);
-        for (const control of copy.querySelectorAll<HTMLButtonElement>(".row-actions button, .secret-toggle")) control.disabled = true;
+        for (const control of copy.querySelectorAll<HTMLButtonElement>(".row-actions button:not(.inbox-jump), .secret-toggle")) control.disabled = true;
       }
       try {
         if (!allow && instruction.value.trim()) payload.instruction = instruction.value.trim();
@@ -473,7 +474,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
           for (const copy of approvalPanels(view, data.id)) {
             copy.querySelector(".approval-error")!.textContent = (error as Error).message;
             if (copy.querySelector(".approval-countdown")?.textContent === "Expired") continue;
-            for (const control of copy.querySelectorAll<HTMLButtonElement>(".row-actions button, .secret-toggle")) control.disabled = false;
+            for (const control of copy.querySelectorAll<HTMLButtonElement>(".row-actions button:not(.inbox-jump), .secret-toggle")) control.disabled = false;
           }
         }
       } finally {
@@ -482,30 +483,31 @@ export function mountApprovals(deps: ApprovalsDeps) {
             !document.querySelector("dialog[open], :popover-open")) focusComposer({ preventScroll: true });
       }
     }
-    const deny = button(input && data.form !== "secrets" ? "Skip" : input || elicitation ? "Decline" : "Deny", () => decide(false, false));
+    const denyLabel = !inInbox && input && data.form !== "secrets" ? "Skip" : input || elicitation ? "Decline" : "Deny";
+    const deny = decision(denyLabel, "D", () => decide(false, false));
     deny.dataset.action = "deny";
-    deny.setAttribute("aria-keyshortcuts", "D");
+    deny.setAttribute("aria-keyshortcuts", inInbox ? "d" : "D");
     controls.append(deny);
     if (valid && !input && !elicitation && !remember && !gitAction && data.canRemember === true) {
-      const allowRun = button("Allow for this run", () => decide(true, true));
+      const allowRun = decision("Allow for this run", "Shift+A", () => decide(true, true));
       allowRun.dataset.action = "allow-run";
       allowRun.title = "Allow the same command, the same file or the same call again during this run. Never saved to disk.";
       controls.append(allowRun);
     }
     if (valid) {
       // A secrets form (request_secret) keeps the answers in Penguin; other questions go to the agent.
-      const accept = button(remember ? "Always allow" : input ? (data.form === "secrets" ? "Save securely" : "Send answers") : urlMode ? "Confirm" :
-        elicitation ? "Submit" : "Allow once", () => decide(true), "primary");
+      const accept = decision(remember ? "Always allow" : input ? (data.form === "secrets" ? "Save securely" : "Send answers") : urlMode ? "Confirm" :
+        elicitation ? "Submit" : inInbox ? "Allow" : "Allow once", "A", () => decide(true), "primary");
       accept.dataset.action = remember ? "always-allow" : "allow";
       controls.append(accept);
     }
     const once = controls.querySelector<HTMLButtonElement>('[data-action="allow"]');
     const always = controls.querySelector<HTMLButtonElement>('[data-action="always-allow"], [data-action="allow-run"]');
-    once?.setAttribute("aria-keyshortcuts", "A");
+    once?.setAttribute("aria-keyshortcuts", inInbox ? "a" : "A");
     always?.setAttribute("aria-keyshortcuts", "Shift+A");
     panel.onkeydown = event => {
       if (event.isComposing || event.repeat || event.altKey || event.ctrlKey || event.metaKey ||
-          !controls.contains(event.target as Node)) return;
+          !(inInbox ? controls.parentElement! : controls).contains(event.target as Node)) return;
       const key = event.key.toLowerCase();
       const action = key === "a" ? (event.shiftKey ? always : once) : key === "d" && !event.shiftKey ? deny : null;
       if (action && !action.disabled) {
@@ -518,22 +520,32 @@ export function mountApprovals(deps: ApprovalsDeps) {
     panel.onsubmit = event => event.preventDefault();
     const links = el("div", undefined, "approval-links");
     const target = { approvalId: data.id, runId: view.id!, sessionId: data.sessionId ?? view.sessionId, projectId: data.projectId ?? view.projectId };
-    if (inInbox) links.append(button("Open chat", () => focusRun(target), "quiet-button"));
     if (!denyOnly) links.append(button("Change permissions for this chat", event => {
       event.stopPropagation();
       void focusRun(target, true);
     }, "quiet-button"));
     if (deciding.has(data.id)) for (const control of controls.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = true;
+    if (inInbox) {
+      const actions = el("div", undefined, "inbox-actions");
+      // The jump joins this group later. It is no decision, so it stays outside .row-actions, which adds no box here.
+      const decide = el("span", undefined, "shortcut-pair shortcut-pair-decide");
+      controls.style.display = "contents";
+      decide.append(controls);
+      actions.append(decide);
+      body.append(failure);
+      panel.append(links, actions);
+      return panel;
+    }
     body.append(failure, controls);
-    panel.append(el("small", (inInbox ? "" : "From the composer · " + shortcut("cycle") + "   /   ") +
-      "With a decision button focused · " + ["D · " + deny.textContent, once && "A · " + once.textContent,
+    panel.append(el("small", "From the composer · " + shortcut("cycle") + "   /   " +
+      "With a decision button focused · " + ["D · " + denyLabel, once && "A · " + once.textContent,
         always && "Shift+A · " + always.textContent].filter(Boolean).join("   /   "), "muted"));
     body.append(links);
     return panel;
   }
 
   return {
-    setSecretVisibility, clearPollError, pollError, inbox, refreshInbox, removeInboxItem, focusApproval, approve,
+    setSecretVisibility, clearPollError, pollError, inbox, refreshInbox, removeInboxItem, focusApproval, approve, renderInbox,
     get inboxItems() { return inboxItems; },
     set chatDecisionAfter(value: number) { chatDecisionAfter = value; },
   };

@@ -207,20 +207,6 @@ details.plugin-inclusions > .plugin-inclusion { margin: 4px 6px 0 0; }
 
 #dialog-x { display: grid; place-items: center; padding: 0; flex: none; }
 #dialog-x .icon-svg { margin: 0; }
-#servers .mcp-server-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }
-#servers .mcp-server-row > :first-child { grid-column: 1 / -1; container-type: inline-size; }
-#servers .mcp-server-row > .row-actions { grid-column: 2; flex-wrap: wrap; }
-#servers .mcp-stepper { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.runtime-matrix td:last-child { overflow-wrap: normal; }
-@container (max-width: 550px) {
-  #servers .mcp-stepper { grid-template-columns: 1fr; }
-  .runtime-matrix tr { display: grid; grid-template-columns: 1fr auto; align-items: center; }
-  .runtime-matrix td:last-child { grid-column: 1 / -1; }
-  .runtime-matrix table, .runtime-matrix tbody { display: block; }
-}
-@media (max-width: 850px) {
-  #servers .mcp-server-row > .row-actions, #servers .mcp-server-row > .status { grid-column: 1 / -1; justify-content: flex-start; }
-}
 #chat.has-rail .chat-inner { max-width: calc(100% - 80px); }
 #hooks-list h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #hooks-list .record { flex-wrap: wrap; }

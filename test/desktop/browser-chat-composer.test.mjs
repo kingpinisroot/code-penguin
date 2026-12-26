@@ -1974,8 +1974,11 @@ test("approval inbox shows countdown, batch, risk and shortcuts with deny instru
   assert.ok(await evaluate(`document.activeElement === document.querySelector('[data-request-id="approval-a"] [data-action="deny"]')`));
   const firstPanel = await evaluate(`(() => {
     const panel = document.querySelector('[data-request-id="approval-a"]');
+    const shortcut = node => [node.querySelector("span")?.textContent ?? node.textContent,
+      node.querySelector("kbd")?.textContent ?? null, node.getAttribute("aria-keyshortcuts")];
     return {
-      title: panel.querySelector("strong").textContent,
+      title: panel.querySelector(".inbox-title").textContent,
+      owner: panel.querySelector(".inbox-owner").textContent,
       batch: panel.querySelector(".approval-batch").textContent,
       countdown: panel.querySelector(".approval-countdown").textContent,
       risk: panel.querySelector(".approval-risk").textContent,
@@ -1983,21 +1986,25 @@ test("approval inbox shows countdown, batch, risk and shortcuts with deny instru
       command: panel.querySelector("pre").textContent,
       small: [...panel.querySelectorAll("small.muted")].map(node => node.textContent),
       instruction: panel.querySelector(".approval-instruction")?.placeholder,
-      shortcuts: [...panel.querySelectorAll("[aria-keyshortcuts]")].map(node => [node.textContent, node.getAttribute("aria-keyshortcuts")]),
+      nav: [...panel.querySelectorAll(".shortcut-pair-nav button")].map(shortcut),
+      shortcuts: [...panel.querySelectorAll(".shortcut-pair-decide button[data-action]")].map(shortcut),
+      jump: panel.querySelector(".inbox-jump")?.textContent,
       links: [...panel.querySelectorAll(".approval-links button")].map(node => node.textContent),
     };
   })()`);
   assert.equal(firstPanel.title, "First chat");
+  assert.equal(firstPanel.owner, "Other chat", "no chat is open yet in this test");
   assert.equal(firstPanel.batch.trim(), "1 of 3");
   assert.match(firstPanel.countdown, /^Auto-deny in \d+:\d{2}$/);
   assert.equal(firstPanel.risk, "High risk · Delete build directory");
   assert.equal(firstPanel.level, "high");
   assert.equal(firstPanel.command, "/workspace\n$ rm -rf build");
   assert.ok(firstPanel.small.includes("Sensitive values are redacted."));
-  assert.ok(firstPanel.small.some(text => text.includes("D · Deny") && text.includes("A · Allow once") && text.includes("Shift+A · Allow for this run")));
   assert.equal(firstPanel.instruction, "Deny with instruction (optional)");
-  assert.deepEqual(firstPanel.shortcuts, [["Deny", "D"], ["Allow for this run", "Shift+A"], ["Allow once", "A"]]);
-  assert.deepEqual(firstPanel.links, ["Open chat", "Change permissions for this chat"]);
+  assert.deepEqual(firstPanel.nav, [["Skip", "S", "s"], ["Next", "N", "n"]]);
+  assert.deepEqual(firstPanel.shortcuts, [["Deny", "D", "d"], ["Allow for this run", "Shift+A", "Shift+A"], ["Allow", "A", "a"]]);
+  assert.equal(firstPanel.jump, "Jump to chat");
+  assert.deepEqual(firstPanel.links, ["Change permissions for this chat"]);
   await waitFor(() => evaluate(`document.querySelector('[data-request-id="approval-a"] .approval-countdown').textContent !== ${JSON.stringify(firstPanel.countdown)}`),
     "approval countdown to tick");
   const richRisk = await evaluate(`document.querySelector('[data-request-id="approval-b"]').textContent`);
@@ -2061,8 +2068,9 @@ test("approval inbox shows countdown, batch, risk and shortcuts with deny instru
   await until('q("#breadcrumb").textContent === "First chat"');
   await evaluate('q("#approval-inbox-open").click()');
   await until(`q("#approval-inbox").open && document.querySelector('[data-request-id="approval-d"]')`);
-  await evaluate(`[...document.querySelectorAll('[data-request-id="approval-d"] .approval-links button')]
-    .find(node => node.textContent === "Open chat").click()`);
+  assert.equal(await evaluate('q(\'[data-request-id="approval-d"] .inbox-jump\').disabled'), false,
+    "an expired approval still allows jumping to its chat");
+  await evaluate('q(\'[data-request-id="approval-d"] .inbox-jump\').click()');
   await until(`!q("#approval-inbox").open && q("#breadcrumb").textContent === "Second chat"`);
 });
 

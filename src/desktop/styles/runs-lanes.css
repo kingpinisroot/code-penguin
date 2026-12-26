@@ -1,0 +1,181 @@
+@layer components {
+#run-cockpit-open, #runs-view-open, #approval-inbox-open {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: var(--space-1);
+  padding-inline: var(--space-2);
+  font: var(--type-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+#run-cockpit-open { border-color: var(--hairline); background: var(--surface); }
+#run-cockpit-open:hover, #runs-view-open[aria-current="page"] { color: var(--accent); background: var(--accent-surface); }
+.run-slots { display: inline-flex; gap: var(--space-1); margin-inline-end: var(--space-1); }
+.run-slot {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--border-strong);
+}
+.run-slot[data-state="empty"] { background: var(--border); box-shadow: inset 0 0 0 1px var(--border-strong); }
+.run-slot[data-state="running"] { background: var(--accent); }
+.run-slot[data-state="waiting"] { background: var(--patch); box-shadow: 0 0 0 1px var(--patch-text); }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduced"]) .run-slot[data-state="running"] {
+    animation: activity-pulse var(--agent-pulse-duration) ease-in-out infinite;
+  }
+}
+.run-limit { color: var(--text-muted); }
+#run-count, #approval-count { font-weight: var(--weight-bold); }
+#approval-inbox-open {
+  background: var(--patch-soft);
+  border-color: var(--patch);
+  color: var(--patch-text);
+}
+#approval-inbox-open:hover:enabled { color: var(--patch-ink); background: var(--patch); }
+.approval-label { font-weight: var(--weight-semibold); }
+#run-cockpit > .section-actions { flex-wrap: wrap; }
+#run-cockpit-lanes {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding-inline: var(--space-1);
+  color: var(--accent);
+  font: var(--type-small);
+}
+@media (width < 900px) {
+  .run-limit, .approval-label { display: none; }
+}
+@media (width < 600px) {
+  .run-slots { display: none; }
+  #run-cockpit-open, #runs-view-open, #approval-inbox-open { padding-inline: var(--space-1); }
+  .titlebar-actions { flex: none; }
+}
+
+/* The breakpoint follows available space after the navigator and workbench. */
+#runs { min-width: 0; overflow: hidden; }
+.runs-shell {
+  container-name: runs;
+  container-type: inline-size;
+  height: 100%;
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / auto minmax(0, 1fr);
+  background: var(--well);
+}
+.runs-inbox {
+  grid-area: 1 / 1 / -1 / 2;
+  width: 332px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-inline-end: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.run-lanes {
+  grid-area: 1 / 2 / -1 / 3;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  gap: var(--space-2);
+  padding: var(--space-2);
+  min-height: 0;
+  min-width: 0;
+}
+@container runs (min-width: 1280px) {
+  .run-lanes[data-count="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .run-lanes[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container runs (width < 1280px) {
+  .runs-inbox {
+    grid-area: 1 / 1 / 2 / -1;
+    width: auto;
+    max-height: min(32dvh, 280px);
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .run-lanes { grid-area: 2 / 1 / 3 / -1; }
+  .run-lane[data-focused="false"] { display: none; }
+}
+.run-lane {
+  container: lane / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--canvas);
+  transition: border-color var(--dur-fast) var(--ease-standard);
+}
+.run-lane[data-focused="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.lane-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-0_5) var(--space-2);
+  padding: var(--space-3);
+  border-bottom: 1px solid var(--hairline);
+}
+.lane-title, .lane-meta { grid-column: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lane-title { font: var(--type-subheading); }
+.lane-meta { color: var(--text-muted); font: var(--type-small); }
+.lane-badge, .lane-bar-actions { grid-row: 1 / 3; }
+.lane-badge {
+  grid-column: 2;
+  max-width: 32cqw;
+  padding: var(--space-0_5) var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--accent-surface);
+  color: var(--accent);
+  font: var(--type-small);
+  overflow-wrap: anywhere;
+}
+.lane-badge[data-waiting]:not([data-waiting="false"]) { background: var(--patch-soft); color: var(--patch-text); }
+.lane-bar-actions { grid-column: 3; display: flex; gap: var(--space-1); }
+.lane-bar-actions button, .lane-history, .lane-composer button {
+  min-height: var(--space-8);
+  padding: var(--space-1) var(--space-2);
+  font: var(--type-small);
+}
+.lane-history { align-self: center; margin-top: var(--space-2); color: var(--text-muted); }
+.lane-scroll {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  padding-inline: var(--space-4);
+}
+.lane-scroll .chat-inner { width: min(100%, var(--content)); }
+.lane-scroll :is(#messages, .lane-messages) {
+  max-width: var(--content);
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.lane-dock, .lane-composer, .run-lanes-overflow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  font: var(--type-small);
+  overflow-wrap: anywhere;
+}
+.lane-dock { min-height: 0; max-height: 46%; overflow-y: auto; }
+.lane-dock .request-dock { width: 100%; margin-bottom: 0; }
+.lane-composer { justify-content: space-between; border-top: 1px solid var(--hairline); color: var(--text-muted); }
+.lane-composer input { flex: 1 1 140px; }
+.run-lanes-overflow {
+  grid-column: 1 / -1;
+  max-height: 15dvh;
+  overflow-y: auto;
+  color: var(--text-muted);
+}
+.lane-badge:empty, .lane-dock:empty, .lane-composer:empty, .run-lanes-overflow:empty { display: none; }
+@container lane (width < 400px) {
+  .lane-bar { grid-template-columns: minmax(0, 1fr) auto; }
+  .lane-bar-actions { grid-column: 2; }
+  .lane-badge { grid-area: 3 / 1 / 4 / -1; justify-self: start; max-width: 100%; }
+  .lane-scroll { padding-inline: var(--space-3); }
+}
+}

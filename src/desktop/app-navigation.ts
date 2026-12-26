@@ -28,7 +28,7 @@ export function safeRouteFilePath(value: unknown) {
 
 type NavigationDeps = Pick<AppContext,
   "state" | "request" | "notice" | "chatFind" | "activeProject" | "sessionInProject" | "settingsBusy" | "catalogData" | "settings" | "chat" |
-  "sources" | "boot" | "composer" | "sidebar" | "permissions" | "hub" | "plugins" | "mcp" | "approvals" | "skills" | "openCommandPalette" |
+  "sources" | "boot" | "composer" | "sidebar" | "permissions" | "cockpit" | "hub" | "plugins" | "mcp" | "approvals" | "runLanes" | "settingsRail" | "skills" | "openCommandPalette" |
   "threads" | "workbench">;
 
 export function mountAppNavigation(deps: NavigationDeps) {
@@ -73,7 +73,7 @@ export function mountAppNavigation(deps: NavigationDeps) {
     leaf.title = leaf.textContent;
     leaf.hidden = !leaf.textContent;
     const tab = $("breadcrumb-tab");
-    tab.hidden = !workbenchTab || state.view === "settings";
+    tab.hidden = !workbenchTab || state.view === "settings" || state.view === "runs";
     const tabLabel = workbenchTab ? ($("tab-" + workbenchTab)?.ariaLabel ?? $("tab-" + workbenchTab)?.getAttribute("aria-label")) : "";
     const stage = $("breadcrumb-stage");
     if (stage.dataset.tab !== (workbenchTab || "")) {
@@ -179,15 +179,20 @@ export function mountAppNavigation(deps: NavigationDeps) {
     if (cancelRestore) cancelRouteRestore();
     deps.sidebar.hideSessionPreview();
     const changed = state.view !== name;
+    const wasRuns = state.view === "runs";
+    const restoreChatScroll = wasRuns && name !== "runs" ? deps.runLanes.leaveRuns() : undefined;
     state.view = name as ViewName;
     // The title bar shows the run status of the open chat, so only the chat view shows it.
     // Not data-view: that marks the navigation buttons.
     document.documentElement.dataset.shownView = name;
+    deps.settingsRail.syncView(name as ViewName);
     if (changed && name === "chat" && !state.busy) void deps.threads.shown();
     void deps.boot.loadCapabilities();
     for (const section of document.querySelectorAll<HTMLElement>(".view")) section.hidden = section.id !== name;
-    const suspensionChanged = deps.workbench.suspend(name === "settings");
-    if (cancelRestore && !suspensionChanged && name !== "settings") deps.workbench.dismissOverlay({ navigate: false });
+    restoreChatScroll?.();
+    const suspendWorkbench = name === "settings" || name === "runs";
+    const suspensionChanged = deps.workbench.suspend(suspendWorkbench);
+    if (cancelRestore && !suspensionChanged && !suspendWorkbench) deps.workbench.dismissOverlay({ navigate: false });
     deps.sidebar.closeSidebar();
     for (const nav of document.querySelectorAll<HTMLElement>(NAVIGATION)) {
       if (nav.dataset.view === name || (nav.id === "integrations-open" && hubViews.has(name))) nav.setAttribute("aria-current", "page");
@@ -208,6 +213,14 @@ export function mountAppNavigation(deps: NavigationDeps) {
     $("chat-actions").open = false;
     $("project-picker").open = false;
     $("model-picker").open = false;
+    if (name === "runs") {
+      deps.runLanes.enterRuns();
+      deps.approvals.renderInbox();
+      if (state.boot) {
+        void deps.cockpit.restoreRuns();
+        void deps.approvals.refreshInbox();
+      }
+    }
     if (name === "agents") {
       deps.mcp.renderAgents();
       if (!state.busy) void deps.mcp.loadAgents();
