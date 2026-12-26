@@ -180,6 +180,39 @@ test("dock orders blocking requests before continuation, trust and setup, keepin
   assert.equal(seen.length, 12, "unsubscribed listeners hear nothing");
 });
 
+test("unchanged trust and setup values keep the same snapshot without notifying", () => {
+  const dock = createRequestDock(OWNER);
+  const seen = [];
+  dock.subscribe(snapshot => seen.push(snapshot));
+
+  for (const [set, value] of [
+    [dock.setTrust, { projectId: OWNER.projectId, state: "review" }],
+    [dock.setSetup, { needs: "provider" }],
+  ]) {
+    const empty = dock.snapshot();
+    const before = seen.length;
+    set(null);
+    assert.strictEqual(dock.snapshot(), empty);
+    assert.equal(seen.length, before);
+
+    set(value);
+    const populated = dock.snapshot();
+    assert.notStrictEqual(populated, empty);
+    assert.equal(seen.length, before + 1);
+    set({ ...value });
+    assert.strictEqual(dock.snapshot(), populated);
+    assert.equal(seen.length, before + 1);
+
+    set(null);
+    const cleared = dock.snapshot();
+    assert.notStrictEqual(cleared, populated);
+    assert.equal(seen.length, before + 2);
+    set(null);
+    assert.strictEqual(dock.snapshot(), cleared);
+    assert.equal(seen.length, before + 2);
+  }
+});
+
 test("reopening a known request only updates its batch position; foreign runs are ignored", () => {
   const dock = createRequestDock(OWNER, { now: () => 1 });
   const seen = [];

@@ -168,10 +168,13 @@ export function mountAppearance({ $, state, request, ui, onState = () => {}, onB
   const settle = () => onState(partialHex.size ? "dirty" : "saved");
 
   // Serialize writes. Edits made during a request replace only its queued successor.
-  function flush() {
+  // Resolves once nothing is queued or being written. A failed write without a successor ends the queue.
+  async function flush() {
     clearTimeout(timer);
-    if (!saving && pending) writing = write();
-    return writing;
+    do {
+      if (!saving && pending) writing = write();
+      await writing;
+    } while (saving || pending);
   }
   async function write() {
     const next = pending!;

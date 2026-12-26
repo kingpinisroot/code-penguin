@@ -491,8 +491,8 @@ export function mountRunLanes(deps: RunLanesDeps) {
     }
     lanes.sync(collectRuns());
     const desiredFocus = state.session?.id ?? deps.currentView.sessionId ?? deps.currentView.id ?? null;
-    // A new, empty chat has no lane, so none is marked as focused until a chat is open.
-    if (desiredFocus && lanes.snapshot().focusedKey !== desiredFocus) lanes.focus(desiredFocus);
+    // A new, empty chat has no lane. The one that had the focus gives it up, or the empty chat would be drawn into it.
+    if (lanes.snapshot().focusedKey !== desiredFocus) lanes.focus(desiredFocus);
     if (inRunsView) render(lanes.snapshot());
   }
 
@@ -500,7 +500,11 @@ export function mountRunLanes(deps: RunLanesDeps) {
     inRunsView = true;
     sync();
     const { focusedKey, lanes: shown } = lanes.snapshot();
-    if (!focusedKey && shown.length) void focusLane(shown[0]);
+    if (focusedKey) return;
+    // Switching to a project can restore this view without a chat. A lane of another project would switch straight back.
+    const projectId = deps.activeProject()?.id;
+    const first = shown.find(lane => !lane.projectId || lane.projectId === projectId);
+    if (first) void focusLane(first);
   }
 
   /** Returns what restores the reading position once `#chat` is visible again. */

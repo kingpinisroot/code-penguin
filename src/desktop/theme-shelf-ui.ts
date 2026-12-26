@@ -704,6 +704,8 @@ export function mountThemeShelf({ $, state, request, ui, onState, saved, repaint
     },
     /** Back to the preset colors in both slots. */
     async reset() {
+      // Before the first request, so a reset that fails partway cannot be undone into the old values either.
+      onInvalidate?.();
       await writing;
       if (active) await request("/api/themes/apply", "POST", { id: null });
       active = undo = null;

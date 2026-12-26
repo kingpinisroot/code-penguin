@@ -1,6 +1,6 @@
 import { createAppearanceUndo } from "./appearance-undo.js";
 import type { DomQuery } from "./renderer-types.js";
-import type { Look, Slots } from "./theme-shelf-ui.js";
+import { fields, type Look, type PaletteRole, type Slots } from "./theme-shelf-ui.js";
 
 // Manages `aside#appearance-drawer[data-settings-home="interface"]` inside `.settings-layout` and
 // coordinates the drawer's live Undo/Keep bar (`appearance-undo.ts`) across display look, theme
@@ -30,8 +30,15 @@ export interface AppearanceDrawerDeps {
   announce(message: string): void;
 }
 
-const sameSnapshot = (a: AppearanceSnapshot, b: AppearanceSnapshot) =>
-  JSON.stringify(a) === JSON.stringify(b);
+// By field: a loaded look and one read from the form list the same values in another order.
+function sameSnapshot(a: AppearanceSnapshot, b: AppearanceSnapshot) {
+  const roles = Object.keys({ ...a.look.palette, ...b.look.palette }) as PaletteRole[];
+  return fields.every(key => a.look[key] === b.look[key]) &&
+    roles.every(role => a.look.palette[role] === b.look.palette[role]) &&
+    a.slots.light === b.slots.light && a.slots.dark === b.slots.dark &&
+    a.wallpaper.enabled === b.wallpaper.enabled && a.wallpaper.dim === b.wallpaper.dim &&
+    a.wallpaper.blur === b.wallpaper.blur && a.wallpaper.version === b.wallpaper.version;
+}
 
 export function mountAppearanceDrawer(deps: AppearanceDrawerDeps) {
   const { $ } = deps;

@@ -192,7 +192,12 @@ still block alerts or sounds.
 project (`src/desktop/search.ts`). `kinds` is a comma list of `threads`,
 `messages`, `files`, `commands`, `settings` and `integrations` (default: all, in that
 order); `limit` (1-50, default 8) bounds each group; `q` holds at most 200
-characters without control characters. The response is
+characters without control characters. `allProjects=1` (or `true`) widens the
+`threads` group to all projects and changes no other group, so send it with
+`kinds=threads`. It then matches redacted titles only: no tags, previews or IDs
+are searched, no `snippet` is returned, `payload.projectId` is the project the
+chat belongs to (`summary.projectId`), and chats of removed projects are left
+out. The response is
 `{ query, projectId, groups: [{ kind, items: [{ id, label, sublabel?, icon?, snippet?, payload }], total, truncated, error? }], truncated }`.
 Threads are ranked from header fields only (title, tags, stored previews, ID;
 `searchThreads` in `src/sessions/threads.ts`), archived ones lower, with a
@@ -213,12 +218,16 @@ use the view-state field names (`view`, `chatId`, `settingsSection`,
 
 `GET`/`PUT /api/view-state?projectId=` reads and replaces the remembered view
 of a project (default: the active one; unknown project 404):
-`{ projectId, view, chatId, settingsSection, workbenchTab, filePath, updatedAt }`.
+`{ projectId, view, chatId, settingsSection, workbenchTab, filePath, updatedAt, layout? }`.
 `view`, `settingsSection` and `workbenchTab` are lower-case tokens
 (`[a-z][a-z0-9-]{0,47}`), `chatId` a session ID, `filePath` a
 workspace-relative path (absolute paths and `.`/`..` segments are 400
 `invalid_parameter`); every field may be `null`, unknown fields are dropped and
-the server sets `updatedAt`. `GET`/`PATCH /api/onboarding` reads and updates
+the server sets `updatedAt`. The optional `layout` holds the workbench slots and
+sizes (`ViewState.layout`, see `src/desktop/WORKBENCH_CONTRACT.md`). A `PUT`
+without `layout` keeps the stored one, `null` removes it and a malformed one is
+400 `invalid_parameter` (`parameter: "layout"`). The response has no `layout`
+while none is stored. `GET`/`PATCH /api/onboarding` reads and updates
 the global first-run checklist `{ completedSteps, dismissed, completedAt?, updatedAt?, steps }`;
 `PATCH` accepts `completedSteps` (replace), `addSteps`, `removeSteps` (up to 32
 step IDs, same token format), `dismissed` and `completed` (true records

@@ -19,12 +19,12 @@ export function mountSidebar(deps: SidebarDeps) {
   const projects = mountProjects(deps, list, chats);
   const { shell, hideSessionPreview, sessionStatus, updateBeacon, renderSessions, worktreeBadge, rememberSearch, refreshSessions } = list;
   const { renderBranchOrigin, openSession, revertMessage, editMessage, newChat, resetChat } = chats;
-  const { refreshChatWorkspace, changeProject, projectEditor, renderProjects, closeSidebar } = projects;
+  const { refreshChatWorkspace, changeProject, projectEditor, renderProjects, closeSidebar, refreshBranch } = projects;
 
   return {
     hideSessionPreview, rowFocus, sessionStatus, updateBeacon, renderSessions, recentItems,
     saveRecent, cleanPaletteRecents, rememberSearch, refreshSessions, renderBranchOrigin,
     openSession, revertMessage, editMessage, worktreeBadge, refreshChatWorkspace, newChat,
-    resetChat, changeProject, projectEditor, renderProjects, shell, closeSidebar,
+    resetChat, changeProject, projectEditor, renderProjects, shell, closeSidebar, refreshBranch,
   };
 }

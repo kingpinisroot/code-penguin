@@ -26,10 +26,23 @@ export interface SetupDockRenderInput {
   setup: SetupInput;
 }
 
+/** What the setup card was last drawn from. Null until then. */
+let latest: SetupInput | null = null;
+
+/**
+ * Brings the setup item of a dock up to date between two drawings of the card, for a chat that was opened or a model that was
+ * added. `noModel` says whether the banner about a missing model shows, which is redrawn more often than the card.
+ * The setup item is written in this module only.
+ */
+export function syncDockSetup(dock: RequestDock, noModel: boolean) {
+  if (latest) dock.setSetup(setupDockOf({ ...latest, usesProviders: noModel, hasModel: !noModel }));
+}
+
 export function mountSetupDock(deps: SetupDockDeps) {
   const { $, el, button } = deps;
 
   function render({ visible, done, total, disabled, setup }: SetupDockRenderInput) {
+    latest = setup;
     const host = $<HTMLElement | null>("setup-card");
     if (!host) return;
     const wrap = host.closest<HTMLElement>(".composer-wrap");

@@ -42,23 +42,29 @@ export function mountProjects(deps: SidebarDeps, { shell, refreshSessions, clear
 
   // ---- Branch --------------------------------------------------------------
   let branchKey = "";
-  /** Read once when a project is loaded or switched. Git status is never polled. */
-  async function syncProjectBranch(project: Project | undefined) {
+  let branchRead = 0;
+  /** Read when a project is loaded or switched, and again on `reread`. Git status is never polled. */
+  async function syncProjectBranch(project: Project | undefined, reread = false) {
     const key = project && project.workspace !== null ? project.id + "\n" + project.workspace : "";
-    if (key === branchKey) return;
-    branchKey = key;
+    if (key === branchKey && !reread) return;
     const node = $("project-card").querySelector<HTMLElement>(".project-branch")!;
-    node.hidden = true;
-    node.replaceChildren();
+    // A re-read of the same folder keeps the badge until the answer is here.
+    if (key !== branchKey) {
+      node.hidden = true;
+      node.replaceChildren();
+    }
+    branchKey = key;
     if (!project || !key) return;
+    const read = ++branchRead;
     try {
       // Not `request`: that adds the open chat, and with it the branch of its worktree.
       const { branch } = await sendRequest<GitStatusResponse>("/api/git/status?" + new URLSearchParams({ projectId: project.id }));
       const name = branch && (branch.head ?? branch.oid?.slice(0, 12));
-      if (branchKey !== key || !name) return;
+      if (read !== branchRead || branchKey !== key) return;
+      node.hidden = !name;
+      if (!name) return;
       node.replaceChildren(icon("fork"), name);
       node.title = "Branch of the project folder: " + name;
-      node.hidden = false;
     } catch { /* The branch is a hint. A folder that cannot be read shows none. */ }
   }
 
@@ -296,5 +302,7 @@ export function mountProjects(deps: SidebarDeps, { shell, refreshSessions, clear
       `Remove “${project.name}” from the project list. Its source files, notes and conversations remain on disk.`);
   };
 
-  return { refreshChatWorkspace, removeWorktree, changeProject, projectEditor, renderProjects, closeSidebar };
+  const refreshBranch = () => syncProjectBranch(activeProject(), true);
+
+  return { refreshChatWorkspace, removeWorktree, changeProject, projectEditor, renderProjects, closeSidebar, refreshBranch };
 }

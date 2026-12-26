@@ -238,10 +238,10 @@ export function mountApprovalInbox(deps: ApprovalInboxDeps) {
       const card = (event.target as Element).closest<HTMLElement>(".inbox-card");
       if (syncingFocus || !card || nav.current?.key === keyOf(card)) return;
       for (let left = nav.position.total; left && nav.current?.key !== keyOf(card); left--) nav.next();
-      for (const node of cardsOf(item.list)) node.dataset.active = String(node === card);
-      aside.querySelector(".runs-inbox-pos")!.textContent = (nav.position.index + 1) + " / " + nav.position.total;
-      const current = nav.current;
-      if (current?.type === "request") item.cache.show(current.runId);
+      for (const { list } of surfaces) {
+        for (const node of cardsOf(list)) node.dataset.active = String(keyOf(node) === nav.current?.key);
+      }
+      syncMeta();
     });
     item.frame.addEventListener("keydown", event => {
       const key = event.key.toLowerCase();

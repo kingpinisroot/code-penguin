@@ -161,8 +161,8 @@ export function createRequestDock(initial: Partial<DockOwner> = {}, { now = Date
   const requests = new Map<string, DockRequestItem>();
   const resolved = new Map<string, ResolvedRequestRecord>();
   let continuation: DockItem | null = null;
-  let trust: DockItem | null = null;
-  let setup: DockItem | null = null;
+  let trust: Extract<DockItem, { kind: "trust" }> | null = null;
+  let setup: Extract<DockItem, { kind: "setup" }> | null = null;
   let current: DockSnapshot = { owner, active: null, activeSince: null, waiting: [], blocking: 0 };
   const listeners = new Set<(snapshot: DockSnapshot) => void>();
 
@@ -271,12 +271,12 @@ export function createRequestDock(initial: Partial<DockOwner> = {}, { now = Date
       changed();
     },
     setTrust(next) {
-      if (!next && !trust) return;
+      if (next?.projectId === trust?.trust.projectId && next?.state === trust?.trust.state) return;
       trust = next && { key: "trust", kind: "trust", phase: "open", blocking: false, trust: next };
       changed();
     },
     setSetup(next) {
-      if (!next && !setup) return;
+      if (next?.needs === setup?.setup.needs) return;
       setup = next && { key: "setup", kind: "setup", phase: "open", blocking: false, setup: next };
       changed();
     },

@@ -261,7 +261,7 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
     const noLink = () => { status.textContent = "No link for this item."; };
     if (typeof id !== "string") return noLink();
     const project = activeProject();
-    const projectId = id.startsWith("project:") ? id.slice(8) : project?.id;
+    const projectId = id.startsWith("project:") ? id.slice(8) : item.crossProject ? item.projectId : project?.id;
     if (projectId !== undefined) {
       if (typeof projectId !== "string" || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(projectId)) return noLink();
       params.set("projectId", projectId);

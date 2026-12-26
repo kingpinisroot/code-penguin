@@ -530,6 +530,8 @@ const workbench = mountWorkbench({ $, modal, syncModalBackground, el, button, st
     if (activeProject()?.id !== id) return;
     nonGitProject = repository ? undefined : id;
     runtimePicker.syncWorktreeButton();
+    // Git was read again, after a Git write or a change on disk, so the branch may differ.
+    void sidebar.refreshBranch();
   },
   syncProject: async workspaceChanged => {
     await changeProject();

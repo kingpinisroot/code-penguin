@@ -111,7 +111,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     if (owner) dockOf(owner).setPhase(id, phase);
   }
 
-  let inboxItems: ApprovalRequest[] = [];
+  let inboxItems: InboxItem[] = [];
   let inboxGeneration = 0;
   let inboxAllowAfter = 0;
   let chatDecisionAfter = 0;
@@ -143,7 +143,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
 
   const inboxUi = mountApprovalInbox({
     $, el, button, notice, state, runs, outcomes: deps.outcomes, cache: deps.approvalCache, updateTimers,
-    items: () => inboxItems as InboxItem[],
+    items: () => inboxItems,
     card: data => approve(data, runs.get(data.runId!) ?? { id: data.runId! }, removeInboxItem, true),
     updateMeta: updateApprovalMeta,
     focusRun: target => focusRun({ approvalId: "", runId: "", ...target }),
@@ -166,7 +166,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
     renderInbox(deciding.has(id) && (focused === document.body || focused.closest<HTMLElement>(".approval")?.dataset.requestId === id));
   }
 
-  function syncRestoredApprovals(view: CockpitView, items: ApprovalRequest[]) {
+  function syncRestoredApprovals(view: CockpitView, items: InboxItem[]) {
     const countChanged = view.pendingApprovals !== items.length;
     dockOf(view).retain(items.map(item => item.id));
     for (const [id, entry] of view.approvals) {
@@ -176,7 +176,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
       }
     }
     for (const data of items) {
-      dockOf(view).open(data as unknown as Parameters<ReturnType<typeof dockOf>["open"]>[0]);
+      dockOf(view).open(data);
       if (view.approvals.has(data.id)) continue;
       const panel = approve(data, view, removeInboxItem);
       view.approval.append(panel);
@@ -192,7 +192,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
   async function refreshInbox() {
     const generation = ++inboxGeneration;
     try {
-      const { approvals, now } = await request<{ approvals: ApprovalRequest[]; now?: number }>("/api/approvals", "GET", undefined, false, AbortSignal.timeout(8000));
+      const { approvals, now } = await request<{ approvals: InboxItem[]; now?: number }>("/api/approvals", "GET", undefined, false, AbortSignal.timeout(8000));
       if (generation !== inboxGeneration) return;
       if (now) deps.clockOffset = now - Date.now();
       inboxItems = approvals;

@@ -1,8 +1,9 @@
 import { renderDecisionFolds, type FoldUi } from "./approval-decisions.js";
 import type { DomQuery } from "./renderer-types.js";
-import type { DockSetup, DockTrust } from "./request-dock-state.js";
+import type { DockTrust } from "./request-dock-state.js";
 import { dockOf } from "./run-cockpit-dock.js";
 import type { CockpitView } from "./run-cockpit-types.js";
+import { syncDockSetup } from "./setup-dock-ui.js";
 
 // The DOM side of the request dock above the composer, for the chat on screen: which of the waiting cards
 // shows, the counts of `#request-dock`, and the folded decisions the chat keeps. The order and the state are
@@ -66,8 +67,9 @@ export function drawFolds() {
   if (ui && view) renderDecisionFolds(view.messages, dockOf(view), ui);
 }
 
-function setup(): DockSetup | null {
-  return ui && !ui.$("model-setup-banner").hidden ? { needs: "provider" } : null;
+/** The setup item belongs to setup-dock-ui.ts. This only tells it which chat is on screen and what the banner says. */
+function followSetup() {
+  if (ui && view) syncDockSetup(dockOf(view), !ui.$("model-setup-banner").hidden);
 }
 
 /** The project's trust, for the dock of whichever chat is on screen. The banner above the chat stays as it is. */
@@ -81,7 +83,7 @@ export function showDock(next: CockpitView, deps: DockUi) {
   if (!ui) {
     ui = deps;
     new MutationObserver(layout).observe(deps.$<HTMLElement>("request-dock"), { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"] });
-    new MutationObserver(() => { if (view) dockOf(view).setSetup(setup()); })
+    new MutationObserver(followSetup)
       .observe(deps.$<HTMLElement>("model-setup-banner"), { attributes: true, attributeFilter: ["hidden"] });
   }
   if (next !== view) {
@@ -93,9 +95,8 @@ export function showDock(next: CockpitView, deps: DockUi) {
       drawFolds();
     });
   }
-  const dock = dockOf(next);
-  dock.setTrust(trust);
-  dock.setSetup(setup());
+  dockOf(next).setTrust(trust);
+  followSetup();
   layout();
   drawFolds();
 }

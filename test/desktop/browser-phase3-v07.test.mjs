@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { appendSessionEvent } from "../../src/sessions/index.ts";
+import { appendSessionEvent, createSession } from "../../src/sessions/index.ts";
+import { runEndFields } from "../../src/sessions/run-end.ts";
 import { threadBrowser, threadPage } from "./workbench-test-helpers.mjs";
 
 const QA_DIR = process.env.PENGUIN_PHASE3_QA_DIR;
@@ -21,7 +22,7 @@ const ERROR_SCRIPT = `
   console.error = (...args) => { window.__errors.push("console.error: " + args.map(String).join(" ")); __originalConsoleError(...args); };
 `;
 
-const KEY_CODES = { Escape: 27, Tab: 9, Enter: 13, s: 83, n: 78, k: 75, p: 80 };
+const KEY_CODES = { Escape: 27, Tab: 9, Enter: 13, s: 83, n: 78, c: 67, k: 75, p: 80 };
 
 async function press(send, key, modifiers = 0) {
   const code = key.length === 1 ? "Key" + key.toUpperCase() : key;
@@ -489,6 +490,114 @@ test("Phase 3 Wave 4: cross-chat approval inbox, local Skip/Next navigation and 
     assert.deepEqual(await evaluate("window.__errors"), []);
   });
 
+test("Fix Round 1: waiting lane, continuation focus and cross-project title links",
+  threadBrowser, async (t) => {
+    let waiting;
+    let paused;
+    let activeProjectId = "alpha";
+    const projects = [];
+    const page = await threadPage(t, async (_create, { workspace, home }) => {
+      const betaWorkspace = join(home, "beta-workspace");
+      await mkdir(betaWorkspace);
+      projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] },
+        { id: "beta", name: "Beta", workspace: betaWorkspace, sources: [] });
+      waiting = await createSession({ workspace, penguinHome: home, model: "fixture",
+        title: "Waiting for review", projectId: "alpha" });
+      await appendSessionEvent(waiting, { type: "user", role: "user", content: "Review the release notes" });
+      await appendSessionEvent(waiting, { type: "assistant", role: "assistant", content: "Ready to read the changelog" });
+      paused = await createSession({ workspace: betaWorkspace, penguinHome: home, model: "fixture",
+        title: "Paused chat", projectId: "beta" });
+      await appendSessionEvent(paused, { type: "meta", ...runEndFields({ state: "paused" }) });
+    }, {
+      get: () => ({ projects, activeProjectId }),
+      key: async () => undefined,
+      keyStorage: () => false,
+      save: async update => { if (update.kind === "projectActivate") activeProjectId = update.id; },
+    }, ERROR_SCRIPT);
+    const { send, evaluate, until } = page;
+    await size(page, 1600, 900);
+    await evaluate(`q('[data-session-id="${waiting.id}"] .session').click()`);
+    await until('q("#breadcrumb").textContent === "Waiting for review"');
+
+    const now = Date.now();
+    const owner = { sessionId: waiting.id, projectId: "alpha" };
+    const run = { ...owner, id: "waiting-run", kind: "chat", phase: "approval",
+      pendingApprovals: 1, startedAt: now, runtime: "penguin" };
+    const approval = { ...owner, id: "waiting-approval", runId: run.id, kind: "tool",
+      tool: "readFile", args: { path: "CHANGELOG.md" }, summary: "Read changelog",
+      createdAt: now, expiresAt: now + 300_000, batchIndex: 1, batchCount: 1 };
+    const cache = { ...owner, id: "waiting-cache", runId: run.id,
+      label: "Read release notes", tool: "readFile", uses: 1 };
+    await evaluate(`(() => {
+      const originalFetch = window.fetch;
+      window.fetch = (path, options) => {
+        if (path === "/api/runs") return Response.json({ limit: 3, runs: [${JSON.stringify(run)}], pendingApprovals: 1 });
+        if (path === "/api/approvals") return Response.json({ approvals: [${JSON.stringify(approval)}] });
+        if (path.startsWith("/api/approvals/cache?")) return Response.json({ entries: [${JSON.stringify(cache)}] });
+        return originalFetch(path, options);
+      };
+      window.dispatchEvent(new Event("focus"));
+    })()`);
+    await until('q("#run-count").textContent === "1" && q("#request-dock [data-request-id=waiting-approval]")');
+    const lane = `#runs [data-lane-session="${waiting.id}"]`;
+    await evaluate('q("#runs-view-open").click()');
+    await until(`q('${lane}[data-focused=true] #messages')?.textContent.includes("Ready to read the changelog")`);
+    await evaluate('q("#back-to-chat").click(); q("#projects [data-project=beta]").click()');
+    await until('q("#breadcrumb-project").textContent === "Beta" && !q("#chat").hidden && !q("#new").disabled');
+    await evaluate('q("#new").click()');
+    await until('!q("#empty").hidden && !q("#messages").childElementCount');
+    await evaluate('q("#runs-view-open").click()');
+    await until(`!q("#runs").hidden && q('${lane}')`);
+    assert.equal(await evaluate(`q('${lane}').dataset.focused`), "false");
+    assert.equal(await evaluate(`q('${lane} #empty') === null`), true);
+    assert.equal(await evaluate(`q('${lane} .lane-badge[data-waiting=true]')?.textContent`), "Waiting for approval");
+    assert.deepEqual(await evaluate(`(() => {
+      const button = q('${lane} .lane-dock button');
+      return [button?.textContent, button?.checkVisibility(), button?.disabled];
+    })()`), ["Focus to decide", true, false]);
+    await until(`q('${lane} .lane-messages')?.textContent.includes("Review the release notes") &&
+      q('${lane} .lane-messages').textContent.includes("Ready to read the changelog")`);
+    assert.equal(await evaluate('q("#breadcrumb-project").textContent'), "Beta");
+
+    // Focusing the continuation moves the cursor in both copies and clears the previous run's cache.
+    const surfaces = ["#approval-inbox", "#runs .runs-inbox"];
+    const continuation = `[data-inbox-key="continue:${paused.id}"]`;
+    await evaluate('q("#approval-inbox-open").click()');
+    await until(`q("#approval-inbox").open && q('#approval-list ${continuation} .inbox-jump') &&
+      ${JSON.stringify(surfaces)}.every(surface => !q(surface + " .approval-cache").hidden &&
+        q(surface + " .approval-cache-row[data-cache-id=waiting-cache]"))`);
+    const activeKeys = () => evaluate(`${JSON.stringify(surfaces)}.map(surface =>
+      [...document.querySelectorAll(surface + " .inbox-card[data-active=true]")].map(card => card.dataset.inboxKey))`);
+    assert.deepEqual(await activeKeys(), [["waiting-approval"], ["waiting-approval"]]);
+    await evaluate(`q('#approval-list ${continuation} .inbox-jump').focus()`);
+    assert.equal(await evaluate('document.activeElement.closest(".inbox-card").dataset.kind'), "paused");
+    assert.deepEqual(await activeKeys(), [[`continue:${paused.id}`], [`continue:${paused.id}`]]);
+    assert.equal(await evaluate('q(".runs-inbox-pos").textContent'), "2 / 2");
+    assert.deepEqual(await evaluate(`${JSON.stringify(surfaces)}.map(surface => {
+      const cache = q(surface + " .approval-cache");
+      return [cache.hidden, cache.querySelectorAll(".approval-cache-row").length, q(surface + " [data-cache-scope=run]").dataset.cacheId];
+    })`), [[true, 0, ""], [true, 0, ""]]);
+
+    // Ctrl+C on a title from Alpha copies that project's deep link while Beta stays active.
+    await evaluate(`q("#approval-inbox").close();
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        writeText: async text => { window.__copiedLink = text; }
+      } })`);
+    await press(send, "k", 2);
+    await until('q("#command-palette").open');
+    await evaluate(`q("#command-query").value = "Waiting for review";
+      q("#command-query").dispatchEvent(new Event("input", { bubbles: true }))`);
+    await until(`q("#command-results [aria-selected=true]")?.dataset.id === "chat:${waiting.id}"`);
+    await press(send, "c", 2);
+    await until('q("#command-status").textContent === "Link copied."');
+    const link = new URL(await evaluate("window.__copiedLink"), page.url);
+    const [view, query] = link.hash.split("?");
+    assert.equal(view, "#chat");
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(query)), { projectId: "alpha", chatId: waiting.id });
+    assert.equal(await evaluate('q("#breadcrumb-project").textContent'), "Beta");
+    assert.deepEqual(await evaluate("window.__errors"), []);
+  });
+
 test("Phase 3 Wave 4: single-rail settings with 17 categories in 5 groups and overflow-y auto",
   { ...threadBrowser, timeout: 90_000 }, async (t) => {
     const page = await threadPage(t, async (create) => { await create("Settings rail"); }, undefined, ERROR_SCRIPT);
@@ -714,6 +823,83 @@ test("Phase 3 Wave 4: live appearance drawer with undo and keep through serializ
       initial, payloadKeys, writes: writes.map(write => ({ keys: Object.keys(write).sort(), kind: write.kind, theme: write.theme })),
       maxActiveWrites, finalTheme: appearance.theme,
     });
+  });
+
+test("Fix Round 1: Appearance Undo handles manual reverts, in-flight saves and settings reset",
+  threadBrowser, async (t) => {
+    let appearance = { theme: "dark", accent: "blue", systemColor: "penguin", palette: {} };
+    const page = await threadPage(t, async create => { await create("Appearance Undo"); }, {
+      get: () => ({ appearance }),
+      key: async () => undefined,
+      keyStorage: () => false,
+      mcpAuthToken: async () => undefined,
+      async save({ kind, ...look }) {
+        if (kind === "appearance") appearance = look;
+      },
+    }, ERROR_SCRIPT);
+    const { evaluate, until } = page;
+    await size(page, 1600, 900);
+    await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
+    await until('!q("#appearance-drawer").hidden && q("[name=theme]:checked")?.value === "dark"');
+
+    const chooseTheme = theme => evaluate(`q("[name=theme][value=${theme}]").click()`);
+    const hidden = 'q("#appearance-undo").hidden && q("#appearance-keep").hidden';
+    const offered = '!q("#appearance-undo").hidden && !q("#appearance-keep").hidden';
+    const saved = 'q("#appearance-status").textContent === "Saved"';
+
+    // The loaded look and the form use different property orders for the same values.
+    await chooseTheme("light");
+    await until(offered);
+    await chooseTheme("dark");
+    assert.equal(await evaluate(hidden), true);
+    await until(saved);
+    assert.equal(appearance.theme, "dark");
+
+    // Hold each write at the network boundary so Undo must wait for its own save.
+    await evaluate(`(() => {
+      const originalFetch = window.fetch;
+      window.__holdAppearance = true;
+      window.fetch = (path, options) => {
+        if (window.__holdAppearance && path === "/api/preferences" && options.method === "PUT") {
+          const update = JSON.parse(options.body);
+          if (update.kind === "appearance") {
+            return new Promise(resolve => {
+              window.__appearanceInFlight = update.theme;
+              window.__releaseAppearance = () => resolve(originalFetch(path, options));
+            });
+          }
+        }
+        return originalFetch(path, options);
+      };
+    })()`);
+    await chooseTheme("light");
+    await until(`window.__appearanceInFlight === "light" && ${offered}`);
+    await evaluate('q("#appearance-undo").click()');
+    assert.equal(await evaluate('q("[name=theme]:checked").value'), "dark");
+    assert.equal(appearance.theme, "dark");
+    await evaluate("window.__releaseAppearance()");
+    await until('window.__appearanceInFlight === "dark"');
+    assert.equal(appearance.theme, "light");
+    await evaluate("window.__holdAppearance = false; window.__releaseAppearance()");
+    await until('q("#appearance-announcement").textContent === "Appearance changes undone."');
+    assert.equal(await evaluate(hidden), true);
+    assert.equal(await evaluate('q("#appearance-status").textContent'), "Appearance changes undone.");
+    assert.equal(appearance.theme, "dark");
+
+    await chooseTheme("light");
+    await until(`(${offered}) && (${saved})`);
+    await evaluate(`q("[data-settings=advanced]").click();
+      q("#advanced-danger button").click();
+      const confirm = q("#advanced-danger input");
+      confirm.value = "RESET";
+      confirm.dispatchEvent(new Event("input", { bubbles: true }));
+      q("#advanced-danger .armed").click()`);
+    await until('q("#advanced-danger [role=status]").textContent === "Settings were reset."');
+    await evaluate('q("[data-settings=interface]").click()');
+    await until('!q("#appearance-drawer").hidden && q("[name=theme]:checked").value === "system"');
+    assert.equal(await evaluate(hidden), true);
+    assert.equal(appearance.theme, "system");
+    assert.deepEqual(await evaluate("window.__errors"), []);
   });
 
 test("Phase 3 Wave 4: structured integrations table with global-only project switch",
