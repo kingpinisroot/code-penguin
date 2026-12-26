@@ -287,7 +287,7 @@ mark.chat-result.current { background: var(--patch); color: var(--patch-ink); }
 .question-options small { display: block; margin-top: 3px; }
 .question-options input[type=text] { width: 100%; }
 .question-options input:is([type=radio], [type=checkbox]), .wb-patch input { width: 16px; height: 16px; accent-color: var(--accent); }
-.wb-patch :is(button,input) { margin-right: 10px; vertical-align: middle; }
+.wb-patch :is(button, input):not(.ai-banner-fix) { margin-right: 10px; vertical-align: middle; }
 .binding-row { display: grid; grid-template-columns: 1fr minmax(110px,auto) 64px; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--border); }
 .binding-row :is(kbd,small) { justify-self: center; }
 #shortcut-status { position: sticky; top: 0; background: var(--surface); padding-block: 8px; color: var(--muted); z-index: 1; }

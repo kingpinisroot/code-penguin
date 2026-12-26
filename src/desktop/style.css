@@ -3,6 +3,10 @@
 @import "./styles/chat.css";
 @import "./styles/pickers.css";
 @import "./styles/workbench.css";
+@import "./styles/tool-rail.css";
+@import "./styles/git-review.css";
+@import "./styles/workbench-review.css";
+@import "./styles/workbench-browser.css";
 @import "./styles/subagent-chat.css";
 @import "./styles/overlays.css";
 @import "./styles/settings.css";

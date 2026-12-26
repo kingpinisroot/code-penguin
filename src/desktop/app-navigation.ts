@@ -9,6 +9,9 @@ import type { ViewState } from "./ui-state.js";
 
 type SavedRoute = Omit<ViewState, "updatedAt">;
 
+// The workbench viewers name what they show in data-view too.
+const NAVIGATION = "[data-view]:not(.wb-viewer)";
+
 const hubViews = new Set<string>(["integrations", "mcp", "skills", "hooks", "plugins"]);
 export const routeChatId = /^[a-z0-9][a-z0-9-]{0,127}$/i;
 export const routeSection = /^[a-z][a-z0-9-]{0,47}$/;
@@ -103,8 +106,10 @@ export function mountAppNavigation(deps: NavigationDeps) {
     }
     if (!project) return;
     const id = project.id;
+    // The slots and sizes go to the server only. History entries keep the route alone.
+    const layout = deps.workbench.layoutFor(id);
     clearTimeout(pendingViews.get(id)?.timer);
-    pendingViews.set(id, { value, timer: setTimeout(() => saveView(id), 250) });
+    pendingViews.set(id, { value: layout ? { ...value, layout } : value, timer: setTimeout(() => saveView(id), 250) });
   }
 
   function hashRoute(): Route {
@@ -184,7 +189,7 @@ export function mountAppNavigation(deps: NavigationDeps) {
     const suspensionChanged = deps.workbench.suspend(name === "settings");
     if (cancelRestore && !suspensionChanged && name !== "settings") deps.workbench.dismissOverlay({ navigate: false });
     deps.sidebar.closeSidebar();
-    for (const nav of document.querySelectorAll<HTMLElement>("[data-view]")) {
+    for (const nav of document.querySelectorAll<HTMLElement>(NAVIGATION)) {
       if (nav.dataset.view === name || (nav.id === "integrations-open" && hubViews.has(name))) nav.setAttribute("aria-current", "page");
       else nav.removeAttribute("aria-current");
     }
@@ -228,6 +233,8 @@ export function mountAppNavigation(deps: NavigationDeps) {
     const main = document.querySelector("main")!;
     if (main.inert && !modal && $("approval")?.childElementCount) deps.approvals.chatDecisionAfter = performance.now() + 500;
     sidebar.inert = workbenchModal;
+    const rail = $("tool-rail");
+    rail.inert = modal || Boolean(rail.hidden);
     deps.sidebar.shell.querySelector<HTMLElement>(".titlebar")!.inert = main.inert = modal;
     // Keep alerts inside the active dialog's accessibility tree and Tab order.
     const notifications = document.querySelector(".notifications")!;
@@ -237,7 +244,7 @@ export function mountAppNavigation(deps: NavigationDeps) {
 
   /** Attaches the sidebar, the title bar and the address. */
   function bindControls() {
-    for (const nav of document.querySelectorAll<HTMLElement>("[data-view]")) nav.onclick = () => show(nav.dataset.view as ViewName);
+    for (const nav of document.querySelectorAll<HTMLElement>(NAVIGATION)) nav.onclick = () => show(nav.dataset.view as ViewName);
     $("back-to-chat").onclick = () => show("chat");
     addEventListener("hashchange", () => {
       if (routeReady) void restoreRoute(hashRoute(), { keepWorkbenchWhenMissing: history.state?.workbenchTab !== null });

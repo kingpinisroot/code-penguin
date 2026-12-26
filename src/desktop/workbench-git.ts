@@ -1,5 +1,6 @@
 import { keymap, matchesKey, shortcut, ariaShortcut } from "./commands.js";
 import { sourceLink } from "./chat-activity.js";
+import type { GitBranch } from "./git-read.js";
 import type { gitCommit, gitPullRequest, gitPush } from "./git-write.js";
 import type { ApiError, GitStatusEntry, RendererDeps } from "./renderer-types.js";
 
@@ -14,6 +15,9 @@ interface GitWriteInput {
   confirm?: boolean;
   /** HEAD as the confirmed preview showed it. */
   sha?: string;
+  /** Where the confirmed push preview goes. */
+  remote?: string;
+  remoteBranch?: string;
   title?: string;
   body?: string;
   base?: string;
@@ -40,18 +44,31 @@ interface GitControlsDeps extends Pick<RendererDeps, "$" | "el" | "button" | "re
   refresh(): void;
   /** Scrolling container of the changed files. */
   list: HTMLElement;
+  /** Pinned below the list: commit message, actions, branch and feedback. */
+  dock: HTMLElement;
+  /** Above the list: stage or unstage everything. */
+  bulk: HTMLElement;
 }
 
 export interface GitControls {
-  box: HTMLElement;
-  /** `null` hides the controls outside a repository. */
-  status(files: GitStatusEntry[] | null): void;
+  /** `null` hides the controls outside a repository. Without a branch, the last one stays. */
+  status(files: GitStatusEntry[] | null, branch?: GitBranch | null): void;
   indexButton(files: GitStatusEntry[], unstage: boolean, all?: boolean): HTMLButtonElement;
 }
 
-export function gitControls({ $, el, button, request, modal, field, projectId, current, refresh, list }: GitControlsDeps): GitControls {
-  const box = el("div", undefined, "wb-git");
+/** What the last status says about the branch. It knows nothing about pull requests, so it claims nothing. */
+function upstreamText({ head, upstream, ahead, behind }: GitBranch) {
+  if (!head) return "Detached HEAD";
+  if (!upstream) return head + " · No upstream branch";
+  if (ahead === null || behind === null) return `${head} → ${upstream} · Upstream not found locally`;
+  return `${head} → ${upstream} · ${ahead} ahead · ${behind} behind`;
+}
+
+export function gitControls({ $, el, button, request, modal, field, projectId, current, refresh, list, dock, bulk }: GitControlsDeps): GitControls {
+  const label = el("label", "Commit message", "git-dock-label");
+  label.htmlFor = "git-message";
   const message = el("textarea");
+  message.id = label.htmlFor;
   message.placeholder = "Commit message";
   message.ariaLabel = message.placeholder;
   message.rows = 2;
@@ -60,20 +77,29 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
   const commit = button("Commit", () => write("commit", { message: message.value }), "wb-action primary");
   commit.title = keymap.commit[1] + " (" + shortcut("commit") + ")";
   commit.setAttribute("aria-keyshortcuts", ariaShortcut("commit"));
-  const push = button("Push", () => write("push"), "wb-action");
-  const pr = button("Pull request", () => write("pull-request"), "wb-action");
-  const bulk = el("div", undefined, "wb-git-actions");
+  const push = button("Push", () => write("push"), "wb-action git-push");
+  const pr = button("Pull request", () => write("pull-request"), "wb-action git-pr");
+  const commitCount = el("span", undefined, "git-count");
+  const pushMeta = el("span", undefined, "git-meta");
+  const prMeta = el("span", undefined, "git-meta");
+  commitCount.hidden = pushMeta.hidden = prMeta.hidden = true;
+  commit.append(commitCount);
+  push.append(pushMeta);
+  pr.append(prMeta);
+  const upstream = el("p", undefined, "git-upstream");
   const feedback = el("div", undefined, "wb-git-feedback");
   feedback.setAttribute("role", "status");
   actions.append(commit, push, pr);
-  box.append(message, actions, feedback, bulk);
+  dock.replaceChildren(label, message, actions, upstream, feedback);
   let busy = false, staged = false;
 
   function sync() {
     message.disabled = busy || !staged;
     commit.disabled = message.disabled || !message.value.trim();
     push.disabled = pr.disabled = busy;
-    for (const control of list.querySelectorAll<HTMLButtonElement>(".wb-git-index")) control.disabled = busy;
+    for (const area of [list, bulk]) {
+      for (const control of area.querySelectorAll<HTMLButtonElement>(".wb-git-index")) control.disabled = busy;
+    }
   }
   message.oninput = () => { commit.disabled = message.disabled || !message.value.trim(); };
   message.onkeydown = event => {
@@ -85,25 +111,33 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
   };
 
   function indexButton(files: GitStatusEntry[], unstage: boolean, all = false) {
-    const label = unstage ? "Unstage" : "Stage";
-    const control = button(label + (all ? " all" : ""), () => {
+    const verb = unstage ? "Unstage" : "Stage";
+    const control = button(verb + (all ? " all" : ""), () => {
       const paths = files.flatMap(file => file.origPath && (unstage ? file.index : file.worktree) === "R"
         ? [file.origPath, file.path] : [file.path]);
       void write(unstage ? "unstage" : "stage", { paths: [...new Set(paths)] });
     }, "wb-action wb-git-index");
     control.disabled = busy;
-    if (!all) control.ariaLabel = label + " " + files[0].path;
+    if (!all) control.ariaLabel = verb + " " + files[0].path;
     return control;
   }
 
-  function status(files: GitStatusEntry[] | null) {
-    box.hidden = !files;
+  function status(files: GitStatusEntry[] | null, branch?: GitBranch | null) {
+    dock.hidden = !files;
     bulk.replaceChildren();
     const added = files?.filter(file => file.staged) ?? [];
     const changes = files?.filter(file => file.unstaged || file.untracked) ?? [];
     staged = added.length > 0;
     if (changes.length) bulk.append(indexButton(changes, false, true));
     if (staged) bulk.append(indexButton(added, true, true));
+    bulk.hidden = !bulk.childElementCount;
+    commitCount.textContent = staged ? String(added.length) : "";
+    commitCount.hidden = !staged;
+    if (branch !== undefined) {
+      upstream.textContent = branch ? upstreamText(branch) : "";
+      pushMeta.textContent = [branch?.ahead ? "↑" + branch.ahead : "", branch?.behind ? "↓" + branch.behind : ""].filter(Boolean).join(" ");
+      pushMeta.hidden = !pushMeta.textContent;
+    }
     sync();
   }
   status(null);
@@ -117,7 +151,10 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
     for (const entry of data.commits) commits.append(el("li", entry.sha + " " + entry.subject));
     if (data.ahead) fields.push(el("p", `${data.ahead} ahead · Showing ${data.commits.length} commits`), commits);
     else if (!data.setsUpstream) fields.push(el("p", "Nothing to push."));
-    modal("Push changes?", "Push", () => { void write("push", { confirm: true, sha: data.sha }); }, fields);
+    // The server refuses the push when the commit or its destination no longer match this preview.
+    modal("Push changes?", "Push", () => {
+      void write("push", { confirm: true, sha: data.sha, remote: data.remote, remoteBranch: data.remoteBranch });
+    }, fields);
   }
 
   function previewRequest(data: PullRequestPreview) {
@@ -190,11 +227,8 @@ export function gitControls({ $, el, button, request, modal, field, projectId, c
       if (input.paths?.length! > 500) refresh();
     } finally {
       busy = false;
-      if (current()) {
-        sync();
-        if (feedback.textContent) list.scrollTop = 0;
-      }
+      if (current()) sync();
     }
   }
-  return { box, status, indexButton };
+  return { status, indexButton };
 }

@@ -58,13 +58,15 @@ small, .muted { color: var(--muted); }
   --navigator: var(--sidebar-width, var(--sidebar-w));
   height: 100dvh;
   display: grid;
-  grid-template: var(--rail) minmax(0, 1fr) / var(--navigator) minmax(0, 1fr) auto;
+  grid-template: var(--rail) minmax(0, 1fr) / var(--navigator) minmax(0, 1fr) auto auto;
   overflow: clip;
 }
 .shell[data-sidebar="rail"] { --navigator: var(--rail); }
 .shell[data-sidebar="hidden"] .sidebar:not(.open) { display: none; }
 .shell[data-sidebar="hidden"], .shell[data-sidebar="drawer"] { --navigator: 0px; }
 .shell > main { grid-area: 2 / 2; }
+#workbench { grid-area: 2 / 3; }
+#tool-rail { grid-area: 2 / 4; }
 #sidebar-splitter {
   position: absolute;
   inset: 0 0 0 auto;
@@ -136,7 +138,7 @@ small, .muted { color: var(--muted); }
 .session-group > summary:hover { color: var(--text); }
 .session-row[data-status="error"] .session::before { content: "!"; color: var(--danger); }
 .session-row[data-status="done"] .session::before { content: "✓"; color: var(--muted); }
-.rail-label { display: block; padding: 0 7px 7px; color: var(--muted); font-size: 12px; font-weight: 550; }
+.sidebar .rail-label { display: block; padding: 0 7px 7px; color: var(--muted); font-size: 12px; font-weight: 550; }
 .project-nav { margin-top: 6px; }
 .project-nav small { margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums; }
 .project-card {

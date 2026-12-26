@@ -27,6 +27,7 @@ export { migrateSkillActivation, readSkillActivation } from "../skills/activatio
 export { discoverCodexSkills } from "../skills/codex.js";
 export { ARTIFACT_LIMITS, ArtifactStore } from "./artifacts.js";
 export { browserProxy } from "./browser-network.js";
+export { acceptsLayout, parseLayoutToken, reprojectBounds } from "./browser-layout.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
 export { performFileAction } from "./file-actions.js";
 export { updateGlobalHooks } from "./hooks-api.js";

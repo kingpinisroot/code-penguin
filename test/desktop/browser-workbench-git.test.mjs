@@ -1377,10 +1377,12 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
   assert.deepEqual(await evaluate("sections()"), ["Subagents", "Sources"]);
   assert.ok(await evaluate(`(() => {
     const workbench=q("#workbench").getBoundingClientRect(), rect=q("#activity-panel").getBoundingClientRect();
+    const rail=q("#tool-rail"), railBox=rail.getBoundingClientRect();
     const top=q(".wb-top").getBoundingClientRect();
     return !q("#workbench").hidden && q("#tab-details").ariaSelected === "true" && q("#workbench-scrim").hidden &&
       q("main").offsetWidth < chatWidth &&
-      Math.abs(workbench.right-innerWidth)<2 && rect.left>=workbench.left && rect.right<=workbench.right+1 &&
+      !rail.hidden && Math.abs(railBox.width-64)<1 && Math.abs(railBox.right-innerWidth)<2 &&
+      Math.abs(workbench.right-railBox.left)<2 && rect.left>=workbench.left && rect.right<=workbench.right+1 &&
       rect.top>=top.bottom-1 && rect.bottom<=innerHeight+1 && rect.height>innerHeight*0.5;
   })()`), "Details docks inside the workbench column");
   await evaluate('q("#messages").click()');
@@ -2187,7 +2189,7 @@ test("Git panel stages, unstages and commits with the keyboard", threadBrowser, 
   const page = await gitPanelPage(t);
   const { evaluate, until, git } = page;
   assert.ok(await evaluate('q(".wb-git textarea").disabled'));
-  await evaluate('q(".wb-git-actions .wb-git-index").click()');
+  await evaluate('q(".wb-git-bulk .wb-git-index").click()');
   await until('q(".wb-git textarea:enabled")');
   assert.equal(git("diff", "--cached", "--name-only"), "README.md");
   await until('q(".wb-git-file .wb-git-index:enabled") && (q(".wb-git-file .wb-git-index").click(), true)');

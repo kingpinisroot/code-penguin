@@ -30,8 +30,13 @@ interface TerminalsDeps extends Pick<RendererDeps, "$" | "el" | "button" | "requ
   context(): { projectId?: string; session?: string | null };
 }
 
+export interface TerminalShowOptions {
+  /** False to restore the panel without taking the focus from where the user is typing. Default true. */
+  focus?: boolean;
+}
+
 export interface Terminals {
-  show(): Promise<void>;
+  show(options?: TerminalShowOptions): Promise<void>;
   reset(): void;
 }
 
@@ -86,6 +91,8 @@ export function mountTerminals({ $, el, button, request, notice, context }: Term
   // Keep the two most recent streams live and replay older tabs on demand.
   const live = new Set<TerminalItem>();
   let selected: TerminalItem | undefined, loaded = false, generation = 0;
+  // Whether a caller of show() wants the focus once the running load is done.
+  let focusLoaded = false;
   function search(back: boolean) {
     if (!selected) return;
     fit();
@@ -123,7 +130,7 @@ export function mountTerminals({ $, el, button, request, notice, context }: Term
   new MutationObserver(() => {
     for (const { term } of items.values()) term.options.theme = theme(panel);
   }).observe(document.documentElement, { attributes: true });
-  function select(item: TerminalItem | undefined) {
+  function select(item: TerminalItem | undefined, focus = true) {
     selected = item;
     status.hidden = !!item;
     status.textContent = empty;
@@ -149,7 +156,7 @@ export function mountTerminals({ $, el, button, request, notice, context }: Term
     }
     item.tab.scrollIntoView({ block: "nearest", inline: "nearest" });
     fit();
-    requestAnimationFrame(() => { if (item === selected && item.host.clientWidth) item.term.focus(); });
+    if (focus) requestAnimationFrame(() => { if (item === selected && item.host.clientWidth) item.term.focus(); });
   }
 
   async function stream(item: TerminalItem) {
@@ -187,7 +194,7 @@ export function mountTerminals({ $, el, button, request, notice, context }: Term
     }
   }
 
-  function attach(info: TerminalInfo) {
+  function attach(info: TerminalInfo, focus: boolean) {
     const host = el("div", undefined, "terminal-host");
     const term = new Terminal({ theme: theme(panel), linkHandler: { activate: openLink }, scrollback: 3000, fontSize: 13,
       fontFamily: getComputedStyle(panel).getPropertyValue("--font-mono"), cursorBlink: true });
@@ -263,7 +270,7 @@ export function mountTerminals({ $, el, button, request, notice, context }: Term
       return false;
     });
     items.set(info.id, item);
-    select(item);
+    select(item, focus);
   }
 
   function failure(error: ApiError) {
@@ -271,28 +278,33 @@ export function mountTerminals({ $, el, button, request, notice, context }: Term
     if (selected) notice(message);
     else status.textContent = message;
   }
-  async function create() {
+  async function create(wantsFocus = () => true) {
     const current = generation;
     add.disabled = true;
     try {
       const { terminal } = await request<{ terminal: TerminalInfo }>("/api/terminals", "POST", { ...context(), cols: 80, rows: 24 });
-      if (current === generation) attach(terminal);
+      if (current === generation) attach(terminal, wantsFocus());
     } catch (error) { if (current === generation) failure(error as ApiError); }
     finally { if (current === generation) add.disabled = false; }
   }
   return {
-    async show() {
-      if (loaded) return select(selected);
+    async show({ focus = true } = {}) {
+      if (loaded) return select(selected, focus);
       const { projectId } = context();
-      if (!projectId || add.disabled) return;
+      if (!projectId) return;
+      if (add.disabled) {
+        focusLoaded ||= focus;
+        return;
+      }
       const current = generation;
       add.disabled = true;
+      focusLoaded = focus;
       try {
         const { terminals } = await request<{ terminals: TerminalInfo[] }>("/api/terminals?projectId=" + encodeURIComponent(projectId));
         if (current !== generation) return;
         loaded = true;
-        for (const info of terminals) attach(info);
-        if (!terminals.length) await create();
+        for (const info of terminals) attach(info, focusLoaded);
+        if (!terminals.length) await create(() => focusLoaded);
       } catch (error) { if (current === generation) failure(error as ApiError); }
       finally { if (current === generation) add.disabled = false; }
     },

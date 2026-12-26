@@ -8,6 +8,7 @@ import type { FileAction, ProjectRecord, RendererDeps } from "./renderer-types.j
 import type { AIReview, mountAIReview } from "./workbench-ai-review.js";
 import type { BrowserPanel, mountBrowser } from "./workbench-browser-ui.js";
 import type { mountDocuments } from "./workbench-documents.js";
+import type { PersistedWorkbenchLayout, WorkbenchLayout } from "./workbench-layout.js";
 import type { ReviewViews } from "./workbench-review.js";
 import type { mountSidechat } from "./workbench-sidechat.js";
 import type { WatchEvent } from "./workbench-watch.js";
@@ -64,7 +65,10 @@ export interface Workbench {
   readonly route: WorkbenchRoute;
   /** An unknown or missing name closes the workbench. Routes also pass their `details` flag, which is ignored. */
   restore(name: string | undefined, path?: string, details?: boolean): void;
-  setProject(next: WorkbenchProject | undefined): void;
+  /** `layout` is the one the server keeps for the project, if any. */
+  setProject(next: WorkbenchProject | undefined, layout?: unknown): void;
+  /** Slots and sizes to keep with the project's view. Undefined while another project is mounted. */
+  layoutFor(projectId: string): PersistedWorkbenchLayout | undefined;
   activity: ActivityPanel;
   syncChat(id: string | undefined, locked: boolean, conversation: PanelActivity, path: string | undefined): void;
   docs: Documents;
@@ -84,8 +88,10 @@ export interface WorkbenchState {
   readonly overlay: MediaQueryList;
   /** Set by the stage. */
   project: WorkbenchProject | undefined;
-  /** Name of the current tab. Set by the tabs. */
+  /** Name of the current tab: the focused leaf of the layout. Set by the tabs and the stage. */
   active: string;
+  /** What the two slots show, and the sizes the user chose. Set by the stage. */
+  layout: WorkbenchLayout;
   /** Set by the tabs. The stage clears it when the project changes. */
   destination: DestinationName | undefined;
   /** The browser fills the window. Set by the stage. */
@@ -140,6 +146,8 @@ export interface Explorer {
   refresh(event?: LiveEvent): void;
   release(): void;
   close(force?: boolean): void;
+  /** Places the review findings in the diff on screen again. */
+  annotate(): void;
   readonly path: string | undefined;
   readonly kind: ExplorerView["kind"] | undefined;
   invalidate(): void;

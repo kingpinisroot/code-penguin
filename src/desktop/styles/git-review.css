@@ -1,0 +1,194 @@
+@layer components {
+/* The Git list fills the panel until a file is opened. Either pane can be hidden. */
+#panel-diffs { --git-side-width: 294px; overflow: auto; }
+@media (width < 1280px) {
+  #panel-diffs { --git-side-width: 228px; }
+}
+.git-side {
+  container: git-side / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--sidebar);
+}
+#panel-diffs[data-viewing="false"] .git-side { flex: 1; }
+#panel-diffs[data-viewing="true"] .git-side { flex: 0 0 46%; min-height: 220px; }
+/* On short sheets scroll the stacked panes together before the patch shrinks away. */
+.wb-viewer.git-main { container: git-main / inline-size; min-height: 260px; }
+.wb-viewer[data-view="diff"] { background: var(--well); }
+.wb-viewer:is([data-view="log"], [data-view="blame"], [data-view="changes"], [data-view="turn"]) .wb-meta span {
+  margin-inline: auto;
+}
+@media (width > 700px) {
+  @container (min-width: 620px) {
+    #workbench #panel-diffs[data-viewing="true"] { flex-direction: row; }
+    #panel-diffs[data-viewing="true"] .git-side {
+      flex: none;
+      width: var(--git-side-width);
+      min-height: 0;
+      border-right: 1px solid var(--border);
+    }
+    .wb-viewer.git-main { border-top: 0; min-height: 0; }
+    #diffs-expand[aria-expanded="true"] svg { transform: rotate(-90deg); }
+    #diffs-expand[aria-expanded="false"] svg { transform: rotate(90deg); }
+  }
+}
+
+.git-head { flex-wrap: wrap; gap: 4px; padding: 8px 12px; }
+.git-head .wb-heading { flex-basis: 96px; margin: 0; }
+@container git-side (width < 320px) {
+  .git-head .wb-heading { flex-basis: 100%; }
+}
+.git-head #diffs-refresh { margin-left: auto; }
+.wb-git-bulk, .wb-git-file { display: flex; align-items: center; gap: 4px; }
+.wb-git-bulk:not(:empty) { flex: none; flex-wrap: wrap; padding: 0 12px 6px; }
+.git-side .wb-list { min-height: 64px; }
+.wb-git-file .wb-row { flex: 1; min-width: 0; min-height: var(--row); }
+.git-side .wb-git-index { background: none; border: 0; color: var(--text-muted); }
+.git-dock {
+  flex: 0 1 auto;
+  min-height: 56px;
+  margin-top: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  max-height: 60%;
+  overflow: auto;
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.git-dock-label { font: var(--type-small); color: var(--text); }
+.git-dock textarea {
+  display: block;
+  width: 100%;
+  height: 66px;
+  min-height: 40px;
+  resize: vertical;
+  background: var(--surface);
+  font: var(--type-body);
+}
+.wb-git-actions { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.wb-git-actions button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  font: var(--type-small);
+  background: var(--surface);
+}
+.wb-git-actions .primary { background: var(--accent); color: var(--accent-ink); }
+.wb-git-actions button:not(.primary):hover:enabled { color: var(--accent); background: var(--accent-surface); }
+.wb-git-actions .primary:hover:enabled { color: var(--accent-ink); background: var(--accent-hover); }
+.git-count, .git-meta { margin-left: auto; font-variant-numeric: tabular-nums; }
+.git-meta { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-muted); }
+.git-upstream, .wb-git-feedback { font-size: 12px; overflow-wrap: anywhere; color: var(--text-muted); }
+.git-upstream:empty, .wb-git-feedback:empty { display: none; }
+.wb-git-error { color: var(--danger); }
+.wb-git-commits, .wb-git-feedback pre { max-height: 25vh; overflow: auto; overflow-wrap: anywhere; }
+.wb-git-feedback pre { white-space: pre-wrap; user-select: text; }
+
+/* Preserve the patch viewport even when the file has many actions. */
+.git-main .wb-head, .git-findings-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 6px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.git-main .wb-head { flex-wrap: wrap; }
+.git-main .wb-actions:not(:empty) {
+  order: 1;
+  flex: 0 0 100%;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 0;
+  border: 0;
+}
+.git-main .wb-meta { flex-wrap: wrap; overflow-wrap: anywhere; }
+.git-findings-bar {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  color: var(--accent);
+  background: var(--accent-surface);
+  font: var(--type-small);
+}
+.git-findings-bar button { min-height: 28px; padding: 3px 8px; }
+
+/* Generated line numbers stay out of the selected and copied patch text. */
+.wb-patch > span { display: block; min-width: 100%; width: max-content; padding: 0 12px; }
+pre.wb-patch span[data-ln]::before {
+  content: attr(data-ln);
+  display: inline-block;
+  min-width: 5ch;
+  margin-right: 12px;
+  color: var(--text-muted);
+  text-align: right;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.wb-patch :is(.wb-plus, .wb-minus) { box-shadow: inset 2px 0 currentColor; }
+.wb-patch .wb-plus { background: var(--diff-add-bg); color: var(--diff-add-text); }
+.wb-patch .wb-minus { background: var(--diff-del-bg); color: var(--diff-del-text); }
+/* The warning color stands apart from added and removed lines in every theme. */
+.wb-patch .wb-target { background: color-mix(in srgb, var(--warn) 22%, var(--canvas)); color: var(--text); box-shadow: inset 3px 0 var(--warn); }
+.wb-hunk { color: var(--text-muted); background: var(--raised); }
+
+.ai-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 8px 12px;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--accent-surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  white-space: normal;
+  font-family: var(--font-sans);
+  color: var(--text);
+}
+.ai-banner > .icon-svg { margin-top: 2px; color: var(--info); }
+.ai-banner[data-severity="high"] > .icon-svg { color: var(--danger); }
+.ai-banner[data-severity="medium"] > .icon-svg { color: var(--warning); }
+.ai-banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ai-banner-title { display: block; font: var(--type-subheading); }
+.ai-banner-body { margin-top: 4px; font: var(--type-body); color: var(--text-muted); }
+.ai-banner .ai-banner-fix {
+  flex: none;
+  white-space: nowrap;
+  font: var(--type-small);
+  color: var(--accent-ink);
+  background: var(--accent);
+}
+.ai-banner .ai-banner-fix:hover:enabled { background: var(--accent-hover); }
+@container git-main (width < 400px) {
+  .ai-banner { flex-wrap: wrap; }
+  .ai-banner-text { flex-basis: calc(100% - var(--icon-small) - 12px); }
+  .ai-banner-fix { margin-left: calc(var(--icon-small) + 12px); }
+}
+
+.wb-detail { border-bottom: 1px solid var(--stroke); color: var(--text); }
+.wb-detail > summary { padding: 10px 12px; overflow-wrap: anywhere; font-size: 13px; font-weight: 530; }
+.wb-detail > summary:hover { background: var(--raised); }
+.wb-detail > summary small { display: block; color: var(--muted); margin: 4px 0 0 16px; }
+.wb-detail label { float: right; font-size: 11px; color: var(--muted); cursor: pointer; }
+.wb-detail input { width: auto; accent-color: var(--accent); vertical-align: middle; }
+.wb-detail:has(input:checked) > summary { color: var(--muted); }
+.wb-detail > pre:not(.wb-patch) { padding: 12px; }
+.wb-detail > .wb-action { margin: 8px 12px; }
+.wb-detail .wb-patch { max-height: 48dvh; white-space: pre; margin: 0; padding-inline: 0; }
+.wb-blame { overflow: visible; white-space: pre; width: max-content; min-width: 100%; }
+.wb-blame div { display: flex; line-height: 1.9; }
+.wb-blame div:hover { background: var(--raised); }
+.wb-blame span { width: 16ch; padding-left: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--accent); background: var(--surface); }
+.wb-blame small { width: 7ch; text-align: right; color: var(--muted); padding-right: 1ch; font: inherit; }
+.wb-blame code { padding: 0 8px; border-left: 1px solid var(--stroke); }
+}

@@ -36,7 +36,7 @@ export function mountAppBoot(deps: BootDeps) {
   function renderBoot() {
     const data = state.boot!;
     const project = activeProject();
-    deps.workbench.setProject(project);
+    deps.workbench.setProject(project, project && data.viewState?.projectId === project.id ? data.viewState.layout : undefined);
     deps.sidebar.rememberSearch(false);
     deps.navigation.updateRoute();
     $("workspace-name").textContent = project?.name ?? "Choose a project";

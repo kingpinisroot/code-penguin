@@ -18,7 +18,8 @@ import type { BrowserHost, LiveEvent, StageActions, TabViews, WorkbenchDeps, Wor
 
 export type WorkbenchPanels = ReturnType<typeof mountWorkbenchPanels>;
 
-export function mountWorkbenchPanels(deps: WorkbenchDeps, state: WorkbenchState, { names, lastTab }: WorkbenchTabs, actions: StageActions) {
+export function mountWorkbenchPanels(deps: WorkbenchDeps, state: WorkbenchState, { names, lastTab }: WorkbenchTabs, actions: StageActions,
+  changesCounted: (count: number) => void) {
   const {
     $, el, button, icon, request, notice, markdown, transientMenus, chat, documents, browserHost, syncProject, repositoryChanged,
     formatDuration, serverNow, stopHelper,
@@ -64,20 +65,21 @@ export function mountWorkbenchPanels(deps: WorkbenchDeps, state: WorkbenchState,
   // ---- Reviews, chat and files ------------------------------------------------
   const review = reviewViews({ el, button, patch, loadInto, openFile });
   const ai = mountAIReview({ $, el, button, request, chat, projectId: () => state.project?.id,
-    visible: () => !panel.hidden && state.active === "review", close: () => setOpen(false),
+    visible: () => !panel.hidden && state.layout.upper === "review", close: () => setOpen(false),
+    reviewsChanged: () => views.diffs.annotate(),
     openFinding(finding) {
       reveal("diffs");
       views.diffs.navigate({ kind: "diff", path: finding.path, staged: finding.diff === "staged", finding });
       $("diffs-expand").focus({ preventScroll: true });
     } });
-  const activity = mountActivityPanel({ $, el, button, icon, request, repositoryChanged, formatDuration, markdown, reveal, closeDetails, serverNow, stopHelper,
+  const activity = mountActivityPanel({ $, el, button, icon, request, repositoryChanged, changesCounted, formatDuration, markdown, reveal, closeDetails, serverNow, stopHelper,
     toolActivity: chat.toolActivity, reasoningBlock: chat.reasoningBlock, helperLogo: chat.helperLogo,
     notice, modal: documents.modal, patch, canRestore: chat.canRestore,
     restored(session) {
       chat.restored(session);
       void activity.git(state.project);
       for (const name of ["files", "diffs"] as const) {
-        if (state.active === name && !panel.hidden) views[name].refresh();
+        if (state.layout.upper === name && !panel.hidden) views[name].refresh();
         else views[name].invalidate();
       }
     },
@@ -90,7 +92,7 @@ export function mountWorkbenchPanels(deps: WorkbenchDeps, state: WorkbenchState,
   const sidechat = mountSidechat({ $, el, button, request, markdown, chat, presence: activity.sidechat });
   const docs = mountDocuments({ $, el, button, icon, request, markdown, notice, reveal, ...documents });
   const fileActions = workspaceFileActions({ notice, context: () => ({ projectId: state.project!.id, ...(chatId ? { session: chatId } : {}) }) });
-  const views: TabViews = { ...mountExplorers(deps, state, viewers, { activity, review, fileActions, lastTab }, actions), review: ai };
+  const views: TabViews = { ...mountExplorers(deps, state, viewers, { activity, ai, review, fileActions, lastTab }, actions), review: ai };
   const terminals = mountTerminals({ $, el, button, request, notice, context: () => ({ projectId: state.project?.id, session: chatId }) });
   const closeQuickOpen = quickOpen({ $, el, request, choose: openFile, currentProject: () => state.project });
 
@@ -108,7 +110,7 @@ export function mountWorkbenchPanels(deps: WorkbenchDeps, state: WorkbenchState,
           void activity.git(state.project);
           if (!event) docs.refresh();
           for (const [name, view] of Object.entries(views)) {
-            if (!panel.hidden && state.active === name) view.refresh(event);
+            if (!panel.hidden && state.layout.upper === name) view.refresh(event);
             else view.invalidate();
           }
         },
@@ -125,7 +127,8 @@ export function mountWorkbenchPanels(deps: WorkbenchDeps, state: WorkbenchState,
       if (folderChanged) {
         review.reset();
         for (const view of Object.values(views)) view.reset();
-        if (!panel.hidden && (state.active !== "review" || chatId === previousId)) views[state.active]?.load();
+        const { upper } = state.layout;
+        if (!panel.hidden && upper && (upper !== "review" || chatId === previousId)) views[upper]?.load();
       }
       watch();
     }

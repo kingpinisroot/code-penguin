@@ -1,10 +1,10 @@
 // The preload of the main window. build.js bundles it to dist/electron/preload.cjs,
 // one CommonJS file: a sandboxed preload cannot load other files or ES modules.
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
-import type { BrowserPoolState } from "../browser/pool.js";
+import type { BrowserLayoutToken } from "../desktop/browser-layout.js";
 import type { BrowserBounds } from "../desktop/browser-policy.js";
 import type {
-  BrowserNavigationContext, ContextMenuOptions, FocusRunTarget, PenguinDesktopBridge, Untrusted, UntrustedMenuAction,
+  BrowserNavigationContext, BrowserViewState, ContextMenuOptions, FocusRunTarget, PenguinDesktopBridge, Untrusted, UntrustedMenuAction,
   WorkspaceFileRequest,
 } from "../desktop/ipc-types.js";
 
@@ -14,6 +14,12 @@ import type {
 // a DOMRect reaches this isolated world without its fields.
 const plainBounds = (bounds: Untrusted<BrowserBounds>) => bounds === undefined ? undefined
   : { x: bounds?.x, y: bounds?.y, width: bounds?.width, height: bounds?.height };
+// Its own argument, so bounds keep exactly four fields. The main process validates the values.
+const plainToken = (token: Untrusted<BrowserLayoutToken>) => {
+  if (token === undefined || token === null) return undefined;
+  const viewport = token.viewport as Untrusted<BrowserLayoutToken["viewport"]>;
+  return { epoch: token.epoch, seq: token.seq, viewport: { width: viewport?.width, height: viewport?.height } };
+};
 const plainId = (id: unknown) => typeof id === "string" && id.length > 0 && id.length <= 128 ? id : null;
 const navigationContext = (context: Untrusted<BrowserNavigationContext>) => context === null || typeof context !== "object" ? undefined : {
   projectId: plainId(context.projectId), sessionId: plainId(context.sessionId),
@@ -88,9 +94,10 @@ const bridge: PenguinDesktopBridge = {
   // Workbench browser (src/desktop/WORKBENCH_CONTRACT.md). Bounds are CSS
   // pixels relative to the renderer viewport, as getBoundingClientRect() reports.
   browser: {
-    show: (bounds) => ipcRenderer.invoke("workbench-browser:show", plainBounds(bounds)),
-    hide: () => ipcRenderer.invoke("workbench-browser:hide"),
-    setBounds: (bounds) => ipcRenderer.invoke("workbench-browser:set-bounds", plainBounds(bounds)),
+    // The layout token orders these three calls (src/desktop/browser-layout.ts).
+    show: (bounds, token) => ipcRenderer.invoke("workbench-browser:show", plainBounds(bounds), plainToken(token)),
+    hide: (token) => ipcRenderer.invoke("workbench-browser:hide", plainToken(token)),
+    setBounds: (bounds, token) => ipcRenderer.invoke("workbench-browser:set-bounds", plainBounds(bounds), plainToken(token)),
     navigate: (url, context) => ipcRenderer.invoke("workbench-browser:navigate",
       typeof url === "string" ? url : "", navigationContext(context)),
     back: () => ipcRenderer.invoke("workbench-browser:back"),
@@ -100,7 +107,7 @@ const bridge: PenguinDesktopBridge = {
     select: (slotId) => ipcRenderer.invoke("workbench-browser:select", typeof slotId === "string" ? slotId : ""),
     closeSlot: (slotId) => ipcRenderer.invoke("workbench-browser:close-slot", typeof slotId === "string" ? slotId : ""),
     onState: (callback) => {
-      const listener = (_event: IpcRendererEvent, state: BrowserPoolState) => callback(state);
+      const listener = (_event: IpcRendererEvent, state: BrowserViewState) => callback(state);
       ipcRenderer.on("workbench-browser:state", listener);
       return () => ipcRenderer.removeListener("workbench-browser:state", listener);
     },

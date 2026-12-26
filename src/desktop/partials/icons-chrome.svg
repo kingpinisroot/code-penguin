@@ -9,4 +9,7 @@
         <path vector-effect="non-scaling-stroke" d="M0 27c16-3 24-12 42-14s30 6 48 2 20-12 34-15"/>
       </g>
     </symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24">
+      <path stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 4 4 8l8 4 8-4-8-4M4 12l8 4 8-4M4 16l8 4 8-4"/>
+    </symbol>
   </svg>

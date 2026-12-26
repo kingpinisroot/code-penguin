@@ -3,9 +3,12 @@
 // filtering proxy, and the browser IPC channels.
 import { dialog, ipcMain, session, WebContentsView, type BrowserWindow } from "electron";
 import type { BrowserPage, BrowserPageError } from "../browser/agent.js";
+import type { BrowserLayoutToken, BrowserViewport } from "../desktop/browser-layout.js";
 import type { BrowserBounds } from "../desktop/browser-policy.js";
+import type { BrowserViewState } from "../desktop/ipc-types.js";
 import {
-  BROWSER_PARTITION, BrowserPool, browserNavigationContext, browserProxy, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl,
+  acceptsLayout, BROWSER_PARTITION, BrowserPool, browserNavigationContext, browserProxy, isAllowedBrowserRequest, isAllowedBrowserUrl,
+  normalizeBrowserBounds, normalizeBrowserUrl, parseLayoutToken, reprojectBounds,
   type BrowserPoolState, type BrowserSlotAdapter, type BrowserSlotContext,
 } from "../desktop/server.js";
 import type { SenderCheck } from "./ipc.js";
@@ -65,7 +68,28 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
     }, () => done({ cancel: true }));
   });
 
-  let requested: BrowserBounds | undefined; // last validated bounds, CSS px relative to the renderer viewport
+  // The last validated bounds, CSS px relative to the renderer viewport, and the viewport they belong to.
+  let requested: { bounds: BrowserBounds; viewport: BrowserViewport } | undefined;
+  // The newest layout call of the current renderer. An older show or set-bounds must not undo it.
+  let accepted: BrowserLayoutToken | undefined;
+  // The renderer's viewport as the running call measured it; absent without a token.
+  let measuredIn: BrowserViewport | undefined;
+  /** The window content area in the renderer's CSS px. */
+  const contentViewport = (): BrowserViewport => {
+    const zoom = window.webContents.getZoomFactor() || 1;
+    const [width, height] = window.getContentSize();
+    return { width: width / zoom, height: height / zoom };
+  };
+  /**
+   * The requested bounds for the window's present size. The window resizes before the renderer lays
+   * out again; until then the view keeps its right and bottom insets, so it never covers the lower slot.
+   */
+  const currentBounds = ({ bounds, viewport }: NonNullable<typeof requested>): BrowserBounds => {
+    const now = contentViewport();
+    // Zoomed sizes are fractional here and whole numbers in the renderer.
+    const same = Math.abs(now.width - viewport.width) <= 1 && Math.abs(now.height - viewport.height) <= 1;
+    return same ? bounds : reprojectBounds(bounds, viewport, now);
+  };
   const allowed = (url: string) => isAllowedBrowserUrl(url, blockedOrigins());
 
   /** One slot's view, created lazily, with the same isolation for every slot. */
@@ -94,7 +118,7 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
       if (!view || window.isDestroyed()) return;
       if (!requested || !isActive() || !isVisible()) { view.setBounds(AGENT_DEFAULT_BOUNDS); return; }
       const [width, height] = window.getContentSize();
-      view.setBounds(normalizeBrowserBounds(requested, window.webContents.getZoomFactor(), { width, height }));
+      view.setBounds(normalizeBrowserBounds(currentBounds(requested), window.webContents.getZoomFactor(), { width, height }));
     };
     const blocked = (url: string) => {
       lastError = { kind: "blocked", code: null, description: "Address blocked. To allow a local development server, enter its URL in the Browser address bar.", url: String(url).slice(0, 2048) };
@@ -275,8 +299,9 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
     };
   };
 
+  const withToken = (state: BrowserPoolState): BrowserViewState => accepted ? { ...state, layoutToken: accepted } : state;
   const emit = () => {
-    if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(`${BROWSER_CHANNEL}:state`, pool.getState());
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(`${BROWSER_CHANNEL}:state`, withToken(pool.getState()));
   };
   const pool: BrowserPool = new BrowserPool({
     createSlot,
@@ -286,7 +311,11 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
       // so zoom and window size are re-applied on every layout.
       normalizeBrowserBounds(bounds, 1, { width: Number.MAX_SAFE_INTEGER, height: Number.MAX_SAFE_INTEGER });
       const { x, y, width, height } = bounds as BrowserBounds;
-      requested = { x, y, width, height };
+      // The token tells the size the renderer measured in, which a resize may already have replaced.
+      // Docked developer tools make that viewport smaller than the content area for good, so then
+      // only later changes of the content area count.
+      const viewport = measuredIn && !window.webContents.isDevToolsOpened() ? measuredIn : contentViewport();
+      requested = { bounds: { x, y, width, height }, viewport };
     },
     hasBounds: () => Boolean(requested),
   });
@@ -294,10 +323,21 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
     if (typeof value !== "string" || value.length === 0 || value.length > 128) throw new Error("Choose a browser session.");
     return value;
   };
+  /** Takes note of a layout call, or returns false when a newer one already ran. */
+  const accept = (token: BrowserLayoutToken | undefined) => {
+    if (!acceptsLayout(accepted, token)) return false;
+    accepted = token ?? accepted;
+    measuredIn = token?.viewport;
+    return true;
+  };
   const handlers: Record<string, (first?: unknown, second?: unknown) => BrowserPoolState | Promise<BrowserPoolState> | void> = {
-    show: (bounds) => pool.show(bounds),
-    hide: () => pool.hide(),
-    "set-bounds"(bounds) { pool.setBounds(bounds); },
+    show: (bounds, token) => accept(parseLayoutToken(token)) ? pool.show(bounds) : pool.getState(),
+    hide(token) {
+      // A view that stays up covers the app, so hiding depends on neither the order nor a valid token.
+      try { accept(parseLayoutToken(token)); } catch { /* Hidden below. */ }
+      return pool.hide();
+    },
+    "set-bounds"(bounds, token) { if (accept(parseLayoutToken(token))) pool.setBounds(bounds); },
     navigate(input, context) {
       const from = browserNavigationContext(context);
       if (typeof input !== "string") throw new Error("Enter a web address.");
@@ -312,9 +352,10 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
   };
   const channels = Object.keys(handlers).map((name) => `${BROWSER_CHANNEL}:${name}`);
   for (const [name, handler] of Object.entries(handlers)) {
-    ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, first: unknown, second: unknown) => {
+    ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, async (event, first: unknown, second: unknown) => {
       if (!isTrusted(event)) throw new Error("Untrusted sender.");
-      return handler(first, second);
+      const state = await handler(first, second);
+      return state && withToken(state);
     });
   }
   const layout = () => pool.layout();
@@ -324,8 +365,11 @@ export async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins
   window.on("enter-full-screen", layout);
   window.on("leave-full-screen", layout);
   // A renderer reload or workspace switch removes the container the view was
-  // aligned to; hide it until the new renderer shows it again.
-  const hide = () => pool.hide();
+  // aligned to; hide it until the new renderer shows it again. That one counts its layout calls anew.
+  const hide = () => {
+    accepted = undefined;
+    pool.hide();
+  };
   window.webContents.on("did-start-navigation", (event) => { if (event.isMainFrame && !event.isSameDocument) hide(); });
   window.webContents.on("render-process-gone", hide);
   window.once("closed", () => {

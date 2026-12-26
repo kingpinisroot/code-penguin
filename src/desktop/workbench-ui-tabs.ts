@@ -1,5 +1,6 @@
 import { destinations, destinationOf } from "./commands.js";
 import type { DestinationName } from "./commands.js";
+import { isUpperLeaf, type UpperLeaf, type WorkbenchLayout, type WorkbenchLeaf } from "./workbench-layout.js";
 import type { StageActions, WorkbenchDeps, WorkbenchState } from "./workbench-ui-types.js";
 
 // The tab strip: the tabs of Git and Tools with their order, pins, history and overflow menu.
@@ -12,8 +13,8 @@ interface SavedPanel {
   recent?: unknown;
 }
 
-/** Version 1 kept one flat list for all tabs. */
-interface SavedTabs extends SavedPanel {
+/** Version 1 kept one flat list for all tabs. Version 2 may carry the slots of the layout beside its panels. */
+interface SavedTabs extends SavedPanel, Partial<Omit<WorkbenchLayout, "widths">> {
   version?: number;
   panels?: Partial<Record<DestinationName, SavedPanel>>;
 }
@@ -52,7 +53,8 @@ export function mountWorkbenchTabs({ $, el, button, icon }: WorkbenchDeps, state
         const belongs = (name: string) => destinationOf(name) === key;
         panels[key] = { active: last[key], pinned: pinned.filter(belongs), recent: recent.filter(belongs) };
       }
-      const record: SavedTabs = { version: 2, active: state.active, panels };
+      const { upper, lower, focus, lowerHeight } = state.layout;
+      const record: SavedTabs = { version: 2, active: state.active, panels, upper, lower, focus, lowerHeight };
       tabPreferences.set(storageKey(), record);
       localStorage.setItem(storageKey(), JSON.stringify(record));
     }
@@ -211,7 +213,7 @@ export function mountWorkbenchTabs({ $, el, button, icon }: WorkbenchDeps, state
     rememberTabs();
     return switched;
   }
-  /** Shows the groups and tabs next to the current tab, and only the panel of that tab. */
+  /** Shows the groups and tabs next to the current tab. The stage shows the panels of both slots. */
   function showTabs() {
     const { active: selected, destination } = state;
     const section = sectionOf(selected);
@@ -225,14 +227,19 @@ export function mountWorkbenchTabs({ $, el, button, icon }: WorkbenchDeps, state
       const current = tab.id === "tab-" + selected;
       tab.ariaSelected = String(current);
       tab.tabIndex = current ? 0 : -1;
-      $(tab.getAttribute("aria-controls")!).hidden = !current;
     }
   }
   const scrollToTab = () => tabList.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   /** The tab a destination opens with. */
   const lastTab = (destination: DestinationName) => last[destination] ?? defaults()[destination];
-  /** Where Back leads from the chat details. */
-  const previousTab = () => recent.find(name => name !== "details" && destinationOf(name) === "Tools") ?? "files";
+  /** Where Back leads from the chat details: another leaf of the upper slot. */
+  const previousTab = () => recent.find(name => name !== "details" && isUpperLeaf(name) && destinationOf(name) === "Tools") ?? "files";
+  /** The upper leaf of a tool that was shown last. A lower tool has only one leaf to reopen. */
+  const recentOf = (leaves: readonly WorkbenchLeaf[]) =>
+    recent.find((name): name is UpperLeaf => isUpperLeaf(name) && leaves.includes(name));
+  /** The project's record as this window last wrote it, which outlives blocked storage. */
+  const saved = (): unknown => tabPreferences.get(storageKey());
 
-  return { names, restoreTabs, closeTabMenu, syncOverflow, selectTab, showTabs, scrollToTab, lastTab, previousTab };
+  return { names, restoreTabs, closeTabMenu, syncOverflow, selectTab, showTabs, scrollToTab, lastTab, previousTab, recentOf,
+    remember: rememberTabs, saved };
 }
