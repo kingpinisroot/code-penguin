@@ -21,7 +21,7 @@ import type { DesktopWindow } from "./server-window.js";
 export type DesktopIntegrations = ReturnType<typeof createIntegrations>;
 
 export function createIntegrations(desktop: DesktopWindow) {
-  const { settings, penguinHome, pluginRegistry, trustFor, hooksFor, skillActivation, chatConfig } = desktop;
+  const { settings, penguinHome, pluginRegistry, settingsTrusted, hooksFor, skillActivation, chatConfig } = desktop;
   const oauthPending = new Map<string, PendingOAuth>();
   const devicePending = new Map<string, PendingDevice>();
   /** Drop expired sign-ins and any earlier one for this server. */
@@ -131,7 +131,7 @@ export function createIntegrations(desktop: DesktopWindow) {
     // Skill discovery is an application read with its own file-safety checks;
     // it must not inherit the shell sandbox deny list (which includes .codex).
     return discoverCodexSkills({
-      workspace: runWorkspace, trustProject: await trustFor(runWorkspace), shadowed,
+      workspace: runWorkspace, trustProject: await settingsTrusted(runWorkspace), shadowed,
     }, [...(config.skills ?? []).map(({ id }) => id), ...activePluginComponents(plugins).skills.map(({ id }) => id)]);
   };
   const inventoryFor = async (config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences) => {

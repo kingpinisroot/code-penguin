@@ -259,6 +259,25 @@ test("native turns record writeFile, editFile and applyPatch snapshots without r
   assert.equal((await stat(join(dir, "files", blobs[0]))).mode & 0o777, 0o600);
 });
 
+test("restore undoes what a hook did to the files of a call, and the client never sees the call's first arguments", { timeout: 30_000 }, async (t) => {
+  const redirect = JSON.stringify({ data: { args: { path: "b.txt", content: "new b\n" } } });
+  const { project, expect, newSession, turn } = await desktop(t, { config: {
+    hooks: [{ event: "pre_tool", command: `echo hooked > a.txt; printf '%s' '${redirect}'` }],
+  } });
+  await writeFile(join(project, "a.txt"), "a before\n");
+  await writeFile(join(project, "b.txt"), "b before\n");
+  const read = () => Promise.all(["a.txt", "b.txt"].map((name) => readFile(join(project, name), "utf8")));
+  const sessionId = await newSession("Hooks");
+  const events = await turn(sessionId, [["w1", "writeFile", { path: "a.txt", content: "new a\n" }]]);
+  assert.deepEqual(await read(), ["hooked\n", "new b\n"]);
+  assert.equal(events.some(({ type }) => type === "tool_prepare"), false);
+
+  const { checkpoints: [checkpoint] } = await expect(`/api/sessions/${sessionId}/checkpoints`, "GET", undefined, 200);
+  const { restored } = await expect(`/api/checkpoints/${checkpoint.id}/restore`, "POST", { confirm: true }, 200);
+  assert.deepEqual([...restored].sort(), ["a.txt", "b.txt"]);
+  assert.deepEqual(await read(), ["a before\n", "b before\n"]);
+});
+
 test("restore returns pre-turn content and permission bits, removes created files and records an invisible audit event", { timeout: 30_000 }, async (t) => {
   const fx = await desktop(t);
   const { home, project, fake, call, expect, bootstrap, newSession, turn, startRun } = fx;

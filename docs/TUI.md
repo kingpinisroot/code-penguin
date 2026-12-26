@@ -2,17 +2,18 @@
 
 The optional penguin tui command starts a Bun/OpenTUI React application. It runs the existing Node.js CLI runtime in a private child process and exchanges versioned NDJSON messages over stdin/stdout pipes. The protocol is local to the parent/child pair; it does not open a port or start an HTTP server. The child owns provider clients, tools, permissions, sessions, hooks, MCP connections and subagents. The Bun process renders events and sends user actions.
 
-The backend accepts explicit workspace, environment and Penguin home values through main(). Backend stdout is reserved for NDJSON, and agent output streams into UI callbacks. The parent closes the pipe on exit, which aborts active runs and denies pending approvals. Desktop and TUI share a per-session lease under $PENGUIN_HOME/runs/. The TUI cancels by backend-issued run ID even after switching sessions. A repeated operation ID returns its recorded state, and an interrupted run is reported rather than replayed.
+The backend accepts explicit workspace, environment and Penguin home values through main(). Backend stdout is reserved for NDJSON, and agent output streams into UI callbacks. The parent closes the pipe on exit, which aborts active runs and denies pending approvals. Desktop, TUI and the terminal commands share a per-session lease under $PENGUIN_HOME/runs/: `penguin run`, `plan` and `resume` hold their session until they end, an interactive prompt until you leave it, and `penguin session delete` holds it while deleting. A session in use elsewhere is refused with a message. The TUI cancels by backend-issued run ID even after switching sessions. A repeated operation ID returns its recorded state, and an interrupted run is reported rather than replayed.
 
 Sessions remain in the existing $PENGUIN_HOME/sessions JSONL store. Cross-process file locks serialize transcript edits, appends, deletes and project registry updates. The first Desktop startup imports existing preferences into the shared $PENGUIN_HOME/projects.json registry, including when a TUI has already initialized it. Desktop project edits update this registry, and the TUI reads and activates projects from it. Legacy sessions without an explicit project ID are matched by workspace.
 
 ## Linux installation
 
 The Ubuntu amd64 Debian package includes the TUI and its OpenTUI dependencies.
+npm and `install.sh` install neither `code-penguin-tui` nor the files `penguin tui` needs.
 Build it with `npm run package:deb`, then install the `.deb` from `dist/packages/`.
 Run `code-penguin-tui` with Node.js 20 or newer and Bun 1.4.5 or newer on `PATH`.
 
-The separate add-on archive targets Linux x86_64 with glibc (the project’s Ubuntu target). Build it on a matching host with Bun 1.4.5 or newer:
+To use `penguin tui` with a CLI from npm or `install.sh`, build the separate add-on archive from a source checkout. Releases on GitHub do not include it. It targets Linux x86_64 with glibc (the project’s Ubuntu target). Build it on a matching host with Bun 1.4.5 or newer:
 
 ~~~sh
 npm run build
@@ -57,3 +58,14 @@ Alpine/musl needs a separately built archive with OpenTUI’s musl native packag
 An environment-backed connection uses the existing Code Penguin config and stores only the variable name. Set it before launching the TUI. A pasted key stays in the backend process and is cleared on exit. Electron-only credentials stored in its keyring are available from Desktop. Use a configured environment variable or enter a temporary key when connecting from the TUI. Manual model entry supports endpoints without discovery, and the next run checks that the endpoint accepts the model.
 
 The chat uses OpenTUI’s Markdown renderable for Markdown and Tree-sitter highlighting for fenced code. Resizing is handled by OpenTUI’s renderer and React resize hook.
+
+## Resuming a desktop chat
+
+The terminal UI and CLI respect a saved Read Only or Workspace Write sandbox
+when resuming a chat. A stricter terminal sandbox still applies. Full Access
+and Custom leave terminal settings unchanged, including permission rules. One
+line says when a chat narrowed the run, and `/status` shows it too.
+
+The CLI reuses a saved model on the configured provider unless you select a
+model explicitly. For a different provider or a desktop connection, resume in
+the app or select a terminal provider with `--provider`.

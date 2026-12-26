@@ -1,28 +1,46 @@
+import { describeRunEnd, runNeedsLook } from "../sessions/run-end.js";
 import type { TurnRecord } from "./activity-panel.js";
 import type { MessageActions } from "./chat-renderer-actions.js";
 import type { Messages } from "./chat-renderer-messages.js";
 import type { ToolRows } from "./chat-renderer-tools.js";
 import type {
   ChatContent, ChatEvent, ChatRendererDeps, ChatSession, ConversationView, DividerSettings, MessageBody, ReasoningState, SavedActivitiesItem,
-  TimelineAction, TimelineItem, ToolRow, Turn, TurnReview, WritableDataset,
+  SealedTurn, TimelineAction, TimelineItem, ToolRow, Turn, TurnReview, WritableDataset,
 } from "./chat-renderer-types.js";
+import type { ConversationTurns } from "./chat-turns.js";
+import { FIRST_TURNS, JUMP_TURNS, SCROLL_TURNS, windowStart } from "./chat-window.js";
+import type { EarlierQuestion } from "./turn-rail.js";
 
 // The open conversation: mounts its view, replays the saved timeline into it without losing the
 // reader's place, focus or open rows, and announces milestones to screen readers.
 
 type Keyed<T> = [key: string | undefined, value: T];
 
+/** Where a stretch of the timeline is drawn, and what an earlier drawing left for it. */
+interface Drawing {
+  root: Element;
+  turns: ConversationTurns;
+  models: ReadonlyMap<number, string>;
+  runtime: string;
+  /** Finished turns that a later render can keep. */
+  sealed: SealedTurn[];
+  reviews: Map<Turn, TurnReview>;
+  activities?: ReadonlyMap<string, HTMLDetailsElement[]>;
+  previous?: ReadonlyMap<number, MessageBody>;
+  stopped?: boolean;
+}
+
 export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndexes, restoreRawCards }: ChatContent,
   { responseNode, recoveryNotice }: MessageActions, messages: Messages, tools: ToolRows) {
   const {
     $, el, button, icon, state, request, notice, mountTurnRail, conversationTurns, retainedTurns, activityDisclosures, addActivityTime,
-    appendActivity, conversationActivity, elapsedTime, formatDuration, openActivity, startActivity, guidanceQueue, formatModelName,
-    latestModel, displayResponseIdentity, modelOptions, choices, chatFind, activeRuntime, segmentStart, runtimeLogo, syncDraft, outcomes,
-    autoDrafts, guidanceCards, runFor, renderHelperStrip, restoredStatus, resultLimit, renderRunNote, composerKey, contextFiles,
+    appendActivity, conversationActivity, elapsedTime, formatDuration, openActivity, startActivity, guidanceQueue,
+    latestModel, displayResponseIdentity, backgroundDelivery, modelOptions, choices, chatFind, activeRuntime, runtimeLogo,
+    syncDraft, outcomes, autoDrafts, guidanceCards, runFor, renderHelperStrip, restoredStatus, endNote, renderRunNote, composerKey, contextFiles,
     snapshotPrompt, discardUnusedPastes, restorePrompt, focusComposer, clearRecall,
   } = deps;
   const {
-    assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningState, restoreReasoning, placeResponse, storageNotice,
+    assistantHeading, modelIdentity, pluginUses, includePlugin, appendUser, reasoningState, openReasoning, restoreReasoning, placeResponse,
     messageBodies, messageNode,
   } = messages;
   const { toolActivity, finishTool, activityKey, runtimeActivity, appendSavedActivities } = tools;
@@ -30,7 +48,8 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
   // ---- Viewport -------------------------------------------------------------
   const followingChat = (scroll: HTMLElement) => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
 
-  const turnRail = mountTurnRail({ el, chat: $("chat"), scroll: $("scroll"), inner: $("scroll").querySelector<HTMLElement>(".chat-inner")! });
+  const turnRail = mountTurnRail({ el, chat: $("chat"), scroll: $("scroll"), inner: $("scroll").querySelector<HTMLElement>(".chat-inner")!,
+    earlier: earlierQuestions, draw: eventIndex => drawEarlier(eventIndex) });
   function setEmpty(empty: boolean) {
     $("empty").hidden = !empty;
     $("chat").classList.toggle("is-empty", empty);
@@ -49,6 +68,24 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     $("scroll").scrollTop = $("scroll").scrollHeight;
     syncJump();
     focusComposer({ preventScroll: true });
+  };
+
+  // Older turns are drawn one screen before the reader gets to them. The button also works from the keyboard.
+  const earlierButton = $("earlier-messages");
+  const nearTop = new IntersectionObserver(entries => {
+    if (entries.at(-1)!.isIntersecting) drawEarlier(deps.currentView.from, SCROLL_TURNS);
+  }, { root: $("scroll"), rootMargin: "100% 0px 0px 0px" });
+  function syncEarlier() {
+    earlierButton.hidden = !deps.currentView.from;
+    // Observing again reports the position again, for the case that the new turns did not fill the screen.
+    nearTop.unobserve(earlierButton);
+    if (!earlierButton.hidden) nearTop.observe(earlierButton);
+  }
+  earlierButton.onclick = () => {
+    const first = deps.currentView.from;
+    drawEarlier();
+    $("action-announcement").textContent = earlierButton.hidden ? "The whole chat is shown." : "Earlier messages added above.";
+    if (earlierButton.hidden) responseNode(first)?.focus({ preventScroll: true });
   };
 
   // ---- Saved events ---------------------------------------------------------
@@ -71,6 +108,8 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     }
     return items;
   }
+
+  const savedTimeline = () => state.session?.timeline ?? timelineFallback(state.session?.events);
 
   function savedModels(events: readonly ChatEvent[] = []) {
     const models = new Map<number, string>();
@@ -140,17 +179,14 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
   }
 
   function restoreTerminalState(view: ConversationView, session?: ChatSession | null) {
-    const last = session?.events?.slice(segmentStart()).findLast(event => event.runtimeState);
-    if (last?.stopReason === "paused") view.paused = { turns: last.turns, skippedToolCalls: 0 };
-    view.loopGuard = last?.stopReason === "loop-guard";
-    if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, activeRuntime());
+    Object.assign(view, endNote(session?.runEnd, session?.runtime ?? "penguin"));
   }
 
   /** Render an idle chat with the end of its last turn: as this window remembers it, otherwise as the chat saved it. */
   function showOutcome(view: ConversationView, session?: ChatSession | null) {
     const outcome = outcomes.get(session?.id);
-    Object.assign(view, { limit: null, paused: null, loopGuard: false, error: "", info: "" } satisfies Partial<ConversationView>, outcome && {
-      limit: outcome.limit, paused: outcome.paused, loopGuard: outcome.loopGuard, error: outcome.error,
+    Object.assign(view, { error: "", info: "" } satisfies Partial<ConversationView>, outcome && {
+      ...endNote(outcome.end, outcome.runtime), paused: outcome.paused, error: outcome.error,
     });
     view.status.textContent = view.timing.textContent = "";
     if (!outcome) restoreTerminalState(view, session);
@@ -215,6 +251,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     renderRunNote();
     renderHelperStrip(deps.helpersOf(view));
     turnRail.sync();
+    syncEarlier();
     if (focusedAction?.isConnected) focusedAction.focus({ preventScroll: true });
     syncJump();
   }
@@ -230,46 +267,12 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     return divider;
   }
 
-  function renderMessages(anchorIndex?: number, activeReasoning?: ReasoningState | null, stopped = false) {
-    const scroll = $("scroll");
-    const scrollTop = scroll.scrollTop;
-    const anchor = anchorIndex === undefined ? undefined : responseNode(anchorIndex);
-    const position = anchor?.getBoundingClientRect().top;
-    const open = new Map(Array.from($("messages").querySelectorAll<HTMLDetailsElement>("[data-response-key]"), (details): Keyed<ReasoningState | null | undefined> =>
-      [details.dataset.responseKey, reasoningState(details)]));
-    const rawMessages = new Map(Array.from($("messages").querySelectorAll<HTMLElement>("[data-reasoning-key]"),
-      (node): Keyed<number[]> => [node.dataset.reasoningKey, rawCardIndexes(node)]));
-    const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
-    const models = savedModels(state.session?.events ?? []);
-    deps.currentView.activity = conversationActivity(state.session?.activity);
-    const reviews = new Map<Turn, TurnReview>();
-    const restoreActivity = activityDisclosures($("messages"));
-    const activities = new Map<string, HTMLDetailsElement[]>();
-    for (const row of $("messages").querySelectorAll<HTMLDetailsElement>("[data-activity-key]")) {
-      const key = row.dataset.activityKey!;
-      if (!activities.has(key)) activities.set(key, []);
-      activities.get(key)!.push(row);
-    }
-    const optimistic = deps.currentView.messages.querySelector(":scope > .optimistic");
-    const previous = new Map<number, MessageBody>();
-    for (const article of deps.currentView.messages.querySelectorAll<HTMLElement>("article[data-event-index]")) {
-      const body = messageBodies.get(article);
-      if (body) previous.set(Number(article.dataset.eventIndex), body);
-    }
-    const focusedAction = deps.currentView.messages.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
-    const owner = focusedAction?.closest<HTMLElement>("[data-event-index]");
-    const focusIndex = owner && [...owner.querySelectorAll("button, a, summary, [tabindex]")].indexOf(focusedAction!);
-    const runtime = activeRuntime();
-    const kept = retainedTurns(deps.currentView.sealed, deps.currentView.messages, timeline, models, runtime);
-    deps.turns.reset(kept);
-    for (const { turn, review } of kept) reviews.set(turn, review);
-    deps.currentView.sealed = kept;
-    const resume = kept.at(-1)?.end ?? 0;
-    let cacheable = true;
-    let first = resume;
-    deps.guidance.reconcile(timeline);
-    deps.guidance.show();
+  /** Draw the timeline from index `from` up to `to`. Returns the tool calls that are left without a result. */
+  function replay(timeline: readonly TimelineItem[], from: number, to: number,
+    { root, turns, models, runtime, sealed, reviews, activities, previous, stopped }: Drawing) {
     const openTools = new Map<string | undefined, ToolRow>();
+    let cacheable = true;
+    let first = from;
     let previousTimestamp: string | undefined;
     let previousIndex = 0;
     // The end of a run between two messages means idle time, not work.
@@ -278,11 +281,11 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       : Date.parse(item.timestamp) - Date.parse(previousTimestamp!);
     const startsRun = (item: TimelineItem) => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id && !item.background);
     let runStart = 0;
-    for (let index = resume; index < timeline.length; index++) {
+    for (let index = from; index < to; index++) {
       const item = timeline[index];
       if (item.role === "user") first = index;
       if (item.runtimeHandoff || item.guidance || item.background || item.command || item.attachments?.length ||
-          (index === resume && item.role !== "user") || (item.turnId && item.turnId !== (timeline[first].turnId ?? timeline[first].id))) {
+          (index === from && item.role !== "user") || (item.turnId && item.turnId !== (timeline[first].turnId ?? timeline[first].id))) {
         cacheable = false;
       }
       // Guidance and helper deliveries start a new visual turn within the same run.
@@ -292,18 +295,18 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
         openTools.clear();
         previousTimestamp = undefined;
         const segment = state.session!.runtimeSegments!.find(({ startEventIndex }) => startEventIndex === item.eventIndex)!;
-        deps.turns.divider(runtimeDivider(item, segment.label, segment.settings));
+        turns.divider(runtimeDivider(item, segment.label, segment.settings));
         continue;
       }
       if (item.role === "user") {
-        const delivery = appendUser(deps.turns, item, state.session, deps.currentView.activity, previous);
-        reviews.set(deps.turns.resolve(), { start: Date.parse(item.timestamp), eventIndex: item.eventIndex, prompt: delivery ?? item.content, changes: [] });
+        const delivery = appendUser(turns, item, state.session, deps.currentView.activity, previous);
+        reviews.set(turns.resolve(), { start: Date.parse(item.timestamp), eventIndex: item.eventIndex, prompt: delivery ?? item.content, changes: [] });
         previousTimestamp = item.timestamp;
         previousIndex = item.eventIndex;
         continue;
       }
-      const turn = deps.turns.resolve(item.turnId);
-      const block = deps.turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
+      const turn = turns.resolve(item.turnId);
+      const block = turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
       const review: TurnReview = reviews.get(turn) ?? { changes: [], eventIndex: item.eventIndex };
       reviews.set(turn, review);
       review.section = turn.section;
@@ -313,15 +316,13 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       if (item.role === "tool") {
         const tracked = (group: HTMLDetailsElement) => { addActivityTime(group, step); return group; };
         if (item.activities?.length || (item.runtime ?? activeRuntime()) !== "penguin") {
-          const rows = activities.get(activityKey(item));
+          const rows = activities?.get(activityKey(item));
           if (rows && !item.display) {
             for (const row of rows) {
               const group = appendActivity(block, row, el, icon);
               if (pluginUses.has(row)) includePlugin(turn, pluginUses.get(row)!, group);
             }
             tracked(openActivity(block, el, icon));
-            const warning = storageNotice(item);
-            if (warning) block.append(warning);
           } else if (item.activities?.length) {
             tracked(appendSavedActivities(item as SavedActivitiesItem, block, turn)!);
           } else includePlugin(turn, { id: item.id, display: item.display }, tracked(appendActivity(block, runtimeActivity(item), el, icon)));
@@ -338,8 +339,6 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
         const group = tool.row.closest<HTMLDetailsElement>(".tool-group");
         finishTool(tool, item.content, item.changes, item.display);
         if (group) tracked(group);
-        const warning = storageNotice(item);
-        if (warning) block.append(warning);
         openTools.delete(item.toolCallId);
       } else {
         // External runtimes record their tool summary after the final answer; it does not end the answer.
@@ -354,10 +353,10 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
         const completed = boundary && item.content?.trim() && !item.toolCalls?.length && !item.runtimeInterrupted &&
           (!terminal || terminal === "completed");
         if (!next || startsRun(next)) {
-          if (cacheable && completed && !openTools.size && first === (kept.at(-1)?.end ?? 0) &&
-              turn.section.parentElement === deps.currentView.messages) {
+          if (cacheable && completed && !openTools.size && first === (sealed.at(-1)?.end ?? from) &&
+              turn.section.parentElement === root) {
             const entries = timeline.slice(first, index + 1);
-            kept.push({ turn, review, runtime, entries, end: index + 1, models: entries.map(entry => models.get(entry.eventIndex)) });
+            sealed.push({ turn, review, runtime, entries, end: index + 1, models: entries.map(entry => models.get(entry.eventIndex)) });
           } else cacheable = false;
         }
         const final = !item.toolCalls?.length &&
@@ -386,9 +385,121 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       if (item.timestamp) previousTimestamp = item.timestamp;
       previousIndex = item.eventIndex;
     }
+    return { openTools, previousTimestamp };
+  }
+
+  // ---- Older turns ------------------------------------------------------------
+  /**
+   * Draw older turns above the drawn ones, back to message `eventIndex` and `more` turns before it.
+   * Only the top of the chat changes, so this also works while a run writes at its end.
+   */
+  function drawEarlier(eventIndex = deps.currentView.from, more = JUMP_TURNS) {
+    const view = deps.currentView;
+    if (!view.from) return;
+    const timeline = savedTimeline();
+    const from = windowStart(timeline, more + 1, eventIndex);
+    const to = windowStart(timeline, 1, view.from);
+    // Another first message means that the saved chat changed. The next render draws it.
+    if (from >= to || timeline[to].eventIndex !== view.from) return;
+    const root = el("div");
+    const turns = conversationTurns(root, el, assistantHeading);
+    const sealed: SealedTurn[] = [];
+    const reviews = new Map<Turn, TurnReview>();
+    const { openTools } = replay(timeline, from, to,
+      { root, turns, models: savedModels(state.session?.events), runtime: activeRuntime(), sealed, reviews });
+    for (const tool of openTools.values()) tool.set("Interrupted");
+    const records = [...reviews.values()].filter((record): record is TurnRecord => Boolean(record.section));
+    deps.workbench.activity.earlier(records);
+    if (view.activity.turns) view.activity.turns = [...records, ...view.activity.turns];
+    view.sealed = sealed.at(-1)?.end === to ? [...sealed, ...view.sealed ?? []] : sealed;
+    view.from = from && timeline[from].eventIndex;
+    const first = view.messages.firstElementChild!;
+    const { top } = first.getBoundingClientRect();
+    view.turns.prepend(reviews.keys(), root.childNodes);
+    syncEarlier();
+    // The browser keeps the text in place, except at the very top. Writing the position in vain would stop a wheel scroll.
+    const moved = first.getBoundingClientRect().top - top;
+    if (Math.abs(moved) > 1) $("scroll").scrollTop += moved;
+    turnRail.sync();
+    syncJump();
+  }
+
+  /** Make sure that a message is drawn. */
+  function drawThrough(eventIndex: number) {
+    if (eventIndex < (deps.currentView.from ?? 0)) drawEarlier(eventIndex);
+  }
+
+  /** The questions above the drawn turns, for the turn rail. */
+  function earlierQuestions(): EarlierQuestion[] {
+    const { from } = deps.currentView;
+    if (!from) return [];
+    const timeline = savedTimeline();
+    return timeline.flatMap((item, index) => {
+      if (item.eventIndex >= from || item.role !== "user" || item.background || item.runtimeHandoff ||
+          !(item.content || item.command || item.attachments?.length)) return [];
+      return [{
+        eventIndex: item.eventIndex,
+        draft(answered: boolean) {
+          const next = timeline.findIndex((later, position) => position > index && later.role === "user");
+          const answer = answered && timeline.slice(index + 1, next).findLast(later => later.role === "assistant" && later.content?.trim());
+          const section = el("section");
+          section.append(...[item, answer].flatMap(message => message && messageNode(message, state.session) || []));
+          return section;
+        },
+      }];
+    });
+  }
+
+  function renderMessages(anchorIndex?: number, activeReasoning?: ReasoningState | null, stopped = false) {
+    const scroll = $("scroll");
+    const scrollTop = scroll.scrollTop;
+    const anchor = anchorIndex === undefined ? undefined : responseNode(anchorIndex);
+    const position = anchor?.getBoundingClientRect().top;
+    const open = new Map(Array.from($("messages").querySelectorAll<HTMLDetailsElement>("[data-response-key]"), (details): Keyed<ReasoningState | null | undefined> =>
+      [details.dataset.responseKey, reasoningState(details)]));
+    const rawMessages = new Map(Array.from($("messages").querySelectorAll<HTMLElement>("[data-reasoning-key]"),
+      (node): Keyed<number[]> => [node.dataset.reasoningKey, rawCardIndexes(node)]));
+    const timeline = savedTimeline();
+    const models = savedModels(state.session?.events ?? []);
+    deps.currentView.activity = conversationActivity(state.session?.activity);
+    const reviews = new Map<Turn, TurnReview>();
+    const restoreActivity = activityDisclosures($("messages"));
+    const activities = new Map<string, HTMLDetailsElement[]>();
+    for (const row of $("messages").querySelectorAll<HTMLDetailsElement>("[data-activity-key]")) {
+      const key = row.dataset.activityKey!;
+      if (!activities.has(key)) activities.set(key, []);
+      activities.get(key)!.push(row);
+    }
+    const optimistic = deps.currentView.messages.querySelector(":scope > .optimistic");
+    const previous = new Map<number, MessageBody>();
+    for (const article of deps.currentView.messages.querySelectorAll<HTMLElement>("article[data-event-index]")) {
+      const body = messageBodies.get(article);
+      if (body) previous.set(Number(article.dataset.eventIndex), body);
+    }
+    const focusedAction = deps.currentView.messages.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+    const owner = focusedAction?.closest<HTMLElement>("[data-event-index]");
+    const focusIndex = owner && [...owner.querySelectorAll("button, a, summary, [tabindex]")].indexOf(focusedAction!);
+    const runtime = activeRuntime();
+    // A new view starts with the latest turns. Later it keeps what is drawn above them.
+    const from = Math.min(windowStart(timeline, FIRST_TURNS), windowStart(timeline, 1, deps.currentView.from));
+    deps.currentView.from = from && timeline[from].eventIndex;
+    const sealed = deps.currentView.sealed;
+    const kept = sealed?.length && sealed[0].end - sealed[0].entries.length === from
+      ? retainedTurns(sealed, deps.currentView.messages, timeline, models, runtime) : [];
+    deps.turns.reset(kept);
+    for (const { turn, review } of kept) reviews.set(turn, review);
+    deps.currentView.sealed = kept;
+    deps.guidance.reconcile(timeline);
+    deps.guidance.show();
+    const { openTools, previousTimestamp } = replay(timeline, kept.at(-1)?.end ?? from, timeline.length, {
+      root: deps.currentView.messages, turns: deps.turns, models, runtime, sealed: kept, reviews, activities, previous, stopped,
+    });
     const records = [...reviews.values()];
     if (deps.currentView.running && !deps.currentView.finished && !deps.currentView.completed && !stopped) records.pop();
     deps.currentView.activity.turns = records.filter((record): record is TurnRecord => Boolean(record.section));
+    deps.currentView.activity.prompts = new Map(timeline.slice(0, from).filter(item => item.role === "user" && !item.runtimeHandoff)
+      .map(item => [item.turnId ?? item.id ?? item.eventIndex,
+        item.background ? backgroundDelivery(item.background, deps.currentView.activity.agents).label : item.content]));
     deps.currentView.activity.restores = state.session?.events?.flatMap(event => event.checkpointRestore ?? []);
     deps.workbench.activity.sync(state.session?.id, deps.currentView.activity);
     restoreActivity();
@@ -409,20 +520,23 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       const since = Date.parse(previousTimestamp!) - deps.clockOffset;
       startActivity(group, "", Number.isFinite(since) ? since - (elapsedTime(group) ?? 0) : undefined);
     }
-    const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
-    if ((!deps.currentView.running || deps.currentView.finished) && !deps.currentView.limit &&
-        !deps.currentView.loopGuard && !deps.currentView.paused && (terminal === "running" || terminal === "failed")) {
-      $("messages").append(recoveryNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
-        : "Connection interrupted. The runtime may have performed work before the disconnect.", deps.currentView.error));
-    } else if (terminal === "cancelled") $("messages").append(recoveryNotice(terminal, "Turn cancelled."));
-    if (terminal && !state.busy) $("run-status").textContent = deps.currentView.paused ? "Paused safely"
-      : deps.currentView.loopGuard ? "Repeated tool errors" : deps.currentView.limit ? "Limit reached"
-      : terminal === "running" ? "Interrupted" : formatModelName(terminal);
+    const end = deps.currentView.running && !deps.currentView.finished ? undefined : state.session?.runEnd;
+    if (end) {
+      const { runtime: ran = "penguin" } = state.session!;
+      // Limits and repeated errors are explained above the composer.
+      const { limit, loopGuard, paused } = deps.currentView;
+      if (end.state === "cancelled" || (runNeedsLook(end) && !limit && !loopGuard && !paused)) {
+        $("messages").append(recoveryNotice(end, ran));
+      }
+      if (!state.busy) $("run-status").textContent = describeRunEnd(end).status;
+    }
     setEmpty(!$("messages").childElementCount);
     turnRail.sync();
-    for (const details of $("messages").querySelectorAll<HTMLDetailsElement>("[data-response-key]")) {
-      restoreReasoning(details, open.get(details.dataset.responseKey));
-    }
+    syncEarlier();
+    // Open all blocks before scrolling the first one: opening after a scroll would lay the chat out again.
+    const blocks = $("messages").querySelectorAll<HTMLDetailsElement>("[data-response-key]");
+    for (const details of blocks) openReasoning(details, open.get(details.dataset.responseKey));
+    for (const details of blocks) restoreReasoning(details, open.get(details.dataset.responseKey));
     for (const node of $("messages").querySelectorAll<HTMLElement>("[data-reasoning-key]")) {
       restoreRawCards(node, rawMessages.get(node.dataset.reasoningKey));
     }
@@ -448,6 +562,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
 
   return {
     followingChat, turnRail, setEmpty, syncJump, transcript, timelineFallback, chatView, announceResponse, runNotice,
-    newConversationView, restoreTerminalState, showOutcome, mountConversation, runtimeDivider, renderMessages,
+    newConversationView, restoreTerminalState, showOutcome, mountConversation, runtimeDivider, renderMessages, drawEarlier,
+    drawThrough,
   };
 }

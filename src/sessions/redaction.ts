@@ -270,9 +270,9 @@ const FLAG_SECRET_RE =
   /((?:^|[\s"'])--(?:[a-z0-9]{1,32}-){0,4}(?:password|passwd|pass|pwd|token|secret|api-?key|access-?key|auth|credentials?)(?:\s{1,32}|=))(["']?)([^\s"']{1,4096})/gi;
 /** `-u user:password` / `--user user:password` (curl and friends). */
 const USER_FLAG_RE = /((?:^|\s)(?:-u|--user|--proxy-user)(?:\s{1,32}|=)["']?[^\s:"']{1,256}:)([^\s"']{1,4096})/g;
-/** Well-known credential formats: GitHub, AWS access key ids, Slack, Google API keys, npm, GitLab, Stripe. */
+/** Well-known credential formats: GitHub, AWS access key ids, Slack, Google API keys, npm, GitLab, Stripe, xAI, Groq and Hugging Face. */
 const KNOWN_TOKEN_RE =
-  /\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[abposr]-[A-Za-z0-9-]{10,255}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36,255}|glpat-[A-Za-z0-9_-]{20,255}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,255})\b/g;
+  /\b(?:(?:xai-|gsk_)[A-Za-z0-9]{40,255}|hf_[A-Za-z0-9]{30,255}|gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[abposr]-[A-Za-z0-9-]{10,255}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36,255}|glpat-[A-Za-z0-9_-]{20,255}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,255})\b/g;
 /** JSON Web Tokens: `eyJ…` header, payload and (possibly empty) signature. */
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,8192}\.[A-Za-z0-9_-]{0,4096}/g;
 
@@ -314,6 +314,8 @@ export function redactSecretsInString(s: string): string {
 export function redactStreamingReasoning(text: string): string {
   return redactSecretsInString(text)
     .replace(/\bsk-[A-Za-z0-9_-]*$/i, "[redacted]")
+    // Names such as hf_transformers start the same way, so these wait until the tail is longer than a word.
+    .replace(/\b(?:xai-|gsk_|hf_)[A-Za-z0-9]{16,}$/, "[redacted]")
     .replace(/(bearer\s{1,32})[A-Za-z0-9._~+/=-]*$/i, "$1[redacted]")
     .replace(/((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s{0,32}[=:]\s{0,32}["']?)[^\s"',;]*$/i, "$1[redacted]");
 }

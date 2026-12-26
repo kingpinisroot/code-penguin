@@ -130,7 +130,7 @@ export function createRequests(context: LoopContext, run: LoopRun) {
   };
   /** Self-healing after a failed provider request. Returns true when the turn should be retried. */
   const recoverFromProviderError = async (error: unknown, visible: boolean): Promise<boolean> => {
-    if (opts.signal?.aborted) return false;
+    if (visible || opts.signal?.aborted) return false;
     if (isContextLimitError(error)) {
       if (recovery.contextCompactions >= recoveryPolicy.maxContextRecoveries) return false;
       const nonSystem = messages.filter((message) => message.role !== "system");
@@ -144,7 +144,7 @@ export function createRequests(context: LoopContext, run: LoopRun) {
       await emit(opts.ui, { type: "recovery", data: { kind: "context_overflow", attempt: recovery.contextCompactions, dropped: planned.compactedNow } });
       return true;
     }
-    if (visible || !isRetryableProviderError(error) || recovery.providerRetries >= recoveryPolicy.maxProviderRecoveries) return false;
+    if (!isRetryableProviderError(error) || recovery.providerRetries >= recoveryPolicy.maxProviderRecoveries) return false;
     recovery.providerRetries++;
     const delayMs = providerRetryDelay(recovery.providerRetries - 1, recoveryPolicy.providerBackoffMs, error);
     await emit(opts.ui, { type: "recovery", data: { kind: "provider_backoff", attempt: recovery.providerRetries,

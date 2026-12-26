@@ -20,6 +20,7 @@ export { BrowserAgent } from "../browser/agent.js";
 export { BROWSER_POOL_LIMITS, BrowserPool, PRIMARY_SLOT_ID, browserNavigationContext, browserSlotLabel } from "../browser/pool.js";
 export type { BrowserNavigationContext, BrowserPoolBindOptions, BrowserPoolOptions, BrowserPoolRunHost, BrowserPoolState, BrowserSlotAdapter, BrowserSlotContext,
   BrowserSlotKind, BrowserSlotSummary } from "../browser/pool.js";
+export { isMcpCallLimit } from "../mcp/limits.js";
 export { iconKind, isPngIcon, isSafeSvgIcon, isValidIcon } from "../plugins/icon.js";
 export { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 export { migrateSkillActivation, readSkillActivation } from "../skills/activation.js";

@@ -291,9 +291,12 @@ export async function acpPermission(profile: AcpProfile, turn: Pick<RuntimeTurn,
   const unrestricted = turn.policy === "full-access";
   const wellFormed = !hasTilde && (tool.locations == null || Array.isArray(tool.locations)) &&
     locations.length === array(tool.locations).length;
+  // Reading needs a permitted place in the workspace. Everything else may write there, so Git metadata and hooks are out
+  // of reach too; a command only names its working directory and is approved or refused as a command.
+  const access = ACP_READ_KINDS.has(kind) || kind === "execute" ? "read" : "write";
   const inScope = unrestricted || (wellFormed && (!LOCATED_KINDS.has(kind) || checkedPaths.length > 0) &&
     (await Promise.all(checkedPaths.map(async (location) =>
-      (inside(turn.cwd, location) || inside(realCwd, location)) && await turn.canEdit(location)))).every(Boolean));
+      (inside(turn.cwd, location) || inside(realCwd, location)) && await turn.canEdit(location, access)))).every(Boolean));
   const permitted = inScope && (turn.policy !== "read-only" || ACP_READ_KINDS.has(kind));
   const mcpServerNames = [...userServerNames, ORCHESTRATOR_MCP_NAME];
   // What earlier updates of the same call said counts too: a call is MCP if any view of it is.

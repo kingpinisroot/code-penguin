@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { performFileAction, startDesktop } from "../../dist/desktop/server.mjs";
-import { WORKBENCH_LIMITS } from "../../src/desktop/workbench.ts";
+import { gitChangeset, WORKBENCH_LIMITS } from "../../src/desktop/workbench.ts";
 
 const gitEnv = {
   ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
@@ -108,6 +108,65 @@ test("changeset review pages every change with bounded per-file diffs", { timeou
     assert.equal((await get(`/api/git/changes?${query}`, 400)).code, code, query);
   }
 });
+
+test("changeset pages load up to four files at once, keep the list order and report the first failing file",
+  { timeout: 60_000, skip: process.platform === "win32" }, async (t) => {
+    const root = await fixture(t, "penguin-changeset-parallel-");
+    const workspace = join(root, "repo");
+    await mkdir(workspace);
+    git(workspace, "init", "-q");
+    const names = Array.from({ length: 12 }, (_, index) => `f${String(index).padStart(2, "0")}.txt`);
+    for (const name of names) await writeFile(join(workspace, name), `${name}\n`);
+    // A git that logs when each diff starts and ends. Earlier files take longer; `broken` holds files whose diff fails.
+    const log = join(root, "log");
+    const broken = join(root, "broken");
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    await mkdir(join(root, "bin"));
+    await writeFile(join(root, "bin", "git"), `#!/bin/sh
+for file; do :; done
+case " $* " in *" diff "*) ;; *) exec '${real}' "$@";; esac
+echo "start $file" >> '${log}'
+case "$file" in f0[048]*) sleep 0.2;; *) sleep 0.05;; esac
+if grep -qx "$file" '${broken}' 2>/dev/null; then code=128; case "$file" in f04*) echo "dubious ownership" >&2;; esac; else '${real}' "$@"; code=$?; fi
+echo "end $file" >> '${log}'
+exit $code
+`, { mode: 0o755 });
+    const PATH = process.env.PATH;
+    process.env.PATH = `${join(root, "bin")}:${PATH}`;
+    t.after(() => { process.env.PATH = PATH; });
+    const page = (limit) => gitChangeset({ workspace, isDenied: () => false }, { cursor: null, limit, fingerprint: null });
+    const finished = async () => {
+      let running = 0;
+      let most = 0;
+      const started = [];
+      for (const line of (await readFile(log, "utf8")).trim().split("\n")) {
+        const [event, file] = line.split(" ");
+        running += event === "start" ? 1 : -1;
+        most = Math.max(most, running);
+        if (event === "start") started.push(file);
+      }
+      await rm(log);
+      return { running, most, started: started.sort() };
+    };
+
+    const first = await page("10");
+    assert.deepEqual(first.files.map((file) => file.entry.path), names.slice(0, 10));
+    for (const { entry, unstaged } of first.files) assert.match(unstaged.patch, new RegExp(`^\\+${entry.path}$`, "m"));
+    assert.equal(first.nextCursor, "10");
+    const loaded = await finished();
+    assert.deepEqual([loaded.running, loaded.started], [0, names.slice(0, 10)]);
+    assert.ok(loaded.most > 1 && loaded.most <= 4, `${loaded.most} diffs ran at once`);
+
+    // f04 is slower than f05, yet it is the failure the one-by-one order would have met first.
+    await writeFile(broken, "f04.txt\nf05.txt\n");
+    await assert.rejects(page("10"), { code: "git_failed", message: /another user owns it/ });
+    const failed = await finished();
+    assert.equal(failed.running, 0, "no diff still runs once the request has failed");
+    assert.ok(failed.started.length < 10, "a failure starts no further files");
+    // A file after the page is not loaded, so it cannot fail the page.
+    await writeFile(broken, "f10.txt\n");
+    assert.equal((await page("10")).files.length, 10);
+  });
 
 test("changeset pages stop at the page byte budget and non-repositories are empty", { timeout: 60_000 }, async (t) => {
   const root = await fixture(t, "penguin-changeset-budget-");

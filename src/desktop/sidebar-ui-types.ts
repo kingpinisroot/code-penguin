@@ -1,5 +1,6 @@
 // Contracts of the sidebar: chats, projects, the shared state and everything app.ts passes in.
 // Types only: this module emits no code. A type that only one part uses stays in that part.
+import type { RunEnd } from "../sessions/run-end.js";
 import type { ThreadSummary } from "../sessions/threads-query.js";
 import type { SourceKind } from "./ipc-types.js";
 import type {
@@ -21,6 +22,8 @@ export interface SessionItem extends Pick<ThreadSummary, "id">,
     "parentSessionId" | "parentSessionDeleted">> {
   updatedAt?: string | number;
   worktree?: Worktree;
+  /** How the last run ended, when that is known and no run is active. */
+  runEnd?: Pick<RunEnd, "state" | "reason">;
 }
 
 export interface TimelineMessage {
@@ -109,10 +112,9 @@ interface RunView {
   error?: unknown;
 }
 
-/** How the last run of a chat ended. */
+/** The last run of a chat, as this window remembers it. */
 export interface RunOutcome {
-  status?: string | null;
-  error?: unknown;
+  end: Pick<RunEnd, "state" | "reason">;
 }
 
 // ---- Dependencies ---------------------------------------------------------

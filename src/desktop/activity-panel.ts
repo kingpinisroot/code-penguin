@@ -32,6 +32,8 @@ export interface TurnRecord {
 /** What the panel shows of a chat. A live run has no `turns` until its transcript is rendered. */
 export interface PanelActivity extends Pick<ReturnType<typeof conversationActivity>, "agents" | "sources"> {
   turns?: TurnRecord[];
+  /** Questions above the drawn turns, by turn ID. The checkpoint history names them. */
+  prompts?: ReadonlyMap<string | number, string | undefined>;
   restores?: CheckpointRestoreRecord[];
 }
 
@@ -54,6 +56,8 @@ export interface ActivityPanelDeps extends ReviewDeps, Omit<Parameters<typeof mo
 export interface ActivityPanel {
   /** `force` renders again although the same activity object was mutated. */
   sync(id: string | null | undefined, activity: PanelActivity, force?: boolean): void;
+  /** Adds receipts to older turns before they are put above the drawn ones. */
+  earlier(turns: TurnRecord[]): void;
   git(project: Pick<ProjectRecord, "id" | "name" | "workspace"> | null | undefined): Promise<void>;
   markRead(): void;
   dismissOverlay(): void;
@@ -164,7 +168,7 @@ export function mountActivityPanel(options: ActivityPanelDeps): ActivityPanel {
   const subagents = section("reason", "Subagents");
   const helpers = el("div", undefined, "panel-helpers");
   subagents.node.append(helpers);
-  const syncReviews = mountReviews(options, section("diff", "Checkpoints"), layout);
+  const reviews = mountReviews(options, section("diff", "Checkpoints"), layout);
   const context = el("div", undefined, "panel-section panel-context");
   context.hidden = true;
   const bar = el("div");
@@ -252,7 +256,7 @@ export function mountActivityPanel(options: ActivityPanelDeps): ActivityPanel {
       panel.scrollTop = 0;
     }
     // Only a rendered transcript has turns. A live run starts without them.
-    if (owner !== id || (current !== activity && activity.turns)) void syncReviews(id, activity.turns, activity.restores);
+    if (owner !== id || (current !== activity && activity.turns)) void reviews.sync(id, activity);
     owner = id;
     current = activity;
     renderLinks();
@@ -289,7 +293,7 @@ export function mountActivityPanel(options: ActivityPanelDeps): ActivityPanel {
   }
 
   return {
-    sync, git, markRead, dismissOverlay: chat.dismiss,
+    sync, earlier: reviews.earlier, git, markRead, dismissOverlay: chat.dismiss,
     openAgent(id) {
       if (!owner || !current?.agents?.size) return false;
       const targetId = current.agents.has(id!)
@@ -431,6 +435,7 @@ function mountReviews(options: ReviewDeps, history: PanelSection, layout: () => 
   history.node.id = "checkpoint-history";
   history.node.append(list);
   let owner: string | null | undefined, generation = 0, current: TurnRecord[] = [], restores: CheckpointRestoreRecord[] = [],
+    asked: PanelActivity["prompts"], saved: TurnCheckpoint[] = [],
     shown: string | undefined, returnTo: string | undefined;
   // Transcript and history are rebuilt after every run and restore, so nodes
   // look their review state up by key. It belongs to the shown chat.
@@ -538,7 +543,7 @@ function mountReviews(options: ReviewDeps, history: PanelSection, layout: () => 
       const before = generation;
       restored(result.session);
       // Without a session payload the transcript stays. Only refresh the reviews.
-      if (generation === before) void sync(owner, current, restores);
+      if (generation === before) void sync(owner, { turns: current, prompts: asked, restores });
     }, fields, "Files edited since this turn are skipped. The chat stays as it is, and the agent is not told about the restore.");
     $("cancel").focus();
   }
@@ -773,7 +778,8 @@ function mountReviews(options: ReviewDeps, history: PanelSection, layout: () => 
   }
 
   function showHistory(checkpoints: TurnCheckpoint[]) {
-    const prompts = new Map<string | number, string | undefined>(current.map(({ section, eventIndex, prompt }) => [section.dataset.turnId ?? eventIndex, prompt]));
+    const prompts = new Map<string | number, string | undefined>([...asked ?? [],
+      ...current.map(({ section, eventIndex, prompt }): [string | number, string | undefined] => [section.dataset.turnId ?? eventIndex, prompt])]);
     const preview = (item: TurnCheckpoint) => item.superseded ? "" :
       (prompts.get(item.turnId) ?? prompts.get(item.eventIndex) ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
     const content = JSON.stringify([owner, checkpoints.map(item => [item, preview(item)]), [...undone]]);
@@ -795,7 +801,24 @@ function mountReviews(options: ReviewDeps, history: PanelSection, layout: () => 
     returnTo = undefined;
   }
 
-  async function sync(id: string | null | undefined, turns: TurnRecord[] = [], records: CheckpointRestoreRecord[] = []): Promise<void> {
+  const updates = new WeakMap<TurnRecord, ReturnType<typeof turnSummary>>();
+  function summarize(record: TurnRecord) {
+    const { section, eventIndex } = record;
+    // An edited message keeps its turn ID, so older checkpoints can still name it.
+    const own = saved.filter(item => !item.superseded && (item.turnId && section.dataset.turnId
+      ? item.turnId === section.dataset.turnId : Number.isInteger(eventIndex) && item.eventIndex === eventIndex));
+    if (updates.has(record) && !own.length) return;
+    if (!updates.has(record)) updates.set(record, turnSummary(record));
+    updates.get(record)!(own);
+  }
+
+  function earlier(turns: TurnRecord[]) {
+    current = [...turns, ...current];
+    turns.forEach(summarize);
+  }
+
+  async function sync(id: string | null | undefined, activity: Pick<PanelActivity, "turns" | "prompts" | "restores">): Promise<void> {
+    const { turns = [], restores: records = [] } = activity;
     const check = ++generation;
     if (id !== owner) {
       owner = id;
@@ -808,10 +831,14 @@ function mountReviews(options: ReviewDeps, history: PanelSection, layout: () => 
       returnTo = undefined;
     }
     current = turns;
+    asked = activity.prompts;
     restores = records;
+    saved = [];
     for (const record of records) for (const path of record.restored ?? []) undone.add(keyOf(record.checkpointId, path));
-    const updates = turns.map(turnSummary);
-    for (const update of updates) update([]);
+    for (const record of turns) {
+      updates.delete(record);
+      summarize(record);
+    }
     if (!id) return;
     const finish = (visible: boolean) => {
       history.node.hidden = !visible;
@@ -832,20 +859,16 @@ function mountReviews(options: ReviewDeps, history: PanelSection, layout: () => 
       shown = undefined;
       history.count.textContent = "";
       list.replaceChildren(el("p", "Checkpoint history unavailable", "muted"),
-        button("Retry", () => sync(id, turns, records), "wb-action"));
+        button("Retry", () => sync(id, { ...activity, turns: current }), "wb-action"));
       return finish(true);
     }
     const scroll = $("scroll");
     const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
-    turns.forEach(({ section, eventIndex }, index) => {
-      // An edited message keeps its turn ID, so older checkpoints can still name it.
-      const own = checkpoints.filter(item => !item.superseded && (item.turnId && section.dataset.turnId
-        ? item.turnId === section.dataset.turnId : Number.isInteger(eventIndex) && item.eventIndex === eventIndex));
-      if (own.length) updates[index](own);
-    });
+    saved = checkpoints;
+    current.forEach(summarize);
     if (follow) scroll.scrollTop = scroll.scrollHeight;
     if (checkpoints.length) showHistory(checkpoints);
     finish(checkpoints.length > 0);
   }
-  return sync;
+  return { sync, earlier };
 }

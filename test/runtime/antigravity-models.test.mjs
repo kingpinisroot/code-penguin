@@ -118,3 +118,9 @@ test("an open chat's session configuration selects the default and survives a fa
   assert.deepEqual(fallback.map(({ id, defaultModel }) => [id, defaultModel]), [["fixture-agy-alt", true], ["session-only", false]]);
   assert.deepEqual(antigravityModels(undefined, undefined), []);
 });
+
+test("an untrusted catalog request never launches agy", async (t) => {
+  const { root, launches } = await setup(t);
+  assert.deepEqual(await antigravityRuntime.models(join(root, "workspace"), { trusted: false }), []);
+  assert.deepEqual(await launches(), []);
+});

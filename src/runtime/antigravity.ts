@@ -46,6 +46,7 @@ export const antigravityRuntime = defineRuntime({
   label: "Antigravity",
   command: "agy",
   loginCommand: "agy acp --login",
-  models: (cwd, context) => catalog.models(cwd, context?.configuration),
+  // The ACP probe opens a project session. Delegate catalogs must respect the same trust gate as the desktop.
+  models: (cwd, context) => context?.trusted === false ? Promise.resolve([]) : catalog.models(cwd, context?.configuration),
   run: (turn) => runAcpTurn(antigravityProfile, turn),
 });

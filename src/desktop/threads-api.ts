@@ -5,6 +5,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { RequestError } from "./request.js";
+import { listedRunEnd } from "../application/runEnds.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import {
   archiveThread, childThreadIds, compactThreadIdle, deleteThread, forkThread, injectThreadMessage, listThreadPage, readThreadSummaries,
@@ -66,7 +67,12 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
   try {
     if (pathname === "/api/threads" && request.method === "GET") {
       const options = validatePageOptions(Object.fromEntries(searchParams.entries()));
-      ctx.json(response, await listThreadPage({ ...options, penguinHome: ctx.penguinHome, projects: ctx.projects }));
+      const page = await listThreadPage({ ...options, penguinHome: ctx.penguinHome, projects: ctx.projects });
+      const items = await Promise.all(page.items.map(async (item) => {
+        const runEnd = await listedRunEnd(ctx.penguinHome, item.id);
+        return runEnd ? { ...item, runEnd } : item;
+      }));
+      ctx.json(response, { ...page, items });
       return true;
     }
     if (pathname === "/api/usage/rate-limits" && request.method === "GET") {

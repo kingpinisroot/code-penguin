@@ -83,6 +83,9 @@ export interface SessionRouteContext {
   chatConfig(runWorkspace: string, runPrefs: DesktopPreferences): Promise<PenguinConfig>;
   workbenchContext(projectParam: string | null): Promise<{ scope: WorkbenchScope }>;
   trustFor(workspace: string): Promise<boolean>;
+  settingsTrusted(workspace: string): Promise<boolean>;
+  /** Refuses while changed project settings wait for a review (409 trust_review_required). */
+  assertReviewed(workspace: string): Promise<boolean>;
   /** CLI flags of a native run in this workspace. */
   runFlags(target: string): Promise<string[]>;
   /** Runs one Git write after the previous one of the same repository folder. */
@@ -90,8 +93,8 @@ export interface SessionRouteContext {
   worktreeView(worktree: SessionWorktree, runWorkspace: string): object;
   /** A chat left its worktree: its streams and preview follow the project folder. */
   chatFolderChanged(sessionId: string, folder: string): void;
-  /** The conversation as the renderer sees it. */
-  sessionPayload(session: Session): object;
+  /** The conversation as the renderer sees it. `idle`: the caller holds the chat's lease itself, so no run works in it. */
+  sessionPayload(session: Session, idle?: boolean): Promise<object>;
   permissionView(session: Session | undefined, requestedProject?: string): Promise<object>;
   forkConversation(source: Session, eventIndex?: number, requestedTitle?: string): Promise<Session>;
   inventoryFor(config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences): Promise<{
@@ -126,7 +129,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
   ctx: SessionRouteContext): Promise<boolean> {
   const { settings, workspace, penguinHome, scope, projects, selectedProjectId, pluginRegistry, runs, sidechats, secretVault,
     subagentTranscripts, turnCheckpoints, sessionGuard, sessionById, claimSession, projectById, requireProject, chatContext, chatConfig,
-    workbenchContext, trustFor, runFlags, serialGitWrite, worktreeView, chatFolderChanged, sessionPayload, permissionView,
+    workbenchContext, trustFor, settingsTrusted, assertReviewed, runFlags, serialGitWrite, worktreeView, chatFolderChanged, sessionPayload, permissionView,
     forkConversation, inventoryFor, runtimeMcp } = ctx;
   const { pathname, searchParams } = url;
   if (request.method === "GET" && pathname === "/api/sessions") {
@@ -206,7 +209,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
           scope: { ...scope, trusted }, projectId: project.id, chatId: id, force: input.force === true })));
         await setSessionWorktree(session, undefined, project.workspace);
         chatFolderChanged(id, worktree.path);
-        payload = { ...result, session: sessionPayload(session) };
+        payload = { ...result, session: await sessionPayload(session, true) };
       } finally { await release(); }
     } finally { ctx.deleting = false; }
     json(response, payload);
@@ -282,7 +285,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       if (!await selectResponseVariant(session, Number(eventIndex), Number(variant))) {
         throw new RequestError(404, "Response variant not found.");
       }
-      json(response, sessionPayload(session));
+      json(response, await sessionPayload(session));
     } finally { ctx.deleting = false; }
     return true;
   }
@@ -320,12 +323,12 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       if (action === "fork") {
         const branch = await forkConversation(source, wholeChat ? undefined : index,
           typeof input.title === "string" ? input.title.trim() : undefined);
-        json(response, { ...sessionPayload(branch), continueSession: false }, 201);
+        json(response, { ...await sessionPayload(branch), continueSession: false }, 201);
       } else {
         const release = await claimSession(id, randomUUID());
         try { await editSessionMessage(source, index, input.content as string); }
         finally { await release(); }
-        json(response, { ...sessionPayload(source), continueSession: true });
+        json(response, { ...await sessionPayload(source), continueSession: true });
       }
     } finally { ctx.deleting = false; }
     return true;
@@ -358,14 +361,14 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
         const config = await chatConfig(runWorkspace, runPrefs);
         const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
         const result = await turnCheckpoints.restore(checkpoint, { workspace: runWorkspace, paths,
-          isDenied: (file) => sandbox.isToolPathDenied(file), assertWritable: (file) => sandbox.validateWritePath(file) });
+          isDenied: (file) => sandbox.isToolPathDenied(file), assertWritable: (file) => void sandbox.validateWorkspacePath(file) });
         if (result.restored.length) {
           try { await recordCheckpointRestore(session, checkpoint, result); }
           catch {
             throw new RequestError(500, "The files were restored, but the conversation could not record it.", "audit_failed", { ...result });
           }
         }
-        payload = { ...result, session: sessionPayload(session) };
+        payload = { ...result, session: await sessionPayload(session, true) };
       } finally { await release(); }
     } finally { ctx.deleting = false; }
     // Answered once the lease is free, so an immediate next restore is not refused as busy.
@@ -485,11 +488,12 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       const session = await sessionById(switchRoute[1]);
       const previous = runtimeLink(session.events);
       if ((previous?.runtime ?? defaultRuntime.id) === runtime.id) {
-        json(response, sessionPayload(session));
+        json(response, await sessionPayload(session, true));
         return true;
       }
       const { runPrefs, runWorkspace, project } = chatContext(undefined, session);
       if (runWorkspace !== session.workspace) throw new RequestError(400, "Restore the original workspace before switching.");
+      await assertReviewed(runWorkspace);
       const config = await chatConfig(runWorkspace, runPrefs);
       const preset = input.permissionPreset ?? chatSettings(session.events).permissionPreset ?? activePermissionPreset(runPrefs, config);
       const segmentSettings: ChatSettings = {};
@@ -518,7 +522,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
         : { shared: [], secrets: [] };
       const handoff = buildHandoff(session.events, mcp.secrets);
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)]);
-      const opened = await openHandoff(runtime, session.id, runWorkspace, handoff, plan.runtimeSelection,
+      const opened = await openHandoff(runtime, session.id, runWorkspace, await settingsTrusted(runWorkspace), handoff, plan.runtimeSelection,
         mcp.shared, mcp.secrets, signal);
       signal.throwIfAborted();
       await appendRuntimeSegment(session, { runtime: runtime.id, label: runtime.label, threadId: opened.threadId },
@@ -526,7 +530,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
           runtimeConfiguration: opened.configuration });
       await release();
       release = undefined;
-      json(response, sessionPayload(session));
+      json(response, await sessionPayload(session));
     } finally {
       try { await release?.(); }
       finally { runs.end(id); }
@@ -571,7 +575,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
         response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8" });
         response.end(exportSessionMarkdown(session, { runInProgress: running }));
       } else {
-        json(response, sessionPayload(session));
+        json(response, await sessionPayload(session));
       }
       return true;
     }

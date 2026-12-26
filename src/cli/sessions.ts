@@ -1,6 +1,9 @@
-import { runtimeLink, runtimeMessages, createSession, deleteSession, exportSessionMarkdown, listSessions, loadSession, messagesFromEvents, type Session, type SessionEvent } from "../sessions/index.js";
+import { runtimeLink, runtimeMessages, createSession, deleteSession, exportSessionMarkdown, listSessions, loadSession, messagesFromEvents, newSessionId, type Session, type SessionEvent } from "../sessions/index.js";
+import { randomUUID } from "node:crypto";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
+import { claimSessionRun } from "../application/sessionRunLease.js";
+import { historyPaths } from "../context/rules.js";
 import type { PriorCompaction } from "../core/loop.js";
 import { compactedMessages } from "../sessions/threads.js";
 import type { ChatMessage } from "../llm/provider.js";
@@ -14,9 +17,8 @@ import { askLine } from "./runtime.js";
 /* -------------------------------------------------------------------------- */
 
 /**
- * Convert persisted messages into provider-safe history. Tool call IDs were
- * not part of the original session schema, so deterministic synthetic IDs are
- * assigned in call order. An interrupted tool batch keeps its assistant call
+ * Convert persisted messages into provider-safe history. Keep portable tool call IDs stable.
+ * Older sessions without IDs and repeated IDs get deterministic substitutes. An interrupted tool batch keeps its assistant call
  * and receives an explicit "interrupted" result for every missing call: the
  * model must know that a side effect may already have happened instead of
  * silently replaying it.
@@ -30,6 +32,14 @@ export function sessionHistory(messages: ReadonlyArray<{
   reasoning?: string;
 }>): ChatMessage[] {
   const result: ChatMessage[] = [];
+  const usedIds = new Set<string>();
+  const historyId = (id: string | undefined, index: number): string => {
+    const fallback = `history-${result.length}-${index}`;
+    let value = id && /^[A-Za-z0-9_-]{1,64}$/.test(id) && !usedIds.has(id) ? id : fallback;
+    for (let suffix = 1; usedIds.has(value); suffix++) value = `${fallback}-${suffix}`;
+    usedIds.add(value);
+    return value;
+  };
   let pending: Array<{ sourceId?: string; id: string }> = [];
   let groupStart = -1;
 
@@ -55,7 +65,7 @@ export function sessionHistory(messages: ReadonlyArray<{
     if (message.role === "assistant") {
       closeIncomplete();
       const calls = (message.tool_calls ?? []).map((call, index) => ({
-        id: `history-${result.length}-${index}`,
+        id: historyId(call.id, index),
         name: call.name,
         args: call.args ?? {},
       }));
@@ -93,6 +103,8 @@ export function sessionHistory(messages: ReadonlyArray<{
 export interface SessionContext {
   session: Session | undefined;
   history: ChatMessage[];
+  /** Workspace paths the chat worked on so far, oldest first, including those before a compaction boundary. */
+  activePaths: string[];
   /** An idle/manual compaction boundary applied to `history`. */
   priorCompaction?: PriorCompaction;
 }
@@ -105,16 +117,32 @@ export async function latestSession(ctx: Ctx): Promise<string | undefined> {
   return sessions[0]?.id;
 }
 
+/** Hold a chat so that neither the desktop app nor another terminal can run in it or delete it meanwhile. */
+async function holdSession(ctx: Ctx, id: string, retry: string): Promise<() => Promise<void>> {
+  const lease = await claimSessionRun(ctx.penguinHome, id, `terminal-${randomUUID()}`);
+  if (!lease.acquired) {
+    throw new Error(`Session ${id} is in use by a run in the desktop app or another terminal. ` +
+      `Wait for that run to finish or stop it there, then ${retry}.`);
+  }
+  return lease.release;
+}
+
+/**
+ * The chat of a run, new or continued. A terminal run holds it from here on: `cleanup` receives
+ * the release before anything can fail. Runs inside the app (`ctx.desktop`) are held by their caller.
+ */
 export async function resolveSession(
   ctx: Ctx,
-  providerModel: string,
+  providerModel: () => Promise<string>,
   prompt: string,
+  cleanup: Array<() => unknown>,
 ): Promise<SessionContext> {
-  if (boolFlag(ctx.flags, "no-session")) return { session: undefined, history: [] };
+  if (boolFlag(ctx.flags, "no-session")) return { session: undefined, history: [], activePaths: [] };
 
   let id = stringFlag(ctx.flags, "session") ?? stringFlag(ctx.flags, "resume");
   if (boolFlag(ctx.flags, "continue") && !id) id = await latestSession(ctx);
   if (id && id !== "new") {
+    if (!ctx.desktop) cleanup.push(await holdSession(ctx, id, "try again. To start a new session instead, run penguin without a session option"));
     const session = await loadSession({
       id,
       penguinHome: ctx.penguinHome,
@@ -127,19 +155,25 @@ export async function resolveSession(
     }
     const compacted = compactedMessages(messagesFromEvents, session.events, runtimeLink(session.events)?.startEventIndex ?? 0,
       ctx.desktop?.regenerateAt);
+    const history = sessionHistory(runtimeMessages(session.events, ctx.desktop?.regenerateAt));
+    const activePaths = historyPaths(history, ctx.workspace);
     return compacted.prior
-      ? { session, history: sessionHistory(compacted.messages), priorCompaction: compacted.prior }
-      : { session, history: sessionHistory(runtimeMessages(session.events, ctx.desktop?.regenerateAt)) };
+      ? { session, history: sessionHistory(compacted.messages), activePaths, priorCompaction: compacted.prior }
+      : { session, history, activePaths };
   }
 
+  // Held before it exists, so no other process can find the new chat unheld.
+  const newId = newSessionId();
+  if (!ctx.desktop) cleanup.push(await holdSession(ctx, newId, "try again"));
   const session = await createSession({
+    id: newId,
     workspace: ctx.workspace,
-    model: providerModel,
+    model: await providerModel(),
     penguinHome: ctx.penguinHome,
     title: (prompt || ctx.desktop?.messageAttachments?.[0]?.name || "Code Penguin session").slice(0, 80),
     projectId: ctx.desktop?.projectId,
   });
-  return { session, history: [] };
+  return { session, history: [], activePaths: [] };
 }
 
 /**
@@ -244,7 +278,9 @@ export async function sessionCommand(ctx: Ctx, resumeRun: (ctx: Ctx) => Promise<
       const answer = await askLine(ctx, `Delete ${id}? type the session id: `);
       if (answer.trim() !== id) throw new Error("session deletion cancelled");
     }
-    await deleteSession({ id, penguinHome: ctx.penguinHome });
+    const release = await holdSession(ctx, id, "delete it again");
+    try { await deleteSession({ id, penguinHome: ctx.penguinHome }); }
+    finally { await release(); }
     line(ctx.stdout, `deleted ${id}`);
     return 0;
   }

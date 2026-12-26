@@ -27,7 +27,7 @@ test("Claude Code is a first-class external runtime with vendor-managed MCP", ()
 });
 
 test("turn flags use an explicit session UUID, the selected model and effort, and policy permissions", () => {
-  const fresh = claudeArgs({ policy: "workspace-write", selection: { model: "opus", effort: "high" } }, { id: ID, resume: false });
+  const fresh = claudeArgs({ trusted: true, policy: "workspace-write", selection: { model: "opus", effort: "high" } }, { id: ID, resume: false });
   assert.deepEqual(fresh, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
     "--session-id", ID, "--model", "opus", "--effort", "high", "--permission-mode", "default", "--permission-prompt-tool", "stdio"]);
   const resumed = claudeArgs({ policy: "read-only", selection: { model: "default", effort: "default" } }, { id: ID, resume: true });
@@ -99,6 +99,15 @@ test("the permission callback fails closed under each policy", async () => {
   assert.equal(await decide("workspace-write", "Bash", { command: "ls", cwd: "/tmp" }), "deny");
   assert.equal(await decide("workspace-write", "mcp__github__create_issue", { title: "x" }), "allow");
   assert.equal(asked.at(-1), "mcp__github__create_issue");
+  // Git metadata and hooks: canEdit tells reading from writing.
+  const guarded = (policy) => ({ ...turn(policy), canEdit: async (file, access = "write") => access === "read" || !file.includes("/.git/") });
+  const git = async (tool_name, input) => claudePermission(guarded("workspace-write"), { tool_name, input });
+  assert.equal((await git("Read", { file_path: "/work/.git/HEAD" })).behavior, "allow");
+  for (const tool of ["Write", "Edit", "MultiEdit", "NotebookEdit", "mcp__files__write"]) {
+    const reply = await git(tool, { file_path: "/work/.git/hooks/pre-commit" });
+    assert.equal(reply.behavior, "deny", tool);
+    assert.match(reply.message, /Git metadata, hooks/, tool);
+  }
   // Full Access and abort
   assert.equal(await decide("full-access", "Bash", { command: "rm -rf /tmp/x" }), "allow");
   const aborted = new AbortController();
@@ -201,6 +210,53 @@ test("models come from one shared initialize request and never expose account de
     [["opus", true, ["low", "high"]], ["haiku", false, []]]);
   assert.doesNotMatch(JSON.stringify(first), /private@example/);
   await assert.rejects(claudeRuntime.models(join(root, "unsigned")), { message: CLAUDE_SIGN_IN });
+});
+
+/** The --setting-sources value of every Claude Code process started in `cwd`; undefined when it loads all settings. */
+async function settingSources(cwd) {
+  const launches = (await readFile(join(cwd, ".claude-peer.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line).args);
+  return launches.map((args) => args.includes("--setting-sources") ? args[args.indexOf("--setting-sources") + 1] : undefined);
+}
+
+test("only a trusted project's own Claude Code settings are loaded, under every policy", () => {
+  const args = (turn, resume = false) => claudeArgs(turn, { id: ID, resume });
+  for (const policy of ["read-only", "workspace-write", "full-access"]) {
+    for (const resume of [false, true]) {
+      const trusted = args({ policy, trusted: true }, resume);
+      assert.ok(!trusted.includes("--setting-sources"), `${policy}: a trusted project keeps its settings`);
+      // A caller that states no trust is treated like an untrusted project.
+      for (const turn of [{ policy, trusted: false }, { policy }]) {
+        const untrusted = args(turn, resume);
+        const at = untrusted.indexOf("--setting-sources");
+        assert.deepEqual(untrusted.slice(at, at + 2), ["--setting-sources", "user"], policy);
+        assert.deepEqual(untrusted.toSpliced(at, 2), trusted, "nothing else changes, the user's own MCP servers included");
+      }
+    }
+  }
+});
+
+test("the model list follows the project's trust and never answers from the other cache", async (t) => {
+  const { cwd } = await fixture(t);
+  // At the same time: two probes, not one shared answer.
+  await Promise.all([claudeRuntime.models(cwd, { trusted: true }), claudeRuntime.models(cwd, { trusted: false })]);
+  assert.deepEqual((await settingSources(cwd)).sort(), ["user", undefined]);
+  // From the cache: each answer serves its own trust, and a missing value uses the untrusted one.
+  await claudeRuntime.models(cwd, { trusted: true });
+  await claudeRuntime.models(cwd, { trusted: false });
+  await claudeRuntime.models(cwd);
+  assert.equal((await settingSources(cwd)).length, 2);
+  resetClaudeModelCache();
+  await claudeRuntime.models(cwd);
+  await claudeRuntime.models(cwd, { trusted: true });
+  assert.deepEqual((await settingSources(cwd)).slice(2), ["user", undefined], "an untrusted answer does not serve a trusted project");
+});
+
+test("a turn reaches Claude Code with the project's trust, also when it resumes a session", async (t) => {
+  const { cwd } = await fixture(t);
+  const [threadId] = (await run(cwd, "start")).threads;
+  await run(cwd, "start", { trusted: true, threadId });
+  await run(cwd, "start", { trusted: false, threadId });
+  assert.deepEqual(await settingSources(cwd), ["user", undefined, "user"]);
 });
 
 async function run(cwd, prompt, extra = {}) {

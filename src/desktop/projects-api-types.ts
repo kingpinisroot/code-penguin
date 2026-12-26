@@ -1,6 +1,7 @@
 // PENGUIN: What the project and settings routes get from the server: the context of one request, and a project as the desktop
 // keeps it. Types only: this module emits no code.
 import type { PenguinConfig } from "../config/index.js";
+import type { TrustSubject } from "../config/trust-review.js";
 import type { MemoryFileManager } from "../memory/filesystem.js";
 import type { InstalledPlugin, PluginRegistry } from "../plugins/index.js";
 import type { AgentRuntime } from "../runtime/agent.js";
@@ -68,6 +69,8 @@ export interface ProjectRouteContext {
   mcpNameConfig(name: string): Promise<PenguinConfig>;
   skillCatalogFor(projectId: string | null): Promise<{ skills: CatalogSkill[] }>;
   trustView(target: string): Promise<{ trusted: boolean }>;
+  /** A folder with its trust, as the trust review compares it. */
+  trustSubject(target: string): Promise<TrustSubject>;
   permissionView(session: Session | undefined, requestedProject?: string): Promise<object>;
   /** Results shared by consecutive search requests for a few seconds. */
   cachedBriefly<T>(key: string, load: () => Promise<T>, ttlMs?: number): Promise<T>;

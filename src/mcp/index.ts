@@ -19,6 +19,8 @@ export interface McpServerDef {
   authEnv?: string;
   /** Explicit opt-in to unauthenticated plain HTTP to a non-loopback host. */
   allowCleartextHttp?: boolean;
+  /** Limit of one tool call in milliseconds (src/mcp/limits.ts). */
+  timeoutMs?: number;
   disabled?: boolean;
 }
 

@@ -222,3 +222,23 @@ test("a hook can carry the user's own name, which lists show without the command
   const long = await f.call("/api/hooks", "POST", { projectId: "one", scope: "project", event: "stop", command: "x", name: "n".repeat(81) });
   assert.equal(long.status, 400);
 });
+
+test("a settings file that cannot be read is reported with its path until it is repaired", async (t) => {
+  const f = await fixture(t);
+  const file = join(f.home, "penguin.json");
+  const settings = await readFile(file, "utf8");
+  const routes = ["/api/bootstrap", "/api/hooks", "/api/permissions"];
+  await rm(file);
+  await mkdir(file);
+  for (const route of routes) {
+    const { status, body } = await f.call(route);
+    assert.equal(status, 409, route);
+    assert.equal(body.code, "config_invalid", route);
+    assert.ok(body.error.startsWith(`Cannot read the settings file ${file}: it is a folder.`), body.error);
+  }
+  assert.match(JSON.stringify(await f.run()), /Cannot read the settings file/);
+  assert.equal(f.requests.length, 0, "no model request without the user's rules");
+  await rm(file, { recursive: true });
+  await writeFile(file, settings);
+  for (const route of routes) assert.equal((await f.call(route)).status, 200, route);
+});

@@ -24,7 +24,7 @@ body:
     attributes:
       label: Code Penguin version
       description: Run `penguin version`, or look in the desktop settings.
-      placeholder: "0.6.0"
+      placeholder: "0.6.1"
     validations:
       required: true
   - type: textarea

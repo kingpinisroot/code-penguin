@@ -11,6 +11,7 @@ import { nativeFsSync } from "./native-fs.js";
 const { lstatSync, readlinkSync, realpathSync } = nativeFsSync;
 import type { EnforcementReport, ProcessCompletion, SandboxExecution, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
+import { assertNotGitExecution } from "./git-execution.js";
 import { resolveRuntimeVisibility } from "./runtime.js";
 import { isInside, relativeInside } from "../util/pathContainment.js";
 
@@ -204,9 +205,22 @@ export class SandboxManager {
 
   /**
    * Validate a path a tool intends to mutate. Writes remain confined to the
-   * workspace in every protected mode.
+   * workspace in every protected mode, and never reach what Git runs on the
+   * host: repository metadata, the active hooks folder, included Git config.
    */
   validateWritePath(targetPath: string): void {
+    const place = this.validateWorkspacePath(targetPath);
+    if (this.mode === "off") return;
+    assertNotGitExecution(this.workspaceRoot, place.resolved);
+    if (place.real !== place.resolved) assertNotGitExecution(place.workspace, place.real);
+  }
+
+  /**
+   * Validate that a path lies in the writable workspace, without the Git rules
+   * of `validateWritePath`: for a command's working directory, for reads an
+   * external runtime asks about, and for files the user restores themselves.
+   */
+  validateWorkspacePath(targetPath: string): { resolved: string; real: string; workspace: string } {
     const resolved = path.resolve(targetPath);
     this.assertPathAllowed(resolved);
 
@@ -215,7 +229,8 @@ export class SandboxManager {
     if (this.inPluginRoot(resolved) || this.inPluginRoot(real)) {
       throw new Error(`Sandbox: plugin files are read-only: ${resolved}`);
     }
-    if (this.mode === "off") return;
+    const workspace = realPathOrUndefined(this.workspaceRoot) ?? this.workspaceRoot;
+    if (this.mode === "off") return { resolved, real, workspace };
     if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
 
     if (!isInside(this.workspaceRoot, resolved)) {
@@ -223,10 +238,10 @@ export class SandboxManager {
     }
     // A symlink inside the workspace may point anywhere; the write lands on
     // its real target, which must stay inside the real workspace.
-    const workspace = realPathOrUndefined(this.workspaceRoot) ?? this.workspaceRoot;
     if (!isInside(workspace, real)) {
       throw new Error(`Sandbox: path resolves outside workspace (${this.mode}): ${resolved} -> ${real}`);
     }
+    return { resolved, real, workspace };
   }
 
   /** Real path of `resolved` with symlinks followed, checked against the deny list. */

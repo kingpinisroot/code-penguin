@@ -79,7 +79,7 @@ export interface AcpProfile {
    * `penguinShell`: the turn runs commands through Penguin's sandboxed shell tool,
    * so the agent's own shell should be turned off.
    */
-  env?(policy: RuntimePolicy, options?: { penguinShell?: boolean }): Record<string, string | undefined> | undefined;
+  env?(policy: RuntimePolicy, options?: { penguinShell?: boolean; trusted?: boolean }): Record<string, string | undefined> | undefined;
   /** Vendor `_meta` sent in `clientCapabilities` (never `fs` or `terminal`). */
   clientMeta?: Record<string, unknown>;
   /** The session mode to select for a policy, when the session advertises it. */
@@ -106,10 +106,10 @@ export interface AcpProfile {
 
 export type Rpc = ReturnType<typeof runtimeRpc>;
 
-export async function connect(profile: AcpProfile, cwd: string, policy: RuntimePolicy, args: string[], penguinShell = false) {
+export async function connect(profile: AcpProfile, cwd: string, policy: RuntimePolicy, args: string[], penguinShell = false, trusted = false) {
   const command = await runtimeExecutable(profile.command, profile.searchDirectories);
   if (!command) throw new Error(profile.missing);
-  return runtimeRpc({ command, args, cwd, acp: true, environment: profile.environment, env: profile.env?.(policy, { penguinShell }) });
+  return runtimeRpc({ command, args, cwd, acp: true, environment: profile.environment, env: profile.env?.(policy, { penguinShell, trusted }) });
 }
 
 /** Whether the turn's orchestrator server offers Penguin's sandboxed shell (never under Full Access). */

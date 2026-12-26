@@ -284,3 +284,26 @@ test("prompt files come from the git root down to the workspace and the active f
   // Project files off means none of them, from any folder.
   assert.deepEqual((await manager.loadPromptFiles(workspace, undefined, false, true, ["src/ui/button.ts"])).project, {});
 });
+
+test("the nested folder limit counts folders with instructions and keeps those of the newest paths", async (t) => {
+  await useTempHome(t);
+  const workspace = await tempDir(t, "penguin-nested-");
+  const folder = (index) => `m${String(index).padStart(2, "0")}`;
+  for (let index = 0; index < 18; index++) {
+    await fs.mkdir(path.join(workspace, folder(index), "src"), { recursive: true });
+    await fs.writeFile(path.join(workspace, folder(index), "src", "AGENTS.md"), `rules ${index}`, "utf8");
+  }
+  const load = (indexes) => new MemoryFileManager().loadPromptFiles(workspace, undefined, true, true,
+    indexes.map((index) => `${folder(index)}/src/a.ts`));
+  const names = (indexes) => indexes.map((index) => `${folder(index)}/src/AGENTS.md`);
+  const range = (from, to) => Array.from({ length: to - from }, (_, index) => from + index);
+
+  // Sixteen folders with instructions fit, although their sixteen parent folders have none.
+  const fitting = await load(range(0, 16));
+  assert.deepEqual([Object.keys(fitting.project), fitting.omitted], [names(range(0, 16)), false]);
+  const over = await load(range(0, 18));
+  assert.deepEqual([Object.keys(over.project), over.omitted], [names(range(2, 18)), true]);
+  // Touched again, the oldest folder is the newest.
+  const again = await load([...range(1, 18), 0]);
+  assert.deepEqual(Object.keys(again.project), names([0, ...range(3, 18)]));
+});

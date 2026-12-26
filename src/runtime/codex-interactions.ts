@@ -61,9 +61,10 @@ async function scopedPermissions(turn: RuntimeTurn, params: RpcObject) {
   if (turn.policy === "read-only" && paths.write.length) return;
   const targets = [...paths.read, ...paths.write];
   if (targets.length > 64) return;
-  for (const file of targets) {
+  for (const [index, file] of targets.entries()) {
     if (!path.isAbsolute(file) || path.normalize(file) !== file) return;
-    if (restricted && (!isInside(turn.cwd, file) || !await turn.canEdit(file))) return;
+    const access = index < paths.read.length ? "read" : "write";
+    if (restricted && (!isInside(turn.cwd, file) || !await turn.canEdit(file, access))) return;
   }
   if (targets.length) permissions.fileSystem = {
     read: fs.read ?? null, write: fs.write ?? null, ...(entries.length ? { entries } : {}),

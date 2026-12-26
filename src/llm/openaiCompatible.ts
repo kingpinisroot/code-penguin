@@ -4,7 +4,7 @@
 // global fetch and AbortSignal.timeout only.
 
 import { randomUUID } from "node:crypto";
-import { openAiCacheUsage, openAiReasoningTokens, parseRateLimitHeaders, withRateLimits } from "./usage.js";
+import { openAiCacheUsage, openAiReasoningTokens, parseRateLimitHeaders, rateLimitReset, withRateLimits } from "./usage.js";
 import { attachedImages, inlineImages } from "./images.js";
 import { appendReasoning, validateMaxTokens } from "./provider.js";
 import type {
@@ -188,7 +188,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
       if (!res.ok) {
         const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
         const safeBody = await readResponseText(res, this.apiKey);
-        throw new ProviderHttpError(res.status, safeBody, retryAfterMs);
+        throw new ProviderHttpError(res.status, safeBody, retryAfterMs, rateLimitReset(res.headers));
       }
 
       const rateLimits = parseRateLimitHeaders(res.headers);
@@ -213,7 +213,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
           decodedBytes += Buffer.byteLength(text, "utf8");
           if (decodedBytes > MAX_DECODED_RESPONSE_BYTES) throw new ProviderResponseError("Provider response exceeds the decoded size limit.");
         };
-        for await (const event of readProviderEvents(res, () => deadline.touch(), { onDone: () => { sawDone = true; } })) {
+        for await (const event of readProviderEvents(res, () => deadline.touch(), { secret: this.apiKey, onDone: () => { sawDone = true; } })) {
           if (typeof event.model === "string") actualModel = event.model;
           contextWindow = numOrUndef(event.context_window) ?? contextWindow;
           usage = event.usage ?? usage;

@@ -13,6 +13,7 @@
 import { readTextFile } from "../util/fsx.js";
 import fs from "node:fs/promises";
 import path from "node:path";
+import type { ChatMessage } from "../llm/provider.js";
 import { matchesAnyGlob, compileGlob, normalizeRelativePath } from "../util/glob.js";
 
 export type RuleActivation = "always" | "path" | "agent" | "manual";
@@ -149,30 +150,38 @@ export function workspaceRelative(workspace: string, file: string): string | und
   return normalized;
 }
 
+/**
+ * Choose the rules for the prompt. `activePaths` lists the touched files, oldest first: when the active rules exceed the inline
+ * budget, rules for every request stay first, then those of the files touched last.
+ */
 export function selectRules(
   rules: readonly InstructionRule[],
   activePaths: Iterable<string>,
   manual: readonly string[] = [],
 ): RuleSelection {
-  const touched = [...activePaths];
+  const touched = [...activePaths].map(normalizeRelativePath);
+  // Compiled once per rule: a long chat has touched many files.
+  const lastMatch = (patterns: readonly string[]) => {
+    const globs = patterns.map((pattern) => compileGlob(pattern));
+    return touched.findLastIndex((file) => globs.some((glob) => glob.test(file)));
+  };
   const requested = new Set(manual);
-  const inline: InstructionRule[] = [];
+  const active: Array<{ rule: InstructionRule; touchedAt: number }> = [];
   const requestable: InstructionRule[] = [];
-  const omitted: string[] = [];
-  let bytes = 0;
   for (const rule of rules) {
-    const active = requested.has(rule.id) || rule.activation === "always" ||
-      (rule.activation === "path" && touched.some((file) => matchesAnyGlob(file, rule.paths)));
-    if (!active) {
-      if (rule.activation === "agent") requestable.push(rule);
-      continue;
-    }
-    const size = Buffer.byteLength(rule.body);
-    if (bytes + size > RULE_LIMITS.inlineBytes) { omitted.push(rule.id); continue; }
-    bytes += size;
-    inline.push(rule);
+    const touchedAt = requested.has(rule.id) || rule.activation === "always" ? touched.length
+      : rule.activation === "path" ? lastMatch(rule.paths) : -1;
+    if (touchedAt >= 0) active.push({ rule, touchedAt });
+    else if (rule.activation === "agent") requestable.push(rule);
   }
-  return { inline, requestable, omitted };
+  const omitted = new Set<string>();
+  let bytes = 0;
+  for (const { rule } of [...active].sort((a, b) => b.touchedAt - a.touchedAt)) {
+    const size = Buffer.byteLength(rule.body);
+    if (bytes + size > RULE_LIMITS.inlineBytes) omitted.add(rule.id);
+    else bytes += size;
+  }
+  return { inline: active.map(({ rule }) => rule).filter(({ id }) => !omitted.has(id)), requestable, omitted: [...omitted] };
 }
 
 /** True when a path-scoped skill or rule applies to any touched path. Unscoped entries always apply. */
@@ -202,4 +211,23 @@ export function touchedPaths(tool: string, args: Record<string, unknown>, worksp
     for (const match of args.patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)) add(match[1].trim());
   }
   return found;
+}
+
+/**
+ * Workspace paths that earlier messages of a chat worked on, oldest first: attached files and the paths of successful calls.
+ * A continued chat starts with them, so its system prompt keeps the instructions its last request had.
+ */
+export function historyPaths(messages: readonly ChatMessage[], workspace: string): string[] {
+  const paths = new Set<string>();
+  const note = (files: readonly string[]) => { for (const file of files) { paths.delete(file); paths.add(file); } };
+  let calls = new Map<string, string[]>();
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      calls = new Map(message.toolCalls?.map((call) => [call.id, touchedPaths(call.name, call.args, workspace)]));
+    } else if (message.role === "tool") {
+      // Failed, skipped and interrupted calls are stored as {"error":…}; they activate nothing in a run either.
+      if (!message.content.startsWith('{"error":')) note(calls.get(message.toolCallId ?? "") ?? []);
+    } else note((message.attachments ?? []).flatMap((source) => workspaceRelative(workspace, source.path) ?? []));
+  }
+  return [...paths];
 }

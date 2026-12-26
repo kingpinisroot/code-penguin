@@ -6,6 +6,7 @@
 import type { ModelPrice } from "../config/index.js";
 import type { GuidanceQueue } from "../core/guidance.js";
 import type { InteractionResponse } from "../runtime/agent.js";
+import type { RunEnd } from "../sessions/run-end.js";
 import { CostAccumulator, type CostEstimate } from "../usage/cost.js";
 import type { ApprovalRisk } from "./approval-cache.js";
 import { RequestError } from "./request.js";
@@ -264,8 +265,8 @@ export interface EndedRun {
   endedAt: number;
   status: "ended";
   runtime: string | null;
-  /** Set once the run's `finished` event was sent. */
-  outcome: { code: number; stopped: boolean; paused?: boolean; error?: string } | null;
+  /** Set once the run's `finished` event was sent. A failed run has the `end` that its chat recorded. */
+  outcome: { code: number; stopped: boolean; paused?: boolean; error?: string; end?: RunEnd } | null;
   lastSeq: number;
   /** Token, context and cost figures, when the run reported any. */
   telemetry?: RunTelemetry;

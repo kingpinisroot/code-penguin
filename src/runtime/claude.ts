@@ -15,7 +15,7 @@ import path from "node:path";
 import { readAttachedImage } from "../llm/images.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import { claudeCapabilities } from "./capabilities.js";
-import { defineRuntime, type RuntimeModel, type RuntimeOrchestratorMcp, type RuntimePolicy, type RuntimeTerminal,
+import { defineRuntime, type PathAccess, type RuntimeModel, type RuntimeOrchestratorMcp, type RuntimePolicy, type RuntimeTerminal,
   type RuntimeTurn } from "./agent.js";
 import { inside } from "./acp.js";
 import { ClaudeControlError, claudeTransport, type ClaudeTransport } from "./claude-protocol.js";
@@ -84,8 +84,16 @@ function claudeModeArgs(turn: Pick<RuntimeTurn, "policy" | "selection">): string
   return Object.keys(settings).length ? ["--settings", JSON.stringify(settings)] : [];
 }
 
+/**
+ * Claude Code starts a project's hooks and `.mcp.json` servers on its own, for a model list as well as for a turn.
+ * Without trust it loads the user's own settings only, which also leaves out the project's CLAUDE.md and skills.
+ */
+function claudeSourceArgs(trusted: boolean | undefined): string[] {
+  return trusted === true ? [] : ["--setting-sources", "user"];
+}
+
 /** The full argument list for one turn. `mcpConfig` is the delegation server file (see writeMcpConfig). */
-export function claudeArgs(turn: Pick<RuntimeTurn, "policy" | "selection" | "orchestratorMcp">, session: { id: string; resume: boolean },
+export function claudeArgs(turn: Pick<RuntimeTurn, "policy" | "selection" | "orchestratorMcp" | "trusted">, session: { id: string; resume: boolean },
   mcpConfig?: string): string[] {
   const model = turn.selection?.model;
   const effort = turn.selection?.effort;
@@ -97,6 +105,7 @@ export function claudeArgs(turn: Pick<RuntimeTurn, "policy" | "selection" | "orc
     ...(session.resume ? ["--resume", session.id] : ["--session-id", session.id]),
     ...(model && model !== "default" ? ["--model", model] : []),
     ...(effort && effort !== "default" ? ["--effort", effort] : []),
+    ...claudeSourceArgs(turn.trusted),
     ...claudeModeArgs(turn),
     ...claudePermissionArgs(turn.policy, offersPenguinShell(turn.orchestratorMcp)),
     ...(mcpConfig && allowedOrchestratorTools.length
@@ -145,9 +154,13 @@ export async function claudePermission(turn: Pick<RuntimeTurn, "cwd" | "policy" 
   }
   const paths = rawPaths.map((value) => path.resolve(turn.cwd, value));
   const realCwd = await realpath(turn.cwd).catch(() => path.resolve(turn.cwd));
-  const scoped = (await Promise.all(paths.map(async (file) =>
-    (inside(turn.cwd, file) || inside(realCwd, file)) && await turn.canEdit(file)))).every(Boolean);
-  if (!scoped) return deny("Penguin only allows access inside the workspace in this session.");
+  const permitted = async (access: PathAccess) => (await Promise.all(paths.map(async (file) =>
+    (inside(turn.cwd, file) || inside(realCwd, file)) && await turn.canEdit(file, access)))).every(Boolean);
+  if (!await permitted("read")) return deny("Penguin only allows access inside the workspace in this session.");
+  // A command names its working directory only, and asks below. Any other tool that is not known to read may write there.
+  if (!READ_TOOLS.has(name) && name !== "Bash" && !await permitted("write")) {
+    return deny("Penguin protects Git metadata, hooks and included Git configuration in this session. Only the user can change them.");
+  }
   if (name === "Glob" && typeof input.pattern === "string" &&
       (input.pattern.startsWith("/") || input.pattern.startsWith("~") || /(?:^|[\\/])\.\.(?:$|[\\/])/.test(input.pattern))) {
     return deny("Penguin only allows access inside the workspace in this session.");
@@ -231,9 +244,10 @@ export function resetClaudeModelCache() {
 }
 
 /** One `initialize` control request, no prompt, then close. Failures are not cached. */
-async function probeModels(cwd: string): Promise<RuntimeModel[]> {
+async function probeModels(cwd: string, trusted: boolean): Promise<RuntimeModel[]> {
   // Asking with Fast mode on makes the CLI report whether the account may use it. No prompt is sent, so nothing is billed.
-  const transport = claudeTransport({ command: await claudeCommand(), args: [...BASE_ARGS, "--settings", '{"fastMode":true}'], cwd });
+  const transport = claudeTransport({ command: await claudeCommand(), cwd,
+    args: [...BASE_ARGS, ...claudeSourceArgs(trusted), "--settings", '{"fastMode":true}'] });
   try {
     const disconnected = new Promise<never>((_resolve, reject) => transport.disconnected(reject));
     let response = await Promise.race([transport.request("initialize", {}, CLAUDE_MODEL_PROBE.timeoutMs), disconnected]);
@@ -254,18 +268,20 @@ async function probeModels(cwd: string): Promise<RuntimeModel[]> {
   }
 }
 
-async function catalogModels(cwd: string): Promise<RuntimeModel[]> {
-  const cached = modelCache.get(cwd);
+async function catalogModels(cwd: string, trusted: boolean): Promise<RuntimeModel[]> {
+  // A project's settings can change the list, so a trusted and an untrusted answer never stand in for each other.
+  const key = `${trusted ? "trusted" : "untrusted"}:${cwd}`;
+  const cached = modelCache.get(key);
   if (cached && Date.now() - cached.at < CLAUDE_MODEL_PROBE.cacheMs) return cached.models;
-  let pending = modelProbes.get(cwd);
+  let pending = modelProbes.get(key);
   if (!pending) {
-    pending = probeModels(cwd).then((models) => {
-      modelCache.delete(cwd);
-      modelCache.set(cwd, { at: Date.now(), models });
+    pending = probeModels(cwd, trusted).then((models) => {
+      modelCache.delete(key);
+      modelCache.set(key, { at: Date.now(), models });
       while (modelCache.size > CLAUDE_MODEL_PROBE.maxEntries) modelCache.delete(modelCache.keys().next().value!);
       return models;
-    }).finally(() => modelProbes.delete(cwd));
-    modelProbes.set(cwd, pending);
+    }).finally(() => modelProbes.delete(key));
+    modelProbes.set(key, pending);
   }
   return pending;
 }
@@ -419,8 +435,8 @@ export const claudeRuntime = defineRuntime({
   command: "claude",
   searchDirectories: [".claude/local"],
   loginCommand: "claude auth login",
-  async models(cwd) {
-    return catalogModels(cwd);
+  async models(cwd, context) {
+    return catalogModels(cwd, context?.trusted === true);
   },
   run: runClaude,
 });

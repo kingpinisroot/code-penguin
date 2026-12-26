@@ -102,7 +102,7 @@ export function summarizeTokenUsage(events: readonly SessionEvent[]): SessionTok
   const result: SessionTokenUsage = { reported: {}, estimated: {}, legacy: {}, availability: "unavailable" };
   const add = (target: Record<string, number>, source: unknown) => {
     if (!isPlainObject(source)) return;
-    for (const key of ["promptTokens", "completionTokens", "totalTokens", "cachedInputTokens", "reasoningOutputTokens"]) {
+    for (const key of ["promptTokens", "completionTokens", "totalTokens", "cachedInputTokens", "cacheCreationInputTokens", "reasoningOutputTokens"]) {
       const value = source[key];
       if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
         target[key] = (target[key] ?? 0) + value;

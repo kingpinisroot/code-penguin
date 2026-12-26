@@ -28,7 +28,7 @@ import type { McpManager } from "../mcp/client.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import type { AgentRuntime, ExternalRuntimeId, InteractionResponse, RuntimeInteraction, RuntimeMcpHttpServer,
   RuntimeModel, RuntimeOrchestrator, RuntimeOrchestratorMcp, RuntimePolicy, RuntimeId,
-  RuntimeToolset } from "../runtime/agent.js";
+  RuntimeToolset, RuntimeTurn } from "../runtime/agent.js";
 import { MAX_CONCURRENT_DELEGATES, MAX_QUEUED_DELEGATES } from "../runtime/orchestrator-tools.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import type { SubagentDef } from "../subagents/index.js";
@@ -71,11 +71,17 @@ export interface OrchestratorOptions {
   parent: { runtime: RuntimeId; provider?: string; model?: string; effort?: string };
   policy: RuntimePolicy;
   workspace: string;
+  /**
+   * Whether the user trusts `workspace` right now (RuntimeTurn.trusted). Asked before each start of a delegate's or model list's
+   * CLI, never kept: trust can be revoked during the run. Throws while changed project settings wait for a review. Without it
+   * the project counts as untrusted.
+   */
+  trusted?(): Promise<boolean>;
   /** The lead run's stop signal. */
   signal: AbortSignal;
   sessionId(): string | undefined;
   transcripts?: Pick<SubagentTranscriptStore, "save">;
-  canEdit(file: string): Promise<boolean>;
+  canEdit: RuntimeTurn["canEdit"];
   approve(request: ToolApprovalRequest): Promise<boolean>;
   interact?(request: RuntimeInteraction): Promise<InteractionResponse>;
   /** Penguin API providers with their models (providerModels grouped by provider). */
@@ -87,7 +93,7 @@ export interface OrchestratorOptions {
   /** External runtimes that may be delegated to. */
   runtimes: Partial<Record<ExternalRuntimeId, AgentRuntime>>;
   installed?(runtime: AgentRuntime): Promise<boolean>;
-  /** Model catalog of an external runtime (defaults to runtime.models(workspace)). */
+  /** Model catalog of an external runtime (defaults to runtime.models(workspace, { trusted })). */
   catalog?(runtime: AgentRuntime): Promise<RuntimeModel[]>;
   /**
    * User MCP servers enabled for a shared-https runtime, with their secrets for

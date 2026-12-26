@@ -10,6 +10,7 @@ import {
   getConfigValue,
   setConfigValue,
   saveProjectConfig,
+  readUserSettings,
   saveUserConfig,
   DEFAULT_CONFIG,
   ConfigError,
@@ -270,6 +271,14 @@ test("the remote cleartext MCP opt-in is a boolean on HTTP servers only", async 
   }
 });
 
+test("an MCP server's tool call limit is a whole number of milliseconds within bounds", async () => {
+  const load = (timeoutMs) => loadConfig({ overrides: { mcpServers: { slow: { transport: "stdio", command: "node", timeoutMs } } } });
+  assert.equal((await load(600_000)).mcpServers.slow.timeoutMs, 600_000);
+  for (const timeoutMs of ["600000", 0, 999, 3_600_001, 1500.5, null]) {
+    await assert.rejects(load(timeoutMs), /"slow" timeoutMs must be an integer between 1000 and 3600000/);
+  }
+});
+
 test("loadConfig validates negative maxTurns", async () => {
   await assert.rejects(
     loadConfig({ overrides: { maxTurns: -5 } }),
@@ -285,6 +294,42 @@ test("loadConfig reports malformed JSON with file path", async () => {
     loadConfig({ penguinHome: home }),
     (err) => err instanceof ConfigError && String(err).includes("penguin.json"),
   );
+});
+
+test("only a missing user settings file is skipped; one that cannot be read stops with its path", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  const file = path.join(home, "penguin.json");
+  const refused = async (reason) => {
+    for (const read of [() => loadConfig({ penguinHome: home, env: {} }), () => readUserSettings(home)]) {
+      await assert.rejects(read(), (error) => {
+        assert.ok(error instanceof ConfigError, String(error));
+        assert.ok(error.message.includes(file), error.message);
+        assert.match(error.message, reason);
+        assert.match(error.message, /Make the file readable or move it away/);
+        return true;
+      });
+    }
+  };
+  assert.deepEqual((await loadConfig({ penguinHome: home, env: {} })).permissions, DEFAULT_CONFIG.permissions);
+  assert.deepEqual(await readUserSettings(home), { version: 1 });
+
+  await fs.mkdir(file);
+  await refused(/it is a folder/);
+  await fs.rmdir(file);
+
+  if (process.platform === "win32") return;
+  await fs.symlink(path.join(home, "gone.json"), file);
+  await refused(/links to a file that does not exist/);
+  await fs.rm(file);
+
+  // Root reads every file, so the permission case only exists for other users.
+  if (process.getuid() === 0) return;
+  await fs.writeFile(file, JSON.stringify({ version: 1, permissions: { rules: [{ tool: "bash", pattern: "^git push", action: "deny" }] } }));
+  await fs.chmod(file, 0o000);
+  await refused(/permission denied/);
+  await fs.chmod(file, 0o600);
+  assert.equal((await loadConfig({ penguinHome: home, env: {} })).permissions.rules.length, 1);
 });
 
 test("loadConfig does not store secret values (apiKeyEnv only)", async () => {
@@ -438,7 +483,7 @@ test("project trust persists owner-only, matches folders and parents, and treats
   const realFolder = await fs.realpath(folder);
   const before = await projectTrust(home, folder, { env: {} });
   assert.deepEqual(before, {
-    workspace: realFolder, trusted: false, source: null, folder: null, environment: false, canRevoke: false,
+    workspace: realFolder, trusted: false, source: null, folder: null, trustedAt: null, environment: false, canRevoke: false,
   });
   assert.deepEqual(await readTrustedProjects(home), []);
 
@@ -456,11 +501,11 @@ test("project trust persists owner-only, matches folders and parents, and treats
   assert.equal(again[0].path, realFolder);
 
   assert.deepEqual(await projectTrust(home, folder, { env: {} }), {
-    workspace: realFolder, trusted: true, source: "folder", folder: realFolder, environment: false, canRevoke: true,
+    workspace: realFolder, trusted: true, source: "folder", folder: realFolder, trustedAt: again[0].trustedAt, environment: false, canRevoke: true,
   });
   const nestedReal = await fs.realpath(nested);
   assert.deepEqual(await projectTrust(home, nested, { env: {} }), {
-    workspace: nestedReal, trusted: true, source: "parent", folder: realFolder, environment: false, canRevoke: true,
+    workspace: nestedReal, trusted: true, source: "parent", folder: realFolder, trustedAt: again[0].trustedAt, environment: false, canRevoke: true,
   });
   const siblingReal = await fs.realpath(sibling);
   assert.equal((await projectTrust(home, sibling, { env: {} })).trusted, false);

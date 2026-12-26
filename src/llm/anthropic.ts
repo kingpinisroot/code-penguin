@@ -5,7 +5,7 @@
 // blocks inside a user message. This provider translates the normalized
 // conversation into that shape.
 
-import { anthropicCacheUsage, parseRateLimitHeaders, withRateLimits } from "./usage.js";
+import { anthropicCacheUsage, parseRateLimitHeaders, rateLimitReset, withRateLimits } from "./usage.js";
 import { attachedImages, inlineImages } from "./images.js";
 import { appendReasoning, validateMaxTokens } from "./provider.js";
 import type {
@@ -139,6 +139,8 @@ export class AnthropicProvider implements LlmProvider {
       max_tokens: validateMaxTokens(req.maxTokens) ?? this.maxTokens,
       messages,
     };
+    // Compatible gateways may reject automatic caching. Only opt in on Anthropic's own endpoint.
+    if (new URL(this.messagesUrl).origin === "https://api.anthropic.com") body.cache_control = { type: "ephemeral" };
     if (system) body.system = system;
     const reasoning = reasoningSetting(this.id, model, req.reasoning,
       req.reasoningOptions ?? documentedReasoning(this.baseUrl, model), req.requireReasoningEffort);
@@ -188,7 +190,7 @@ export class AnthropicProvider implements LlmProvider {
       if (!res.ok) {
         const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
         const safeBody = await readResponseText(res, this.apiKey);
-        throw new ProviderHttpError(res.status, safeBody, retryAfterMs);
+        throw new ProviderHttpError(res.status, safeBody, retryAfterMs, rateLimitReset(res.headers));
       }
 
       const rateLimits = parseRateLimitHeaders(res.headers);
@@ -219,7 +221,7 @@ export class AnthropicProvider implements LlmProvider {
       const progress = new ToolCallProgressTracker({ onStatus: req.onStatus, attempt, maxAttempts });
       let actualModel: string | undefined;
       let contextWindow: number | undefined;
-      for await (const event of readProviderEvents(res, () => deadline.touch())) {
+      for await (const event of readProviderEvents(res, () => deadline.touch(), { secret: this.apiKey })) {
         const index = blockIndex(event.index);
         if (event.type === "message_start") {
           const message = isRecord(event.message) ? event.message : undefined;

@@ -16,7 +16,7 @@ const fixedKeys = new Set<string>(["send", "newline", "older", "newer", "escape"
 
 type KeyboardDeps = Pick<AppContext,
   "state" | "request" | "notice" | "modal" | "chatFind" | "activeProject" | "permissionSave" | "settings" | "models" | "chat" | "composer" |
-  "sidebar" | "runtimePicker" | "permissions" | "hub" | "palettes" | "dictation" | "openCommandPalette" | "workbench">;
+  "sidebar" | "runtimePicker" | "permissions" | "approvals" | "hub" | "palettes" | "dictation" | "openCommandPalette" | "workbench">;
 
 export function mountAppKeyboard(deps: KeyboardDeps) {
   const { state, request, notice, modal, chatFind, activeProject } = deps;
@@ -344,7 +344,8 @@ export function mountAppKeyboard(deps: KeyboardDeps) {
       event.preventDefault();
       closeMentions();
       deps.palettes.closeSlash();
-      if (cycle) return cyclePermission();
+      // Permissions are locked during a run, so the key leads to the request that waits for an answer.
+      if (cycle) return deps.approvals.focusApproval() ? undefined : cyclePermission();
       if (matchesKey(event, "history")) return deps.composer.openPromptHistory();
       const draft = deps.composer.snapshotPrompt();
       deps.composer.clearRecall();

@@ -17,6 +17,8 @@ function decodeText(data: Buffer): string | undefined {
   try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data); } catch { return undefined; }
 }
 
+const modeOf = ({ state }: ReadState) => state.exists && !("gap" in state) ? state.mode : undefined;
+const sameState = (a: ReadState, b: ReadState) => (sameContent(a.state, b.state) ?? a.stamp === b.stamp) && modeOf(a) === modeOf(b);
 const changeStatusOf = (before: CheckpointFileState, after: CheckpointFileState): CheckpointFileStatus =>
   !before.exists ? "added" : !after.exists ? "deleted" : "modified";
 
@@ -45,10 +47,20 @@ interface RecordedTurn {
   writing: boolean;
 }
 
+interface PendingFile {
+  absolute: string;
+  /** null for a file the turn already tracks. */
+  before: ReadState | null;
+  /** Set when a hook of the call changed the file: the state it left, without the content. `before` is from before the hook. */
+  hooked?: ReadState;
+}
+
 interface PendingCall {
-  files: Map<string, { absolute: string; before: ReadState | null }>;
+  files: Map<string, PendingFile>;
   /** Targets beyond the file limit, by path. */
   overflow: string[];
+  /** The files were read before the call's hooks, which may still change them or name other targets. */
+  prepared: boolean;
 }
 
 /** Bytes one event handler may still read before it returns. */
@@ -60,16 +72,18 @@ export interface CheckpointTurn { eventIndex: number; timestamp: string }
 
 /**
  * Records the checkpoints of one native run. `observe` wraps the runtime: file
- * states are read on `tool_start` (and again after an approval wait), before
- * the tool runs, and compared once it ended. The first state seen in a turn
- * stays its "before". A new user message (prompt or guidance) begins a new
- * turn. Failures here never affect the run.
+ * states are read on `tool_prepare` (before the call's hooks), on `tool_start`
+ * (with the arguments the hooks left) and again after an approval wait, before
+ * the tool runs, and compared once it ended. What the hooks did to the call's
+ * files belongs to the turn. The first state seen in a turn stays its
+ * "before". A new user message (prompt or guidance) begins a new turn.
+ * Failures here never affect the run.
  */
 export class TurnCheckpointRecorder {
   private readonly root: string | undefined;
   private boundary: CheckpointTurn | undefined;
   private turn: RecordedTurn | undefined;
-  /** File states before each open tool call; null for files the turn already tracks. */
+  /** File states before each open tool call. */
   private readonly pending = new Map<string, PendingCall>();
   private chain: Promise<void> = Promise.resolve();
 
@@ -103,7 +117,8 @@ export class TurnCheckpointRecorder {
   }
 
   private onEvent(event: RuntimeEvent): void {
-    if (event.type === "activity" && event.nativeEvent) {
+    if (event.type === "tool_prepare") this.capture(event.id, event.name, event.args, true);
+    else if (event.type === "activity" && event.nativeEvent) {
       const data = (event.nativeEvent.data ?? {}) as Record<string, unknown>;
       if (typeof data.id !== "string") return;
       if (event.nativeEvent.type === "tool_start") this.capture(data.id, data.name, data.args);
@@ -122,9 +137,11 @@ export class TurnCheckpointRecorder {
 
   /** An approval can wait for minutes: the state that counts is the one when it was granted. */
   private onDecision(request: ToolApprovalRequest, allowed: boolean): void {
-    if (!request.callId || !this.pending.has(request.callId)) return;
+    const call = request.callId ? this.pending.get(request.callId) : undefined;
+    if (!request.callId || !call) return;
     if (allowed) this.capture(request.callId, request.tool, request.args);
-    else this.pending.delete(request.callId);
+    // The tool does not run, but its hooks did.
+    else this.pending.set(request.callId, { files: this.hookChanges(call, callBudget()), overflow: [], prepared: false });
   }
 
   private currentTurn(): RecordedTurn | undefined {
@@ -144,26 +161,55 @@ export class TurnCheckpointRecorder {
     return CHECKPOINT_LIMITS.checkpointBytes - used;
   }
 
-  private capture(callId: string, tool: unknown, args: unknown): void {
+  private capture(callId: string, tool: unknown, args: unknown, prepared = false): void {
     if (!this.root || typeof tool !== "string" || !CHANGE_TOOLS.has(tool) || !args || typeof args !== "object") return;
     const turn = this.currentTurn();
     if (!turn) return;
     const files: PendingCall["files"] = new Map();
     const overflow: string[] = [];
     const budget = callBudget();
-    const earlier = this.pending.get(callId)?.files;
-    this.pending.set(callId, { files, overflow });
+    const earlier = this.pending.get(callId);
+    this.pending.set(callId, { files, overflow, prepared });
     for (const input of new Set(changeTargets(tool, args as Record<string, unknown>).flatMap(({ from, to }) => [from, to]))) {
       const target = locateInside(this.root, input);
       if (!target || files.has(target.relative) || turn.omitted.has(target.relative) || this.options.isDenied(target.absolute)) continue;
       if (files.size >= CHECKPOINT_LIMITS.files) { overflow.push(target.relative); continue; }
-      files.set(target.relative, { absolute: target.absolute, before: turn.files.has(target.relative) ? null
-        : this.readBefore(target.absolute, budget, earlier?.get(target.relative)?.before) });
+      const known = earlier?.files.get(target.relative);
+      files.set(target.relative, turn.files.has(target.relative) ? { absolute: target.absolute, before: null }
+        : known?.before ? this.readAgain(known, known.before, earlier!.prepared, budget)
+          : { absolute: target.absolute, before: this.readBefore(target.absolute, budget) });
     }
+    if (!earlier) return;
+    // A hook may have changed a file and then sent the tool to another one.
+    for (const [relative, file] of this.hookChanges(earlier, budget, files)) files.set(relative, file);
+  }
+
+  /** The files a hook of the call changed and nobody else since, except those in `skip`. */
+  private hookChanges({ files, prepared }: PendingCall, budget: ReadBudget, skip?: ReadonlyMap<string, unknown>): PendingCall["files"] {
+    const changed: PendingCall["files"] = new Map();
+    for (const [relative, file] of files) {
+      if (!file.before || skip?.has(relative) || !(prepared || file.hooked)) continue;
+      const current = this.readAgain(file, file.before, prepared, budget);
+      if (current.hooked) changed.set(relative, current);
+    }
+    return changed;
+  }
+
+  /**
+   * A file that was already read for this call, as the tool finds it now. A change while the hooks ran (`prepared`) is
+   * theirs. A later one was made by someone else during an approval wait, and undoing the turn must not undo that.
+   */
+  private readAgain(file: PendingFile, before: ReadState, prepared: boolean, budget: ReadBudget): PendingFile {
+    const { absolute, hooked } = file;
+    const now = this.readBefore(absolute, budget, hooked ?? before);
+    if (hooked && sameState(hooked, now)) return file;
+    if (!prepared || sameState(before, now)) return { absolute, before: now };
+    delete now.data;
+    return { absolute, before, hooked: now };
   }
 
   /** The state before a call. A read from before its approval is used again while the file is unchanged. */
-  private readBefore(absolute: string, budget: ReadBudget, earlier: ReadState | null | undefined): ReadState {
+  private readBefore(absolute: string, budget: ReadBudget, earlier?: ReadState): ReadState {
     if (earlier?.settled && earlier.stamp === pathStamp(absolute)) return earlier;
     const before = readFileState(this.root!, absolute, Math.min(budget.left, this.remainingBytes()));
     budget.left -= before.data?.length ?? 0;

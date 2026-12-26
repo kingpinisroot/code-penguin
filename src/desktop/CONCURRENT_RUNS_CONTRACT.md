@@ -111,7 +111,8 @@ The running conversation itself stays protected: its model, reasoning effort, pe
 ## Cleanup
 
 - **Stop**: only the named run ends. Its open approvals are denied, its browser binding and lease are released, and its stream ends with `finished { stopped: true }`.
-- **Failure**: only the failing run ends, with `error` and `finished { code ≠ 0 }`. The conversation is free again at once.
+- **Failure**: only the failing run ends, with `error` and `finished { code ≠ 0, end }`. `end` is the recorded `RunEnd` (see `TURN_LIMIT_CONTRACT.md`), which the chat returns again when it is reopened. The conversation is free again at once.
+- **Crash**: a run whose process died leaves its start in the chat but no end. Once no living process holds the lease, the chat is `interrupted`.
 - **Chat deletion**: `DELETE /api/threads/:id?stopRun=true` stops only the runs holding the deleted chats and waits for them; other runs continue. Without `stopRun`, a running chat returns 409 `session_busy`.
 - **Project switch**: runs continue with the project they started in. Their transcripts, leases and workspace do not change. The workbench browser refuses screenshots for a run whose project is no longer shown, and the preview server follows the shown project.
 - **Shutdown**: closing the desktop server aborts every run. Each run writes its final events and releases its lease.

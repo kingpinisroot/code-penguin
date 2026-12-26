@@ -13,6 +13,7 @@ import { appendSessionEvent, chatSettings, exportSessionMarkdown, loadSession, r
 import { defaultModelFor } from "../llm/provider.js";
 import { DEFAULT_SUBAGENTS } from "../subagents/index.js";
 import { withFileLock } from "../util/fileLock.js";
+import { limitToChat } from "./chatAccess.js";
 import { claimSessionRun, sessionRunOwner } from "./sessionRunLease.js";
 
 export const SESSION_ACTIONS = ["sessionUndo", "sessionRedo", "sessionCompact", "sessionUsage", "sessionExport",
@@ -159,8 +160,9 @@ export function createSessionActions(options: {
         const runId = session && await sessionRunOwner(penguinHome, session.id);
         const provider = saved.model?.provider ?? config.model?.provider ?? "openai-compatible";
         const model = saved.model?.model ?? config.model?.name ?? defaultModelFor(provider);
+        const { notice } = limitToChat(config.sandbox?.mode ?? "workspace-write", saved.permissionPreset);
         return { provider, model, runId, message: [`Workspace: ${workspace}`, `Session: ${session?.title || session?.id || "New conversation"}`,
-          `Model: ${provider} / ${model}`, `Permissions: ${config.permissions?.mode ?? "default"}`, `Run: ${runId ? "active" : "idle"}`].join("\n") };
+          `Model: ${provider} / ${model}`, `Permissions: ${config.permissions?.mode ?? "default"}`, ...(notice ? [notice] : []), `Run: ${runId ? "active" : "idle"}`].join("\n") };
       }
     }
   }

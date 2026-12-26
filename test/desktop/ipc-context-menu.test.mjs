@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
 import vm from "node:vm";
 import { transform } from "esbuild";
@@ -91,7 +91,7 @@ async function mainProcess() {
   module.exports.registerIpcHandlers({ window, fromWindow: event => event.trusted });
   const sent = [];
   const sender = { destroyed: false, isDestroyed() { return this.destroyed; }, send: (...args) => sent.push(args) };
-  return { menus, sent, sender, window, show: (options, trusted = true) => handlers.get("show-context-menu")({ trusted, sender }, options) };
+  return { handlers, menus, sent, sender, window, show: (options, trusted = true) => handlers.get("show-context-menu")({ trusted, sender }, options) };
 }
 
 test("show-context-menu resolves when the menu closes", async () => {
@@ -145,4 +145,17 @@ test("the preload copies only known fields and can unsubscribe", async () => {
   for (const listener of listeners) listener({}, "a");
   stop();
   assert.deepEqual([seen, listeners.size], [["a"], 0]);
+});
+
+test("every call the preload offers has a handler and a caller in the UI", async () => {
+  const preload = await readFile(new URL("../../src/electron/preload.ts", import.meta.url), "utf8");
+  // browser-view.ts registers the embedded browser's channels.
+  const channels = [...preload.matchAll(/ipcRenderer\.invoke\("([^"]+)"/g)].map(match => match[1]).filter(name => !name.startsWith("workbench-browser:"));
+  assert.deepEqual([...new Set(channels)].sort(), [...(await mainProcess()).handlers.keys()].sort());
+  const desktop = new URL("../../src/desktop/", import.meta.url);
+  const files = (await readdir(desktop)).filter(name => name.endsWith(".ts") && name !== "ipc-types.ts");
+  const ui = (await Promise.all(files.map(name => readFile(new URL(name, desktop), "utf8")))).join("\n");
+  const calls = [...preload.matchAll(/^ {2}(\w+): \(/gm)].map(match => match[1]);
+  assert.ok(calls.includes("copyCode"));
+  assert.deepEqual(calls.filter(name => !new RegExp(`\\.${name}\\b`).test(ui)), []);
 });

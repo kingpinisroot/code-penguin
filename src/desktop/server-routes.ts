@@ -8,7 +8,8 @@ import { stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApplicationProviders } from "../application/providers.js";
 import { sessionRunOwner } from "../application/sessionRunLease.js";
-import { updateProjectHooks } from "../config/index.js";
+import { ConfigError, updateProjectHooks } from "../config/index.js";
+import { writeApproved } from "../config/trust-review.js";
 import { configuredTarget } from "../llm/registry.js";
 import { installPluginFromSource } from "../plugins/installer.js";
 import { carryHookChoices } from "../runtime/capabilities.js";
@@ -51,7 +52,7 @@ import { handleWorkbenchRoute, WORKBENCH_ROUTES } from "./workbench-api.js";
 /** `assets` maps a request path to its static file and content type (server.ts). */
 export function createRequestListener(desktop: DesktopWindow, workbench: DesktopWorkbench, integrations: DesktopIntegrations,
   assets: ReadonlyMap<string, readonly string[]>) {
-  const { settings, workspace, penguinHome, scope, token, state, detachGraceMs, notify, prefsAt, trustFor, runFlags, isScratch, cachedBriefly,
+  const { settings, workspace, penguinHome, scope, token, state, detachGraceMs, notify, prefsAt, trustFor, trustSubject, settingsTrusted, assertReviewed, runFlags, isScratch, cachedBriefly,
     runs, runPlugins, operationGuard, exclusive, nextRun, projectGuard, sessionGuard, sessionById, claimSession, stopRunThen, desktopOverrides,
     chatConfig, projectState, pluginRegistry, sidechatStore, sidechats, artifactStore, subagentTranscripts, turnCheckpoints, orchestrators,
     secretVault, stdioMcpProxies, memoryDrafts, uiState, themes, wallpaper, shortcuts, terminals, dictation } = desktop;
@@ -123,7 +124,7 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
       settings, workspace, penguinHome, activeWorkspace, activeProject, prefs,
       get deleting() { return state.deleting; },
       set deleting(value) { state.deleting = value; },
-      operationGuard, sessionGuard, nextRun, sessionById, requireProject, chatContext, chatConfig, commandsFor, desktopChatSettings,
+      operationGuard, sessionGuard, nextRun, sessionById, requireProject, chatContext, chatConfig, settingsTrusted, commandsFor, desktopChatSettings,
     };
     if (PROVIDER_ROUTES.test(pathname) &&
         await handleProviderRoute(request, response, new URL(request.url ?? "/", `http://${host}`), providerRoutes)) return;
@@ -135,7 +136,7 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
       get deleting() { return state.deleting; },
       set deleting(value) { state.deleting = value; },
       operationGuard, projectGuard, nextRun, sessionById, requireProject, memoryForProject, chatContext, chatConfig, mcpNameConfig,
-      skillCatalogFor, trustView, permissionView, cachedBriefly, projectFilePaths, commandsFor, inventoryFor, mcpCredentialState,
+      skillCatalogFor, trustView, trustSubject, permissionView, cachedBriefly, projectFilePaths, commandsFor, inventoryFor, mcpCredentialState,
       integrationsFor, isScratch, onboardingProgressFor, assertModelEnabled,
     };
     if ((pathname === "/api/memory" || pathname === "/api/memory/import") &&
@@ -148,7 +149,7 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
         await handleCapabilityRoute(request, response, new URL(request.url ?? "/", `http://${host}`), extensions)) return;
     if (pathname.startsWith("/api/runtimes/") &&
         await handleRuntimeModelsRoute(request, response, new URL(request.url ?? "/", `http://${host}`), providerRoutes)) return;
-    if ((pathname === "/api/trust" || pathname === "/api/permissions") &&
+    if ((pathname === "/api/trust" || pathname === "/api/trust/review" || pathname === "/api/permissions") &&
         await handleTrustRoute(request, response, new URL(request.url ?? "/", `http://${host}`), projectRoutes)) return;
     if (pathname === "/api/runtimes" && await handleRuntimesRoute(request, response, new URL(request.url ?? "/", `http://${host}`))) return;
     if (APP_STATE_ROUTES.test(pathname) &&
@@ -253,14 +254,14 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
         await handleHookRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           view: async (requestedProject) => {
             const { project, projectId, runWorkspace, runPrefs } = chatContext(requestedProject);
-            const [config, installed, trusted] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list(), trustFor(runWorkspace)]);
+            const [config, installed, trusted] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list(), settingsTrusted(runWorkspace)]);
             const inventory = await inventoryFor(config, installed, runWorkspace, runPrefs);
             return { projectId, workspace: runWorkspace, folder: project.workspace ?? null, trusted, sources: inventory.hooks, global: runPrefs.hooks ?? [],
               items: hookItems(await inventory.resolve(defaultRuntime), inventory.hooks, installed) };
           },
           body: bodyOf, json, nextRun, exclusive,
           saveGlobal: settings.preferences && ((update, target) => settings.preferences!.save(update, target)),
-          saveProject: updateProjectHooks,
+          saveProject: async (target, change) => writeApproved(await trustSubject(target), ".penguin/settings.json", () => updateProjectHooks(target, change)),
           carryChoices: (from, to) => carryHookChoices(penguinHome, from, to),
           enable: async (projectId, id) => {
             const { runWorkspace, runPrefs } = chatContext(projectId);
@@ -384,7 +385,7 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
       subagentTranscripts, turnCheckpoints,
       get deleting() { return state.deleting; },
       set deleting(value) { state.deleting = value; },
-      sessionGuard, sessionById, claimSession, projectById, requireProject, chatContext, chatConfig, workbenchContext, trustFor, runFlags,
+      sessionGuard, sessionById, claimSession, projectById, requireProject, chatContext, chatConfig, workbenchContext, trustFor, settingsTrusted, assertReviewed, runFlags,
       serialGitWrite, worktreeView, chatFolderChanged, sessionPayload, permissionView, forkConversation, inventoryFor, runtimeMcp,
     };
     if (SESSION_ROUTES.test(pathname) &&
@@ -397,7 +398,7 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
       set deleting(value) { state.deleting = value; },
       get browserOwner() { return state.browserOwner; },
       set browserOwner(value) { state.browserOwner = value; },
-      sessionGuard, sessionById, claimSession, projectState, chatContext, chatConfig, desktopOverrides, workbenchContext, trustFor, runFlags,
+      sessionGuard, sessionById, claimSession, projectState, chatContext, chatConfig, desktopOverrides, workbenchContext, trustFor, assertReviewed, runFlags,
       serialGitWrite, memoryForProject, commandsFor, nativeCommand, inventoryFor, runtimeMcp, previewScope, stopPreview, broadcast,
       artifactEvent, draftEvent, notify,
     };
@@ -409,9 +410,11 @@ export function createRequestListener(desktop: DesktopWindow, workbench: Desktop
   return (request: IncomingMessage, response: ServerResponse): void => {
     // Settings changes can remove or repoint a streamed project.
     if (request.method !== "GET") response.once("finish", revalidateStreams);
-    void serve(request, response).catch((error: unknown) => {
+    void serve(request, response).catch((failure: unknown) => {
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) { response.end(); return; }
+      // A settings file the user has to repair is not a server fault; the page names it (renderBootFailure).
+      const error = failure instanceof ConfigError ? new RequestError(409, failure.message, "config_invalid") : failure;
       json(response, {
         error: error instanceof Error ? error.message : String(error),
         ...(error instanceof RequestError && error.code ? { code: error.code } : {}),

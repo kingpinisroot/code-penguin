@@ -1,5 +1,6 @@
+import { describeRunEnd, runNeedsLook } from "../sessions/run-end.js";
 import type { RequestFailure } from "./renderer-types.js";
-import type { RunOutcome, SessionItem, SidebarDeps, Worktree } from "./sidebar-ui-types.js";
+import type { SessionItem, SidebarDeps, Worktree } from "./sidebar-ui-types.js";
 
 // The chat list: its rows with their status, preview and menu, grouped by what needs attention, and
 // the search, filters and requests that fill it.
@@ -81,10 +82,6 @@ export function cleanPaletteRecents(key: string, sessions: SessionItem[]) {
   }
   if (changed) saveRecent(key, cleaned);
   return cleaned;
-}
-
-function runFailed(outcome: RunOutcome | undefined) {
-  return outcome?.error || ["Run failed", "Run interrupted", "Cancelled"].includes(outcome?.status!);
 }
 
 export type ChatListUi = ReturnType<typeof mountChatList>;
@@ -172,15 +169,18 @@ export function mountChatList(deps: SidebarDeps, { openSession, renderBranchOrig
     const running = deps.runFor(item.id);
     if (running?.pendingApprovals) return "approval";
     if (running) return "running";
-    const outcome = deps.outcomes.get(item.id);
-    if (runFailed(outcome)) return "error";
+    const end = lastEnd(item);
+    if (runNeedsLook(end)) return "error";
     if (!item.unread) return "";
-    return outcome?.status === "Completed" ? "done" : "unread";
+    return end?.state === "completed" ? "done" : "unread";
   }
+
+  /** What this window saw last counts more than what the list said when it was loaded. */
+  const lastEnd = (item: SessionItem) => deps.outcomes.get(item.id)?.end ?? item.runEnd;
 
   function updateBeacon() {
     const approval = Number($("approval-count").textContent) || [...deps.runs.values()].some(view => view.pendingApprovals);
-    const failed = deps.currentView.error || [...deps.runs.values()].some(view => view.error) || [...deps.outcomes.values()].some(runFailed);
+    const failed = deps.currentView.error || [...deps.runs.values()].some(view => view.error) || [...deps.outcomes.values()].some(({ end }) => runNeedsLook(end));
     const running = deps.runs.size || Number($("run-count").textContent);
     shell.querySelector<HTMLElement>(".titlebar")!.dataset.beacon = approval ? "approval" : failed ? "error" : running ? "running" : "idle";
   }
@@ -241,7 +241,7 @@ export function mountChatList(deps: SidebarDeps, { openSession, renderBranchOrig
       if (item.pinned) open.prepend(icon("pin"));
       if (status) {
         row.dataset.status = status;
-        const label = { approval: "Approval needed", running: "Running", unread: "Unread", error: "Run failed or stopped", done: "Completed · Unread" };
+        const label = { approval: "Approval needed", running: "Running", unread: "Unread", error: describeRunEnd(lastEnd(item) ?? { state: "failed" }).status, done: "Completed · Unread" };
         open.setAttribute("aria-label", [label[status], workers, displayText(item.title || "New chat")].filter(Boolean).join(" · "));
       }
       if (status === "unread") row.classList.add("unread");

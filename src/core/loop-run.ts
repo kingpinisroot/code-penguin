@@ -310,6 +310,7 @@ export async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming)
   }
   return { messages, turns: run.turns, finalContent, ...requests.summary(), stopReason, ...requests.accounts(),
     activeRules: context.activeRules(),
+    activePaths: context.activePaths(),
     turnLimit: { segmentTurns: maxTurns, maxTurns: Number.isFinite(turnLimit) ? turnLimit : 0, autoContinued, autoContinueLimit,
       reached: stopReason === "max-turns", skippedToolCalls },
     recovery,

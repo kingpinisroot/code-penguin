@@ -1,6 +1,7 @@
 import type {
   ChatRendererDeps, ChatSession, GuidanceCard, QueueControls, TimelineAction, TimelineItem, VariantItem, WritableDataset,
 } from "./chat-renderer-types.js";
+import { describeRunEnd, type RunEnd } from "../sessions/run-end.js";
 import type { ChoiceOption } from "./renderer-types.js";
 
 // What the user can do with a message: copy or quote it, branch from it, switch between its
@@ -11,8 +12,9 @@ interface VariantUndo { sessionId: string | undefined; eventIndex: number; varia
 
 export type MessageActions = ReturnType<typeof mountMessageActions>;
 
-/** Selecting another response replays the chat, and the replay renders these actions. So `renderMessages` is passed in. */
-export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anchorIndex: number) => void) {
+/** Selecting another response replays the chat, and the replay renders these actions. So the timeline functions are passed in. */
+export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anchorIndex: number) => void,
+  drawThrough: (eventIndex: number) => void) {
   const {
     $, el, button, icon, state, request, notice, modal, field, responseVariants, responseDiff, describeDisabled, syncControls,
     focusComposer, activeRuntime, runtimeInfo, renderModel, renderBranchOrigin, revertMessage, editMessage, runChat, runCommand,
@@ -96,7 +98,11 @@ export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anc
   }
 
   // ---- Response variants ----------------------------------------------------
-  const responseNode = (eventIndex?: number | string) => $("messages").querySelector<HTMLElement>(`[data-event-index="${eventIndex}"]`);
+  /** The node of a message. Draws the chat back to it if it is above the drawn turns. */
+  function responseNode(eventIndex?: number | string) {
+    drawThrough(Number(eventIndex));
+    return $("messages").querySelector<HTMLElement>(`[data-event-index="${eventIndex}"]`);
+  }
 
   let variantUndo: VariantUndo | null | undefined;
   function compareVariants(sessionId: string | undefined, item: VariantItem) {
@@ -219,8 +225,12 @@ export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anc
     return node;
   }
 
-  function recoveryNotice(status: string, message: string, error?: string) {
-    const node = turnNotice(status, message);
+  /** What a run left the user with that did not complete, and what to do about it. */
+  function recoveryNotice(end: RunEnd, runtime: string) {
+    // A runtime with its own sign-in says how to renew it.
+    const error = end.error && deps.runtimeError(runtime, end.error);
+    const { text } = describeRunEnd({ ...end, error }, { external: runtime !== "penguin", label: deps.runtimeNames[runtime] });
+    const node = turnNotice(end.state, text);
     const sessionId = state.session?.id;
     function action(label: string, callback: () => void) {
       const control = button(label, () => {
@@ -230,14 +240,17 @@ export function mountMessageActions(deps: ChatRendererDeps, renderMessages: (anc
       control.disabled = state.busy;
       node.append(control);
     }
-    if (status === "failed" && runtimeInfo()?.features.regenerate) {
+    if (end.failure?.kind === "key" || end.failure?.kind === "access") {
+      node.append(button("Models & Providers", () => deps.openSettings("models"), "quiet-button"));
+    }
+    if (end.state === "failed" && runtimeInfo()?.features.regenerate) {
       action("Retry", () => void runChat("", true));
     } else {
       action("Continue", () => runCommand("/continue"));
     }
     if (runtimeInfo()?.features.commands) action("Compact", () => runCommand("/compact"));
     if (activeRuntime() === "penguin") action("Fork", () => deps.threads.manage(sessionId, "fork"));
-    if (status !== "cancelled") node.append(copyButton(error || message, "Copy error"));
+    if (end.state !== "cancelled") node.append(copyButton(error || text, "Copy error"));
     return node;
   }
 

@@ -298,6 +298,7 @@ export async function handleAppStateRoute(request: IncomingMessage, response: Se
           ...(custom?.transport === "http"
             ? { url: custom.url, authType: custom.authType, authHeaderName: custom.authHeaderName, hasAuth: Boolean(custom.authToken) }
             : { command: custom?.command, args: custom?.args, authEnv: custom?.authEnv, hasAuth: Boolean(custom?.authToken) }),
+          timeoutMs: custom?.timeoutMs,
         };
       }),
       skills: [...(config.skills ?? []), ...discoveredSkills.map(({ instructions: _instructions, ...skill }) => skill)],

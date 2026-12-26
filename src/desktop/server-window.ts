@@ -8,6 +8,7 @@ import path from "node:path";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { penguinHomeFromEnv, workspaceFromFlags } from "../cli.js";
 import { loadConfig, loadHookLayers, projectTrust, trustFromEnvironment, type PenguinConfig } from "../config/index.js";
+import { checkTrust, type TrustCheck, type TrustReview, type TrustSubject } from "../config/trust-review.js";
 import { DictationService } from "../dictation/service.js";
 import { PluginRegistry } from "../plugins/index.js";
 import { hookSources, type HookSource } from "../runtime/capabilities.js";
@@ -53,6 +54,16 @@ interface WindowState {
 /** The window as the other parts of the server see it. */
 export type DesktopWindow = Awaited<ReturnType<typeof createDesktopWindow>>;
 
+function reviewMessage({ reason, fileCount }: TrustReview): string {
+  if (reason === "too_many_files" || reason === "unreadable") {
+    return `This project's hooks, skills and settings ${reason === "unreadable" ? "cannot be read" : "are too many files to compare"}, so Code Penguin ` +
+      "cannot tell whether they changed since you trusted it. Remove what does not belong there, or stop trusting the project to run without them.";
+  }
+  const files = fileCount === 1 ? "1 file" : `${fileCount} files`;
+  return `${reason === "changed" ? "This project's hooks, tools or permission settings changed since you trusted it"
+    : "This project's hooks, tools or permission settings may have changed since you trusted it"} (${files}). Review them before the next run.`;
+}
+
 export async function createDesktopWindow(settings: DesktopOptions) {
   const workspace = workspaceFromFlags(settings.cwd ? { cwd: settings.cwd } : {});
   if (!(await stat(workspace)).isDirectory()) throw new Error(`Workspace is not a directory: ${workspace}`);
@@ -81,8 +92,26 @@ export async function createDesktopWindow(settings: DesktopOptions) {
   /** Effective trust of one workspace: forced, or its folder (or a parent) is on the persistent trust list. */
   const trustState = (target: string) => projectTrust(penguinHome, projectFolderOf(target), { forced: Boolean(settings.trustProject) });
   const trustFor = async (target: string) => (await trustState(target).catch(() => undefined))?.trusted ?? trustForced();
+  const trustSubject = async (target: string): Promise<TrustSubject> => ({ penguinHome, workspace: target, trust: await trustState(target) });
+  /**
+   * Whether a workspace's own settings, hooks, skills and MCP servers apply now: it is trusted, and they are the ones the
+   * user approved (src/config/trust-review.ts). `trustFor` answers for the folder alone, for what the user does by hand.
+   */
+  const settingsTrust = async (target: string): Promise<TrustCheck & { trusted: boolean }> => {
+    const subject = await trustSubject(target).catch(() => undefined);
+    if (!subject) return { trusted: trustForced(), held: [] };
+    const check = await checkTrust(subject);
+    return { ...check, trusted: subject.trust.trusted && !check.review };
+  };
+  const settingsTrusted = async (target: string) => (await settingsTrust(target)).trusted;
+  /** Refuses to start an agent while changed project settings wait for the user's review. Returns `settingsTrusted` of the same moment. */
+  const assertReviewed = async (target: string): Promise<boolean> => {
+    const { review, trusted } = await settingsTrust(target);
+    if (review) throw new RequestError(409, reviewMessage(review), "trust_review_required", { review: { ...review, files: review.files.slice(0, 20) } });
+    return trusted;
+  };
   /** CLI flags of a native run in `target`; trust is decided per workspace. */
-  const runFlags = async (target: string) => (await trustFor(target)) ? [...sharedFlags, "--trust-project"] : sharedFlags;
+  const runFlags = async (target: string) => (await settingsTrusted(target)) ? [...sharedFlags, "--trust-project"] : sharedFlags;
   const detachGraceMs = Math.max(0, Math.floor(settings.detachGraceMs ?? RUN_LIMITS.detachGraceMs));
   const notify = (note: Omit<DesktopNotification, "silent">) => {
     if (!settings.notify) return;
@@ -211,12 +240,12 @@ export async function createDesktopWindow(settings: DesktopOptions) {
   });
   /** Hooks of every user-controlled source, including a project's that are held back until it is trusted. */
   const hooksFor = async (runWorkspace: string, runPrefs: DesktopPreferences, trusted?: boolean): Promise<HookSource[]> =>
-    hookSources(await loadHookLayers(runWorkspace, penguinHome, settings.profile), runPrefs.hooks, trusted ?? await trustFor(runWorkspace));
+    hookSources(await loadHookLayers(runWorkspace, penguinHome, settings.profile), runPrefs.hooks, trusted ?? await settingsTrusted(runWorkspace));
   /** Configuration before the desktop's own skills are merged in (built-ins or penguin.json). */
   const baseConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
-    const trustProject = await trustFor(runWorkspace);
+    const { trusted: trustProject, held: heldProjectSettings } = await settingsTrust(runWorkspace);
     const [config, hooks] = await Promise.all([loadConfig({
-      workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
+      workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, heldProjectSettings, overrides: desktopOverrides(runPrefs),
     }), hooksFor(runWorkspace, runPrefs, trustProject)]);
     return { ...config, hooks: hooks.filter(({ trusted }) => trusted !== false).map(({ hook }) => hook) };
   };
@@ -263,7 +292,7 @@ export async function createDesktopWindow(settings: DesktopOptions) {
 
   return {
     settings, workspace, penguinHome, scope, token, state, detachGraceMs, notify,
-    trustForced, prefsAt, trustState, trustFor, runFlags, isScratch, firstMessageSent, cachedBriefly,
+    trustForced, prefsAt, trustState, trustFor, trustSubject, settingsTrust, settingsTrusted, assertReviewed, runFlags, isScratch, firstMessageSent, cachedBriefly,
     runs, runPlugins, operationGuard, exclusive, nextRun, projectGuard, sessionGuard, sessionById, claimSession, stopRunThen,
     desktopOverrides, hooksFor, baseConfig, skillActivation, chatConfig, projectState,
     pluginRegistry, sidechatStore, sidechats, artifactStore, subagentTranscripts, turnCheckpoints, orchestrators, secretVault,

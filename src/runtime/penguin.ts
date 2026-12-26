@@ -3,6 +3,7 @@ import { main } from "../cli.js";
 import { defineRuntime, type RuntimeTerminal } from "./agent.js";
 import { object, string } from "./rpc.js";
 import { nativeCapabilities } from "./capabilities.js";
+import { nativeRunLimit, type RunEnd } from "../sessions/run-end.js";
 
 export const penguinRuntime = defineRuntime({
   features: { requiresWorkspace: false, localTools: true, commands: true, regenerate: true },
@@ -10,12 +11,13 @@ export const penguinRuntime = defineRuntime({
   // Guidance is queued by the desktop server and delivered by the agent loop
   // at the next model-turn boundary (src/core/guidance.ts).
   mcp: "local", steering: true, steeringMode: "queued", capabilities: nativeCapabilities,
-  async models(_cwd, context) { return context?.providers() ?? []; },
+  async models(_cwd, context) { return context?.providers?.() ?? []; },
   async run(turn) {
     const native = turn.native;
     const notice = (name: string, data: unknown) => turn.onEvent({ type: "notice", name, data });
     let error: string | undefined;
     let errorCode: string | undefined;
+    let end: RunEnd | undefined;
     let finalResult: { stopReason?: unknown; turns?: unknown; turnLimit?: Record<string, unknown> } | undefined;
     function output(stderr = false) {
       return new Writable({
@@ -69,6 +71,7 @@ export const penguinRuntime = defineRuntime({
         } },
         onSession: turn.onThread,
         onAssistantStart: (index) => turn.onEvent({ type: "start", turn: index }),
+        onToolPrepare: ({ id, name, args }) => turn.onEvent({ type: "tool_prepare", id, name, args }),
         // Appended deltas: no cumulative snapshot is rebuilt per chunk.
         onReasoningDelta: (index, delta) => turn.onEvent({ type: "reasoning", turn: index, delta }),
         onDelta: (delta, index) => turn.onEvent({ type: "text", turn: index, delta }),
@@ -76,12 +79,14 @@ export const penguinRuntime = defineRuntime({
         onMessage: (message) => turn.onEvent({ type: "message", ...message }),
         onPreviewMessage: (event, index) => turn.onEvent({ type: "preview", event, turn: index }),
         onVariant: (eventIndex) => notice("variant_committed", { eventIndex }),
+        onRunEnd: (recorded) => { end = recorded; },
         onStatus: (status) => turn.onEvent({ type: "status", status }),
         onMcpConnection: (name, status) => notice("mcp_connection", { name, status }),
         onMcpResources: (name, result) => notice("mcp_resources", { name, ...result }),
       },
     });
-    return { state: code === 130 ? "cancelled" : code ? "failed" : "completed", code, error, ...nativeLimit(finalResult, errorCode) };
+    return { state: code === 130 ? "cancelled" : code ? "failed" : "completed", code, error, ...nativeLimit(finalResult, errorCode),
+      ...(end ? { end } : {}) };
   },
 });
 
@@ -90,11 +95,6 @@ export function nativeLimit(result: { stopReason?: unknown; turns?: unknown; tur
   Pick<RuntimeTerminal, "stopReason" | "limit"> {
   if (errorCode === "context_limit") return { limit: { kind: "context", source: "provider", continuable: false } };
   if (result?.stopReason === "paused") return { stopReason: "paused" };
-  if (result?.stopReason === "truncated") return { stopReason: "truncated", limit: { kind: "output", source: "provider", continuable: true } };
-  if (result?.stopReason !== "max-turns") return {};
-  const stats = result.turnLimit ?? {};
-  const count = (key: string) => typeof stats[key] === "number" ? stats[key] as number : 0;
-  return { stopReason: "max-turns", limit: { kind: "turns", source: "application", continuable: true,
-    turns: typeof result.turns === "number" ? result.turns : count("maxTurns"), maxTurns: count("maxTurns"), segmentTurns: count("segmentTurns"),
-    autoContinued: count("autoContinued"), autoContinueLimit: count("autoContinueLimit"), skippedToolCalls: count("skippedToolCalls") } };
+  const limit = nativeRunLimit(result ?? {});
+  return limit ? { stopReason: limit.kind === "output" ? "truncated" : "max-turns", limit } : {};
 }

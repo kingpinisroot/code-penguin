@@ -364,11 +364,28 @@ function termValue(text: string, term: string, weight: number): number {
   return weight * (at === 0 ? 2 : /[\s\-_/.:]/.test(text[at - 1] ?? "") ? 1.5 : 1);
 }
 
+const WORD_CHARACTER = /[\p{L}\p{N}]/u;
+
+/**
+ * Points for a title with all words of the query in a row, more when they are whole words there: "PR 5" ranks above "PR 50"
+ * and both above "PR notes 5". Large enough to outweigh where in the title each single word stands and a pin.
+ */
+function phraseValue(title: string, phrase: string, terms: number): number {
+  const together = terms > 1 ? 20 * terms + 30 : 0;
+  let at = title.indexOf(phrase);
+  if (at < 0) return 0;
+  for (; at >= 0; at = title.indexOf(phrase, at + 1)) {
+    if (!WORD_CHARACTER.test(title[at - 1] ?? "") && !WORD_CHARACTER.test(title[at + phrase.length] ?? "")) return together + 30;
+  }
+  return together;
+}
+
 /**
  * Rank threads of one project against a query using header fields only
  * (title, tags, stored previews, ID): only each file's header line is read
  * (legacy files without stored previews are parsed once and cached). Every term
- * must match some field. Archived threads match but rank lower. An empty
+ * must match some field; a title with the whole query as one phrase ranks
+ * first. Archived threads match but rank lower. An empty
  * query returns the most recently updated threads (pinned first).
  */
 export async function searchThreads(options: {
@@ -415,6 +432,7 @@ export async function searchThreads(options: {
     }
     if (!matchedAll || !best) continue;
     if ((summary.title ?? "").toLowerCase() === query) score += 50;
+    score += phraseValue((summary.title ?? "").toLowerCase().replace(/\s+/g, " "), terms.join(" "), terms.length);
     if (summary.pinned) score += 5;
     if (summary.archived) score *= 0.5;
     const field = best[0];

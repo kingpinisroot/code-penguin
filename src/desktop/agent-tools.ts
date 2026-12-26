@@ -114,6 +114,8 @@ export const GIT_COMMIT_TOOL_SPEC: ToolSpec = Object.freeze({
     properties: {
       message: { type: "string", description: "The commit message: a short subject line, optionally a blank line and a body." },
       paths: { type: "array", items: { type: "string" }, description: "Workspace-relative files or folders to stage before committing." },
+      outsideSandbox: { type: "boolean", description: "The project's Git hooks run in the sandbox. Set this only after a hook failed because " +
+        "it needs something the sandbox does not have, such as a tool in the home folder. The user is asked every time." },
     },
     required: ["message"],
     additionalProperties: false,

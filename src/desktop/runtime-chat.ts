@@ -2,12 +2,14 @@ import type { BackgroundMarker } from "../core/guidance.js";
 import path from "node:path";
 import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, newSessionId, redactEvent, redactSecretsInString, redactStreamingReasoning,
   StreamingRedactor, type ChatSettings, type Session, type SessionEvent } from "../sessions/index.js";
+import { runEndFields, runStartFields, terminalRunEnd } from "../sessions/run-end.js";
+import { plainErrorText } from "../llm/errors.js";
 import type { MainOptions } from "../cli.js";
 import { ATTACHMENT_COPIES_DIR, copyOutsideAttachments, removeAttachmentCopies } from "../sessions/attachment-copies.js";
 import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
 import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimeOrchestratorMcp,
-  RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
+  RuntimePolicy, RuntimeSelection, RuntimeTurn } from "../runtime/agent.js";
 import type { RunOrchestrator } from "./orchestrator.js";
 import { externalAgentPreferences } from "../runtime/prompt.js";
 import type { AgentSettings } from "../runtime/settings.js";
@@ -72,6 +74,11 @@ export async function runRuntimeChat(options: {
   messageAttachments: SourceReference[];
   interact(request: RuntimeInteraction): Promise<InteractionResponse>;
   runtime: AgentRuntime; policy: RuntimePolicy; signal: AbortSignal; workspace: string; penguinHome: string;
+  /**
+   * Whether the user trusts `workspace` right now (RuntimeTurn.trusted), asked as the last thing before an external CLI starts.
+   * Throws while changed project settings wait for a review. Without it the project counts as untrusted.
+   */
+  trusted?(): Promise<boolean>;
   session?: Session; projectId: string; prompt: string; attachments: SourceReference[]; selection?: RuntimeSelection;
   permissionPreset?: PermissionPreset;
   mcpServers?: RuntimeMcpHttpServer[]; secrets?: string[];
@@ -87,7 +94,7 @@ export async function runRuntimeChat(options: {
    */
   subagentTranscripts?: Pick<SubagentTranscriptStore, "save">;
   responseId(turn: number): string; claimSession(id: string): Promise<void>;
-  canEdit(file: string): Promise<boolean>;
+  canEdit: RuntimeTurn["canEdit"];
   send(type: string, data: unknown): void; approve(request: ToolApprovalRequest): Promise<boolean>;
   /** Receives the runtime's steer handler, or undefined when it closes. */
   registerSteer?(steer: ((text: string) => Promise<boolean>) | undefined): void;
@@ -422,6 +429,15 @@ export async function runRuntimeChat(options: {
     ensureTurn();
     handleLifecycle(type, data);
   });
+  // Everything above can wait, for example for an answer of the user: trust counts as of now.
+  let trusted = false;
+  if (!local) {
+    try { trusted = await options.trusted?.() ?? false; }
+    catch (error) {
+      await dropUnusedCopies();
+      throw error;
+    }
+  }
   const result = await options.runtime.run({
     native: options.native, skills: options.skills,
     ...(!local && options.agentSettings ? { preferences: externalAgentPreferences(options.agentSettings) } : {}),
@@ -432,7 +448,7 @@ export async function runRuntimeChat(options: {
       vendorTurnId = id;
       if (session) await appendSessionEvent(session, { type: "meta", runtimeState: "running", vendorTurnId });
     },
-    cwd: options.workspace, threadId: local ? session?.id : handoff ? undefined : previous?.threadId,
+    cwd: options.workspace, trusted, threadId: local ? session?.id : handoff ? undefined : previous?.threadId,
     ...(handoff && !local ? { requireResume: true } : {}), policy: options.policy, signal: options.signal,
     prompt, attachments: sentAttachments, selection: options.selection, mcpServers: options.mcpServers, canEdit: options.canEdit,
     onSteer: (handler) => options.registerSteer?.(handler),
@@ -483,7 +499,7 @@ export async function runRuntimeChat(options: {
         send("session", sessionId);
       }
       message(await appendSessionEvent(session, { type: "user", role: "user", content: options.prompt, attachments: options.messageAttachments, runtimeState: "running",
-        ...(options.background ? { background: options.background } : {}) }));
+        ...runStartFields(session.id), ...(options.background ? { background: options.background } : {}) }));
     },
     onEvent(event) {
       if (event.type === "notice") {
@@ -596,7 +612,8 @@ export async function runRuntimeChat(options: {
       }
     },
   }).finally(dropUnusedCopies);
-  if (result.error) result.error = redactSecretsInString(scrub(result.error));
+  if (result.error) result.error = redactSecretsInString(scrub(plainErrorText(result.error)));
+  if (result.end?.error) result.end = { ...result.end, error: scrub(result.end.error) };
   if (local) {
     // Native runs report their own result; a provider rejection ends them before one exists.
     if (result.limit?.kind === "context") send("result", { stopReason: "failed", limit: result.limit });
@@ -628,6 +645,7 @@ export async function runRuntimeChat(options: {
   }
   await drain();
   const completed = result.state === "completed";
+  const end = terminalRunEnd(result);
   const durationMs = Date.now() - started;
   if (session && opened) {
     if (configuration) await appendSessionEvent(session, { type: "meta", chatSettings: { runtimeConfiguration: configuration } });
@@ -654,7 +672,7 @@ export async function runRuntimeChat(options: {
       message({ ...saved, event: { ...saved.event, content: details } });
     }
     await appendSessionEvent(session, {
-      type: "meta", runtimeState: result.state, vendorTurnId, ...(metadata ? {
+      type: "meta", ...runEndFields(end), vendorTurnId, ...(metadata ? {
         provider: metadata.providerId, providerName: metadata.providerName, model: metadata.requestedModel,
         contextWindow: metadata.contextWindow, contextTokens: metadata.contextTokens,
         contextTokensSource: metadata.contextTokensSource, runUsageDetails: metadata.usage,
@@ -667,5 +685,5 @@ export async function runRuntimeChat(options: {
   }
   const stopReason = result.stopReason ?? (completed ? "complete" : result.state === "cancelled" ? "aborted" : "failed");
   send("result", { durationMs, firstTokenMs, stopReason, ...(result.limit ? { limit: result.limit } : {}) });
-  return result;
+  return { ...result, end };
 }

@@ -703,3 +703,24 @@ test("Anthropic decoded streamed output is bounded", async () => {
   await assert.rejects(provider.chat({ messages: [{ role: "user", content: "Write" }], onDelta: () => {} }),
     { name: "ProviderResponseError", message: "Anthropic response exceeds the decoded size limit." });
 });
+
+test("SSE failures keep safe details and distinguish transient failures from invalid requests", async () => {
+  for (const [error, retryable] of [
+    [{ type: "overloaded_error" }, true], [{ code: "rate_limit_exceeded" }, true],
+    [{ status: 408 }, true], [{ status_code: 529 }, true], [{ code: "429" }, true],
+    [{ type: "invalid_request_error" }, false], [{ status: 401 }, false],
+  ]) {
+    await assert.rejects(collect(sse([{ type: "error", error: { ...error, message: "reason echoed-value" } }]),
+      { secret: "echoed-value" }), failure => {
+      assert.ok(failure instanceof ProviderResponseError);
+      assert.equal(failure.retryable, retryable);
+      assert.match(failure.message, /reason/);
+      assert.doesNotMatch(failure.message, /echoed-value/);
+      return true;
+    });
+  }
+  for (const ending of ["", "\n\n"]) {
+    await assert.rejects(collect(rawSse('data: {"unfinished":' + ending)),
+      error => error instanceof ProviderResponseError && error.retryable === !ending);
+  }
+});

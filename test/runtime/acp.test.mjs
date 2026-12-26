@@ -689,3 +689,14 @@ test("delegation approvals recognize the run's desktop tools only when advertise
   assert.equal(acpOrchestratorTool({ title: "penguin_orchestrator_artifactWrite" }, orchestratorMcp), false);
   assert.equal(acpOrchestratorTool({ name: "penguin_orchestrator_proposeMemory", kind: "edit" }, mcp), false);
 });
+
+test("Git metadata can be read but not edited, moved or deleted", async () => {
+  const { turn } = permissionTurn("workspace-write", { canEdit: async (file, access = "write") => access === "read" || !file.includes("/.git/") });
+  const decide = async (toolCall) => chosen(await acpPermission(profile({ autoAllow: () => true }), turn, request(toolCall), () => true));
+  const at = (kind, path) => ({ kind, locations: [{ path }] });
+  assert.equal(await decide(at("read", "/work/.git/HEAD")), "once");
+  assert.equal(await decide(at("edit", "/work/a.txt")), "once");
+  for (const kind of ["edit", "delete", "move", "other"]) {
+    assert.notEqual(await decide(at(kind, "/work/.git/hooks/pre-commit")), "once", kind);
+  }
+});

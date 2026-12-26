@@ -48,14 +48,14 @@ export function buildHandoff(events: SessionEvent[], secrets: string[] = []) {
   return excerpt(summary, HANDOFF_BYTES);
 }
 
-export async function openHandoff(runtime: AgentRuntime, sessionId: string, cwd: string, handoff: string,
+export async function openHandoff(runtime: AgentRuntime, sessionId: string, cwd: string, trusted: boolean, handoff: string,
   selection: RuntimeSelection | undefined, mcpServers: RuntimeMcpHttpServer[], secrets: string[], signal: AbortSignal) {
   if (runtime.session === "local") return { threadId: sessionId, configuration: undefined };
   let threadId: string | undefined;
   let configuration: RuntimeConfiguration | undefined;
   // A real first turn makes the new thread resumable. No previous tool consent carries over.
   const result = await runtime.run({
-    cwd, signal, policy: "read-only", selection, attachments: [], mcpServers, requireResume: true,
+    cwd, trusted, signal, policy: "read-only", selection, attachments: [], mcpServers, requireResume: true,
     prompt: handoff + "\n\nAcknowledge receipt only. Do not use tools. Wait for the next user message.",
     onThread: async (id) => { threadId = id; },
     onEvent(event) {

@@ -209,23 +209,30 @@ export async function runOneTool(
   const { signal } = ctx.opts;
   if (signal?.aborted) return toolError(call, "Run stopped");
   const started = Date.now();
-  await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: call.args,
-    display: toolStartDisplay(call.name, call.args) } });
+  if (ctx.hooks.has("tool_start") || ctx.hooks.has("pre_tool")) ctx.opts.onToolPrepare?.(call);
   // Run tool_start hook
   await ctx.hooks.run("tool_start", { toolName: call.name, args: call.args, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
   if (signal?.aborted) return toolError(call, "Run stopped");
   try {
     const tool = ctx.tools.find((item) => item.spec.name === call.name);
-    if (!tool) return toolError(call, `Unknown or disallowed tool: ${call.name}`);
+    if (!tool) {
+      await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: call.args,
+        display: toolStartDisplay(call.name, call.args) } });
+      return toolError(call, `Unknown or disallowed tool: ${call.name}`);
+    }
 
     const pre = await ctx.hooks.run("pre_tool", {
       toolName: call.name,
       args: call.args,
       turn: ctx.turns,
     }, signal);
+    // The pre_tool hook may redirect a path (for example writeFile a.txt -> b.txt). Report the
+    // effective arguments before the tool runs, so the turn checkpoint also snapshots the real target.
+    const effective = extractTransformedArgs(pre.transformedData) ?? call.args;
+    await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: effective,
+      display: toolStartDisplay(call.name, effective) } });
     if (signal?.aborted) return toolError(call, "Run stopped");
     if (!pre.allowed) return toolError(call, `Blocked by hook: ${pre.error ?? "denied"}`);
-    const effective = extractTransformedArgs(pre.transformedData) ?? call.args;
 
     // Validate the target before asking for approval: a path the sandbox
     // rejects must not prompt the user first.
@@ -586,8 +593,8 @@ function validateSandbox(
       validate(resolveInside(workspace, target), tool === "memoryWrite");
     }
     if (typeof args.cwd === "string") {
-      // A shell working directory must stay inside the writable workspace.
-      sandbox.validateWritePath(resolveInside(workspace, args.cwd));
+      // A shell working directory must stay inside the writable workspace. The shell protects Git metadata itself.
+      sandbox.validateWorkspacePath(resolveInside(workspace, args.cwd));
     }
     if (tool === "applyPatch" && typeof args.patch === "string") {
       // Include Move to destinations: a move is still a write to the target.

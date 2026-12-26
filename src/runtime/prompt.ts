@@ -171,7 +171,7 @@ export function buildPromptLayers(options: ContextOptions) {
     task: {
       request: options.request, // The request is sent as a user message.
       goal: options.goal,
-      state: options.history ? "Continuing conversation history." : "Starting a new task.",
+      state: "Use the conversation so far when answering the latest request.",
       permission: options.permission, isolation: options.isolation, tools: options.tools, role: options.role,
       capabilities: capabilityGuidance(options.tools),
       research: webResearchGuidance(options.tools.includes("browserNavigate")),

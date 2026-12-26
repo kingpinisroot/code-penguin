@@ -38,6 +38,7 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
   const modelRef = useRef(model);
   const composerRef = useRef<TextareaRenderable>(null);
   const [runError, setRunError] = useState("");
+  const [runNotice, setRunNotice] = useState<{ sessionId: string; text: string }>();
   const undoneDraft = useRef("");
   const [selection] = useState(() => new SessionSelection());
   const runSessionRef = useRef("");
@@ -128,6 +129,10 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
           setActivity("Running " + (tool?.name ?? "tool") + "…");
         }
         if (kind === "tool_end" || kind === "tool_error") setActivity("");
+      }
+      if (message.event === "notice") {
+        const event = message.data as { value?: string };
+        if (event.value) setRunNotice({ sessionId: runSessionRef.current, text: event.value });
       }
       if (message.event === "runFinished") {
         setRunning(false);
@@ -262,6 +267,7 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
     if (!projectId) { setStatus("Choose a project first with Ctrl+O."); return; }
     setComposer("");
     setRunError("");
+    setRunNotice(undefined);
     setStreaming("");
     setReasoning("");
     setRunning(true);
@@ -410,6 +416,7 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
         </scrollbox>
         {controls.dialog}
         {!controls.modal && !approval && !deleteTarget ? controls.slashMenu : null}
+        {runNotice && runNotice.sessionId === session?.id && !controls.modal ? <text fg="#f0c77a" wrapMode="word" flexShrink={0}>{runNotice.text}</text> : null}
         {runError && !controls.modal ? <text fg="#ee9ba5" wrapMode="word">{runError.slice(0, 360)}</text> : null}
         <box border borderStyle="rounded" borderColor="#55456b" paddingX={1} flexDirection="column" flexShrink={0}>
           {composerActive ? <textarea ref={composerRef} onContentChange={() => {

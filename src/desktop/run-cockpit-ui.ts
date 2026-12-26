@@ -1,6 +1,6 @@
 import { mountRunRegistry } from "./run-cockpit-registry.js";
 import { mountRunSender, sameAttachments } from "./run-cockpit-send.js";
-import { helpersOf, mountRunStatus, resultLimit } from "./run-cockpit-status.js";
+import { endNote, helpersOf, mountRunStatus } from "./run-cockpit-status.js";
 import type { RunRegistryUi } from "./run-cockpit-registry.js";
 import type { RunStatusUi } from "./run-cockpit-status.js";
 import type { RunCockpitDeps } from "./run-cockpit-types.js";
@@ -21,7 +21,7 @@ export function mountRunCockpit(deps: RunCockpitDeps) {
 
   return {
     serverNow, helpersOf, renderHelperStrip, stopHelper, restoredStatus, runTitle, focusRun,
-    runPhase, updateTimers, updateRunCount, restoreRuns, resultLimit, runCommand, renderRunNote,
+    runPhase, updateTimers, updateRunCount, restoreRuns, endNote, runCommand, renderRunNote,
     reattachRun, failedSends, sameAttachments, removeFailure, runChat, runFollowUp,
   };
 }

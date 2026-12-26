@@ -210,7 +210,6 @@ test("desktop edits and regenerates in place and forks into a separate chat", { 
 
   const original = await (await send(`/api/sessions/${created.id}`)).json();
   const userIndex = original.events.findIndex((event) => event.role === "user");
-  const assistantIndex = original.events.findIndex((event) => event.role === "assistant");
   const usage = await (await send(`/api/sessions/${created.id}/usage`)).json();
   assert.equal(usage.tokenUsage.availability, "available");
   assert.ok(Object.keys(usage.tokenUsage.estimated).length > 0);
@@ -226,6 +225,9 @@ test("desktop edits and regenerates in place and forks into a separate chat", { 
   assert.equal(editedRun.status, 200);
   for await (const _chunk of editedRun.body) { /* drain the branch run */ }
 
+  // The run that answers the edited message has marked its start before the answer.
+  const { events } = await (await send(`/api/sessions/${created.id}`)).json();
+  const assistantIndex = events.findIndex((event) => event.role === "assistant");
   const regenerated = await send(`/api/sessions/${created.id}/regenerate`, "POST", { eventIndex: assistantIndex });
   assert.equal(regenerated.status, 200);
   const regenEvents = (await regenerated.text()).trim().split("\n").map((line) => JSON.parse(line));
@@ -309,7 +311,11 @@ test("desktop plugin APIs install, grant, enable, and uninstall local plugins", 
 });
 
 test("desktop project notes use workspace Markdown and reject stale edits", async (t) => {
-  const workspace = await mkdtemp(join(tmpdir(), "penguin-notes-"));
+  const temp = await mkdtemp(join(tmpdir(), "penguin-notes-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "workspace");
+  await mkdir(workspace);
   const { url, server } = await startDesktop({
     cwd: workspace,
     preferences: { get: () => ({}) },
@@ -319,7 +325,9 @@ test("desktop project notes use workspace Markdown and reject stale edits", asyn
     server.close();
     server.closeAllConnections();
     await closed;
-    await rm(workspace, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
   });
   const { origin, hash } = new URL(url);
   const path = origin + "/api/memory";
@@ -359,7 +367,11 @@ test("desktop project notes use workspace Markdown and reject stale edits", asyn
 });
 
 test("permission presets persist per chat and are projected into bootstrap", async (t) => {
-  const workspace = await mkdtemp(join(tmpdir(), "penguin-permission-"));
+  const temp = await mkdtemp(join(tmpdir(), "penguin-permission-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "workspace");
+  await mkdir(workspace);
   const saved = [];
   const prefs = { defaults: { permission: "default", sandbox: "workspace-write" } };
   const { url, server } = await startDesktop({
@@ -380,7 +392,9 @@ test("permission presets persist per chat and are projected into bootstrap", asy
     server.close();
     server.closeAllConnections();
     await closed;
-    await rm(workspace, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
   });
   const { origin, hash } = new URL(url);
   const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };

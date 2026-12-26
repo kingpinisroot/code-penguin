@@ -2,14 +2,16 @@
 
 ## Where "The run reached its model turn limit" comes from
 
-The renderer shows this notice for `result.stopReason === "max-turns"`. Two sources produce that stop reason:
+The renderer shows this notice for `result.stopReason === "max-turns"`. These sources produce that stop reason:
 
 | Source | Limit | Kind |
 | --- | --- | --- |
 | Penguin (native runtime) | Optional `maxTurns` model requests per run: `--max-turns`, `penguin.json` `maxTurns`, or desktop `defaults.maxTurns`. **Unlimited by default**; an explicit limit is 1–500. | **Opt-in application safety bound** in `src/core/loop.ts`. Its only job is to stop runaway tool loops. |
 | Antigravity runtime | ACP stop reason `max_turn_requests` | **Vendor (provider) limit**. Penguin cannot change it. |
+| Claude Code runtime | Result `error_max_turns` | **Vendor (provider) limit**. Penguin cannot change it. |
 
-Neither source is a model context limit. A context overflow is a provider
+The notice names the runtime whose run hit the limit, not the one selected now.
+None of these is a model context limit. A context overflow is a provider
 rejection of the request. It appears as a failed run with `limit.kind: "context"`
 (see below).
 
@@ -63,13 +65,53 @@ Configure it with:
 | `limit` | When | Continue? |
 | --- | --- | --- |
 | `{ kind: "turns", source: "application", continuable: true, turns, maxTurns, segmentTurns, autoContinued, autoContinueLimit, skippedToolCalls }` | Penguin's safety bound | Yes: `/continue` |
-| `{ kind: "turns", source: "provider", continuable: true }` | Antigravity `max_turn_requests` | Yes: `/continue` sends a follow-up |
+| `{ kind: "turns", source: "provider", continuable: true }` | Antigravity `max_turn_requests`, Claude Code `error_max_turns` | Yes: `/continue` sends a follow-up |
 | `{ kind: "output", source: "provider", continuable: true }` | Output truncated (`stopReason: "truncated"`) | Yes: `/continue` |
 | `{ kind: "context", source: "provider", continuable: false }` | The provider rejected the request as too large for its context window (`stopReason: "failed"`, followed by `error`) | No. Compact (`/compact`), fork, or start a new chat first |
 
 For native runs, the `result` event is the CLI's JSON result line. When it ends
 at the limit it also carries `turnLimit`, and `finished.code` is 1 as before.
 The saved run `meta` event records `stopReason` and, when relevant, `turnLimit`.
+
+## How a run ended
+
+`src/sessions/run-end.ts` holds the one `RunEnd` record, its writer, its reader
+and its text. Terminal, server and window use it, for native and external runs.
+
+| `state` | Meaning | Sidebar |
+| --- | --- | --- |
+| `completed` | Final answer | – |
+| `paused` | Safe pause, with `turns` | – |
+| `cancelled` | The user stopped it | – |
+| `failed` | `reason`: `turns`, `output`, `context`, `loop-guard` or `error`. The first three carry their `limit`. `error` holds the words of the provider or runtime, without response bodies, redacted and at most 500 characters long | Error mark |
+| `interrupted` | The run started, recorded no end, and no living process holds the chat's run lease. Found when a chat is read, never saved | Error mark |
+
+When a request to the model provider ended a native run, `failure` names the
+cause. The card and the stream's `error` event say it in one sentence, any other
+error keeps its own words. External runtimes have no `failure`: their messages
+stay, with the sign-in command where one fits.
+
+| `failure.kind` | From | Card |
+| --- | --- | --- |
+| `key`, `access` | 401 or a refused key; 403 | Button to **Models & Providers** |
+| `credit` | 402, or a quota or balance code with another status | No credit left |
+| `rate` | 429 | Rate limit, with `retryAt` (ISO) when the provider sent a reset time |
+| `unavailable` | 408, 5xx, overload | Try again later |
+| `network` | No connection, a broken stream, a timeout | Could not be reached |
+
+What the chat file holds:
+
+- `runStart: { sessionId }` on the event that starts a run: the user message, or a `meta` event when a run continues without one. A fork copies the mark with the ID of its parent, so it does not count there. An undone message takes its mark with it.
+- `runEnd` on the `meta` event that ends it, next to the older fields `runtimeState`, `stopReason` and `turnLimit`. Older versions read only those. When an external lead may not start again for its background results, the failed `runEnd` stands next to `runtimeState: "completed"`: the runtime's own thread did end its last turn.
+- `lastRun: { messageCount, end }` in the header, for the chat list. `end: null` means a run is open. The record is ignored when its `messageCount` differs from the header's, because an older version has continued the chat.
+
+Chats without these fields keep the end that `runtimeState` and `stopReason`
+tell. They get no mark in the sidebar, and a native chat that shows no recorded
+start is never called interrupted.
+
+`runEnd` is part of a chat (`GET /api/sessions/:id`) and of the items of
+`GET /api/threads` (`state` and `reason` only). It is missing while the run
+works, here or in another process.
 
 ## Manual `/continue`
 

@@ -103,7 +103,7 @@
         <a class="btn" href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download for Linux</a>
         <a class="link" href="https://github.com/kingpinisroot/code-penguin">Read the source</a>
       </div>
-      <p class="fine">Early access, MIT licensed, for Ubuntu and Debian on amd64. This page describes version 0.6.0.</p>
+      <p class="fine">Early access, MIT licensed, for Ubuntu and Debian on amd64. This page describes version 0.6.1.</p>
     </div>
 
     <div class="shelf">
@@ -229,7 +229,7 @@
           <div class="verdict" id="verdict" aria-live="polite"></div>
         </div>
       </div>
-      <p class="fine">Results are for Penguin’s own runtime in 0.6.0.</p>
+      <p class="fine">Results are for Penguin’s own runtime in 0.6.1.</p>
     </div>
     <div class="wrap seabed">
       <h2 style="--w:840">The seabed is your kernel, and it’s shared.</h2>
@@ -260,7 +260,7 @@
         <div><dt>A worktree for each chat</dt><dd>A new chat can work on its own <code>penguin/&lt;chat&gt;</code> branch, so several chats share a project without touching each other’s files.</dd></div>
         <div><dt>Git with a preview</dt><dd>Stage files, hunks or single lines. A push or pull request shows what it will send first. The panel never resets or discards your changes.</dd></div>
         <div><dt>Secrets by name</dt><dd>Agents ask for a key through a private form. They see its name, never its value, and it stays in memory for that chat.</dd></div>
-        <div><dt>Browser, skills, plugins, MCP, hooks</dt><dd>The browser runs in its own isolated session. Hooks and servers from a project stay off until you trust that project.</dd></div>
+        <div><dt>Browser, skills, plugins, MCP, hooks</dt><dd>The browser runs in its own isolated session. Hooks and servers from a project stay off until you trust that project. Only Antigravity’s CLI decides for itself what it loads.</dd></div>
       </dl>
     </div>
   </section>
@@ -313,18 +313,18 @@
           <p>Get the <code>.deb</code> and <code>SHA256SUMS</code> from the <a class="link" href="https://github.com/kingpinisroot/code-penguin/releases/latest">latest release</a>, then run this in the same folder with the version you downloaded:</p>
           <pre class="cmd"><code>sha256sum --check --ignore-missing SHA256SUMS
 sudo apt install ./code-penguin-desktop_&lt;version&gt;_amd64.deb</code></pre>
-          <h3>Or build 0.6.0 yourself</h3>
+          <h3>Or build 0.6.1 yourself</h3>
           <p>Needs Node.js 22.12+, Bun 1.4.5+, <code>python3</code>, <code>make</code> and <code>g++</code>.</p>
           <pre class="cmd"><code>git clone https://github.com/kingpinisroot/code-penguin.git
 cd code-penguin
 npm ci
 npm run package:deb
 sudo apt install \
-  ./dist/packages/code-penguin-desktop_0.6.0_amd64.deb</code></pre>
+  ./dist/packages/code-penguin-desktop_0.6.1_amd64.deb</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" tabindex="0" hidden>
           <h3>The <code>penguin</code> command</h3>
-          <p>Needs Node.js 20+. It installs into <code>~/.local</code> and never uses <code>sudo</code>.</p>
+          <p>Needs Node.js 20+. It installs into <code>~/.local</code> and never uses <code>sudo</code>. You also get <code>penguin-desktop</code>, a preview of the app in your browser with read-only settings. The terminal, voice input and terminal UI come only with the desktop package.</p>
           <pre class="cmd"><code>git clone https://github.com/kingpinisroot/code-penguin.git
 cd code-penguin
 npm ci

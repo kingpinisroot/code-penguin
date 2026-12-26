@@ -560,3 +560,17 @@ test("a pause requested before the run starts makes no provider request", async 
   assert.equal(script.requests.length, 0);
   assert.deepEqual(result.recovery, { contextCompactions: 0, truncationContinuations: 0, providerRetries: 0, loopGuardInterventions: 0 });
 });
+
+test("context overflow after visible text never replays the partial answer", async t => {
+  const dir = await workspace(t);
+  const script = scripted([
+    () => call("a", "listFiles", { path: "." }),
+    () => call("b", "listFiles", { path: "." }),
+    request => { request.onDelta("partial"); throw contextError(); },
+  ]);
+  const shown = [];
+  await assert.rejects(runAgentLoop({ prompt: "go", workspace: dir, permissionMode: "bypass", provider: script.provider,
+    onDelta(text) { shown.push(text); } }), /maximum context length/);
+  assert.equal(script.requests.length, 3);
+  assert.deepEqual(shown, ["partial"]);
+});

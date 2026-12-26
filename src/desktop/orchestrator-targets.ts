@@ -146,19 +146,21 @@ export interface TargetResolverContext {
   scrubber(extra: readonly string[]): { scrub(value: string): string };
 }
 
-/** The capability listing and target resolution of one run. Model catalogs are read once per run. */
+/** The capability listing and target resolution of one run. Model catalogs are read once per run, and again when the project's trust changes. */
 export function createTargetResolver({ options, closer, maxConcurrent, scrubber }: TargetResolverContext) {
-  const catalogs = new Map<ExternalRuntimeId, Promise<RuntimeModel[]>>();
+  const catalogs = new Map<string, Promise<RuntimeModel[]>>();
 
   const runtimeLabel = (runtime: RuntimeId) => options.runtimes[runtime as ExternalRuntimeId]?.label ?? RUNTIME_LABELS[runtime];
 
-  function catalog(runtime: ExternalRuntimeId): Promise<RuntimeModel[]> {
-    let pending = catalogs.get(runtime);
+  async function catalog(runtime: ExternalRuntimeId): Promise<RuntimeModel[]> {
+    const trusted = await options.trusted?.() ?? false;
+    const key = `${runtime}:${trusted}`;
+    let pending = catalogs.get(key);
     if (!pending) {
       const adapter = options.runtimes[runtime]!;
-      pending = (options.catalog ? options.catalog(adapter) : adapter.models(options.workspace));
-      pending.catch(() => catalogs.delete(runtime));
-      catalogs.set(runtime, pending);
+      pending = options.catalog ? options.catalog(adapter) : adapter.models(options.workspace, { trusted });
+      pending.catch(() => catalogs.delete(key));
+      catalogs.set(key, pending);
     }
     return pending;
   }

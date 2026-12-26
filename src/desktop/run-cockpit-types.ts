@@ -6,7 +6,8 @@ import type { TurnLimitStats } from "../core/loop.js";
 import type { ToolDisplay, ToolDisplayStatus } from "../core/tool-display.js";
 import type { desktopModelName, formatModelName } from "../llm/model-names.js";
 import type { ProviderStatus } from "../llm/provider.js";
-import type { RuntimeSelection } from "../runtime/agent.js";
+import type { RunLimit, RuntimeSelection } from "../runtime/agent.js";
+import type { RunEnd } from "../sessions/run-end.js";
 import type { StreamingRedactorUpdate } from "../sessions/streaming-redactor.js";
 import type { PanelActivity } from "./activity-panel.js";
 import type { HelperAgent } from "./chat-activity.js";
@@ -34,14 +35,8 @@ export interface RetryCountdown {
   show: (text?: string) => void;
 }
 
-/** Why a run ended early. Sessions and `result` events state only the stop reason, so the counters can be missing. */
-export interface CockpitLimit {
-  kind: "turns" | "output" | "context";
-  source: "application" | "provider";
-  continuable: boolean;
-  maxTurns?: number;
-  skippedToolCalls?: number;
-}
+/** Why a run ended early, with the runtime that hit it. The chat may have another one selected by now. */
+export type CockpitLimit = RunLimit & { runtime?: RuntimeId };
 
 export interface PausedRun {
   turns?: number;
@@ -103,6 +98,8 @@ export interface CockpitView extends RunView {
   /** The pause request is on its way. */
   pausePending?: boolean;
   loopGuard?: boolean;
+  /** How the last run of this view ended. */
+  end?: RunEnd;
   completed?: boolean;
   /** ID of the run that already accepted this message. */
   recover?: string | false;
@@ -129,7 +126,10 @@ export interface CockpitView extends RunView {
 }
 
 /** What remains visible of a run after its view was replaced. */
-export type RunOutcomeRecord = Pick<CockpitView, "paused" | "loopGuard" | "limit" | "error" | "info"> & {
+export type RunOutcomeRecord = Pick<CockpitView, "paused" | "error" | "info"> & {
+  end: RunEnd;
+  runtime: RuntimeId;
+  /** The run status in words. A message that could not be sent has its own. */
   status: string | null;
   timing: string | null;
 };
@@ -179,7 +179,7 @@ export interface RunResultEvent {
   turns?: number;
   durationMs?: number;
   firstTokenMs?: number;
-  limit?: CockpitLimit;
+  limit?: RunLimit;
   turnLimit?: Partial<TurnLimitStats>;
 }
 
@@ -447,6 +447,8 @@ export interface RunCockpitDeps extends SharedDeps {
   defaultPermissionPreset(): PermissionPreset;
   fullAccessWarning(): string;
   openChatPermissions(): void;
+  /** Shows the changed project settings that stopped a run (409 trust_review_required). */
+  reviewRefusedRun(scope: { session?: string; projectId?: string }): Promise<void>;
 
   // Composer
   composerKey(): string;
@@ -535,9 +537,8 @@ export interface RunCockpitDeps extends SharedDeps {
   readonly runtimeActivity: (item: MessageEvent, activity: ActivityModel) => HTMLElement;
   readonly appendSavedActivities: (item: ActivitiesEvent, block: HTMLElement, turn: ChatTurn, activity: ActivityModel) => void;
   readonly activityKey: (item: MessageEvent) => string;
-  readonly storageNotice: (item: MessageEvent) => HTMLElement | null;
   readonly placeResponse: (block: HTMLElement, node: HTMLElement | null, pending?: PendingResponse) => void;
-  readonly recoveryNotice: (status: "failed" | "cancelled", message: string, error?: string) => HTMLElement;
+  readonly recoveryNotice: (end: RunEnd, runtime: RuntimeId) => HTMLElement;
   readonly transcript: (events: SessionEvent[]) => SessionEvent[];
   readonly messageNode: (item: MessageEvent, session: SessionDetail | null | undefined) => HTMLElement | null;
   readonly runtimeDivider: (
@@ -561,7 +562,7 @@ export interface RunCockpitDeps extends SharedDeps {
   };
 
   // Approvals (approvals-ui.ts)
-  readonly approvalsUi: { inboxItems: InboxItem[] };
+  readonly approvalsUi: { inboxItems: InboxItem[]; focusApproval(id?: string): boolean };
   readonly inbox: HTMLDialogElement;
   readonly refreshInbox: () => Promise<void>;
   readonly removeInboxItem: (id: string) => void;

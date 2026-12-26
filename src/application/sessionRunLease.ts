@@ -10,16 +10,38 @@ function leasePath(penguinHome: string, sessionId: string): string {
   return path.join(penguinHome, "runs", sessionId + ".json");
 }
 
-async function readOwner(file: string): Promise<Owner | undefined> {
-  try { return JSON.parse(await fs.readFile(file, "utf8")) as Owner; }
+/** How long a lease that names no owner is respected, in case something is still writing it. */
+const DAMAGED_GRACE_MS = 500;
+
+/** The stored owner; undefined without a lease, "damaged" for a lease that names no owner (empty, cut off, not a lease). */
+async function readOwner(file: string): Promise<Owner | "damaged" | undefined> {
+  let raw: string;
+  try { raw = await fs.readFile(file, "utf8"); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
+  try {
+    const owner = JSON.parse(raw) as Partial<Owner> | null;
+    if (typeof owner?.runId === "string" && Number.isInteger(owner.pid)) return owner as Owner;
+  } catch { /* Damaged. */ }
+  return "damaged";
 }
 
+/**
+ * The owner whose process still runs. A damaged lease protects nobody: leases are renamed into place
+ * complete, so it is what a crash left behind, and its chat must not stay blocked.
+ */
 async function liveOwner(file: string): Promise<Owner | undefined> {
-  const owner = await readOwner(file);
+  let owner = await readOwner(file);
+  if (owner === "damaged") {
+    const age = Date.now() - (await fs.stat(file).then(({ mtimeMs }) => mtimeMs, () => 0));
+    if (age < DAMAGED_GRACE_MS) {
+      await new Promise((resolve) => setTimeout(resolve, DAMAGED_GRACE_MS));
+      owner = await readOwner(file);
+    }
+    if (owner === "damaged") return undefined;
+  }
   if (owner && (owner.status === undefined || owner.status === "running") && await ownerIsAlive(owner)) return owner;
 }
 
@@ -37,14 +59,20 @@ export async function claimSessionRun(penguinHome: string, sessionId: string, ru
     const owner: Owner = { runId, pid: process.pid, ...await processIdentity(process.pid) };
     const temp = file + ".tmp." + randomUUID();
     try {
-      await fs.writeFile(temp, JSON.stringify(owner) + "\n", { mode: 0o600, flag: "wx" });
+      // Flushed before the rename: after a power cut the name must not point at an empty file.
+      const handle = await fs.open(temp, "wx", 0o600);
+      try {
+        await handle.writeFile(JSON.stringify(owner) + "\n");
+        await handle.sync();
+      } finally { await handle.close(); }
       await fs.rename(temp, file);
     } finally { await fs.rm(temp, { force: true }); }
     return {
       acquired: true,
       async release() {
         await withFileLock(file + ".lock", async () => {
-          if ((await readOwner(file))?.runId === runId) await fs.unlink(file);
+          const current = await readOwner(file);
+          if (current === "damaged" || current?.runId === runId) await fs.unlink(file);
         });
       },
     };

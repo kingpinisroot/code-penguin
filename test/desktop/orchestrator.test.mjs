@@ -255,6 +255,45 @@ test("a Claude Code or OpenCode delegate gets Penguin's shell on a token of its 
   assert.equal(codex.turns[0].orchestratorMcp, undefined);
 });
 
+test("delegates and their model lists get the project's trust", async (t) => {
+  for (const trusted of [true, false]) {
+    const claude = fakeRuntime("claude", "Claude Code");
+    const listed = [];
+    const { models } = claude.runtime;
+    claude.runtime.models = async (cwd, context) => { listed.push([cwd, context]); return models(); };
+    const { orchestrator } = orchestratorFor(t, { trusted: async () => trusted, runtimes: { claude: claude.runtime } });
+    await orchestrator.capabilities({});
+    const result = await orchestrator.delegate({ task: "Find it", target: { runtime: "claude" } });
+    assert.equal(result.status, "completed", result.error);
+    assert.deepEqual(listed, [["/work", { trusted }]]);
+    assert.deepEqual(claude.turns.map((turn) => turn.trusted), [trusted]);
+  }
+});
+
+test("trust that changes during the run counts for the next model list and the next delegate", async (t) => {
+  const claude = fakeRuntime("claude", "Claude Code");
+  const listed = [];
+  const { models } = claude.runtime;
+  claude.runtime.models = async (cwd, { trusted }) => { listed.push(trusted); return models(); };
+  let trust = async () => true;
+  const { orchestrator } = orchestratorFor(t, { trusted: () => trust(), runtimes: { claude: claude.runtime } });
+  const delegate = () => orchestrator.delegate({ task: "Go", target: { runtime: "claude", model: "claude-default" } });
+  await orchestrator.capabilities({});
+  await delegate();
+  trust = async () => false;
+  await orchestrator.capabilities({});
+  await delegate();
+  assert.deepEqual([listed, claude.turns.map((turn) => turn.trusted)], [[true, false], [true, false]], "each list is read once per trust");
+
+  // Changed settings that wait for a review stop both, also with a list that was read before.
+  trust = async () => { throw new Error("Review them before the next run."); };
+  const { targets } = await orchestrator.capabilities({});
+  assert.match(targets.find(({ runtime }) => runtime === "claude").reason, /Review them/);
+  const refused = await delegate();
+  assert.deepEqual([refused.status, refused.error], ["failed", "Review them before the next run."]);
+  assert.equal(claude.turns.length, 2);
+});
+
 test("delegation is one level deep", async (t) => {
   let nested;
   const helper = fakeSubagents(async () => {

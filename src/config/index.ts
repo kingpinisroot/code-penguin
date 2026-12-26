@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
+import { limitProject, tightenSandbox } from "./project-limits.js";
 import { DEFAULT_CONFIG, PENGUIN_CONFIG_FILE_NAME, PROJECT_CONFIG_DIR, PROJECT_CONFIG_FILE_NAME, type HookDef, type PenguinConfig, type SandboxConfig } from "./types.js";
 import { ConfigError, deepMerge, assertSafePathSegment, envOverrides, isPlainObject, migrateStoredConfig, parseJsonFileForValidation, UNSAFE_PATH_SEGMENTS, validateConfig, validateSecretNotStored } from "./validate.js";
 
@@ -35,6 +36,11 @@ export interface LoadConfigOptions {
    * keys without an explicit decision.
    */
   trustProject?: boolean;
+  /**
+   * Settings of a project whose trust is on hold until the user reviews a change (trust-review.ts): the approved and the
+   * current ones. Only their restrictions apply, so that waiting for the review never lifts one.
+   */
+  heldProjectSettings?: readonly Partial<PenguinConfig>[];
 }
 
 /**
@@ -59,6 +65,16 @@ export function filterUntrustedProjectConfig(
   if (config.context !== undefined) safe.context = config.context;
   if (config.projectContext !== undefined) safe.projectContext = config.projectContext;
   return safe;
+}
+
+/** The part of a project's settings that only counts with trust: everything filterUntrustedProjectConfig leaves out. */
+export function trustedProjectSettings(config: Partial<PenguinConfig>): Partial<PenguinConfig> {
+  // `agent` never comes from a project.
+  const { version: _version, ui: _ui, compaction: _compaction, context: _context, projectContext: _projectContext, agent: _agent,
+    cost, model, ...rest } = config;
+  const { temperature: _temperature, ...routing } = model ?? {};
+  return { ...rest, ...(Object.keys(routing).length ? { model: routing } : {}),
+    ...(cost?.prices === undefined ? {} : { cost: { prices: cost.prices } }) };
 }
 
 /** List security-sensitive repository settings that require explicit trust. */
@@ -94,6 +110,25 @@ export async function readProjectSettings(workspace: string): Promise<string | u
   return fsPromises.readFile(target, "utf8");
 }
 
+/**
+ * The user's settings file as text; undefined only when there is none. Any other
+ * failure stops the caller: going on would silently drop the user's own rules.
+ */
+async function readUserConfigFile(file: string): Promise<string | undefined> {
+  try { return await fsPromises.readFile(file, "utf8"); }
+  catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    const link = code === "ENOENT" && (await fsPromises.lstat(file).catch(() => undefined))?.isSymbolicLink();
+    if (code === "ENOENT" && !link) return undefined;
+    const reason = link ? "it links to a file that does not exist"
+      : code === "EACCES" || code === "EPERM" ? "permission denied"
+      : code === "EISDIR" ? "it is a folder"
+      : message;
+    throw new ConfigError(`Cannot read the settings file ${file}: ${reason}. It can contain permission rules, so ` +
+      "Code Penguin does not continue without it. Make the file readable or move it away, then try again.", file);
+  }
+}
+
 export async function loadConfig(options: LoadConfigOptions = {}): Promise<PenguinConfig> {
   const {
     workspace,
@@ -102,6 +137,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     env: envMap,
     profile,
     trustProject = false,
+    heldProjectSettings = [],
   } = options;
 
   const effectiveEnv = envMap ?? process.env;
@@ -116,7 +152,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
 
   // 1. defaults (already in merged)
   // 2. user config
-  const userRaw = await fsPromises.readFile(userConfigFile, "utf8").catch(() => undefined);
+  const userRaw = await readUserConfigFile(userConfigFile);
   if (userRaw !== undefined) {
     const userParsed = parseJsonFileForValidation(userConfigFile, userRaw);
     validateSecretNotStored(userParsed, userConfigFile);
@@ -149,7 +185,9 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   }
 
   if (profile) {
-    const selected = merged.profiles?.[profile];
+    // A profile that only the held project settings define changes nothing but its restrictions.
+    const held = heldProjectSettings.some(({ profiles }) => profiles && Object.hasOwn(profiles, profile));
+    const selected = merged.profiles?.[profile] ?? (held ? {} : undefined);
     if (!selected) {
       throw new ConfigError(
         `Unknown profile "${profile}". Available: ${Object.keys(merged.profiles ?? {}).join(", ") || "none"}`,
@@ -159,14 +197,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     merged = deepMerge(merged, selected);
   }
 
-  if (projectSandbox) {
-    merged.sandbox = {
-      ...merged.sandbox,
-      ...(projectSandbox.mode === "read-only" ? { mode: "read-only" } : {}),
-      ...(projectSandbox.network === "blocked" ? { network: "blocked" } : {}),
-      denyPaths: [...new Set([...(merged.sandbox?.denyPaths ?? []), ...(projectSandbox.denyPaths ?? [])])],
-    };
-  }
+  if (projectSandbox) merged.sandbox = tightenSandbox(merged.sandbox, projectSandbox);
 
   // 4. PENGUIN_ env overrides (applied after files)
   const envOver = envOverrides(effectiveEnv);
@@ -178,6 +209,10 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   if (overrides) {
     merged = deepMerge(merged, overrides);
   }
+
+  // 6. restrictions of a project on hold. They only take something away and come last, so nothing above lifts them:
+  // the desktop's overrides give every shell the host's network.
+  for (const held of heldProjectSettings) merged = limitProject(merged, held, profile);
 
   // The default endpoint and model belong to the default provider. Another
   // provider keeps what was configured and otherwise uses its own defaults.
@@ -224,9 +259,7 @@ export function setConfigValue(
 
 export async function readUserSettings(penguinHome: string): Promise<PenguinConfig> {
   const file = path.join(penguinHome, PENGUIN_CONFIG_FILE_NAME);
-  const input = await fsPromises.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-  });
+  const input = await readUserConfigFile(file);
   return input === undefined ? { version: DEFAULT_CONFIG.version } : migrateStoredConfig(parseJsonFileForValidation(file, input)) as PenguinConfig;
 }
 
@@ -257,8 +290,8 @@ export async function loadHookLayers(workspace: string, penguinHome: string, pro
 }
 
 /** Change the `hooks` list of the project settings file; an empty list removes the key. Grants no trust. */
-export async function updateProjectHooks(workspace: string, change: (hooks: unknown[]) => unknown[]): Promise<void> {
-  await updateProjectSettings(workspace, ({ hooks, ...current }) => {
+export async function updateProjectHooks(workspace: string, change: (hooks: unknown[]) => unknown[]) {
+  return updateProjectSettings(workspace, ({ hooks, ...current }) => {
     const next = change(Array.isArray(hooks) ? hooks : []);
     return next.length ? { ...current, hooks: next } : current;
   });
@@ -268,7 +301,7 @@ export async function saveProjectContext(workspace: string, context: ProjectCont
   await updateProjectSettings(workspace, (current) => ({ ...current, projectContext: context }));
 }
 
-async function updateProjectSettings(workspace: string, change: (current: Record<string, unknown>) => Record<string, unknown>): Promise<void> {
+async function updateProjectSettings(workspace: string, change: (current: Record<string, unknown>) => Record<string, unknown>) {
   const directory = path.join(await fsPromises.realpath(workspace), PROJECT_CONFIG_DIR);
   await fsPromises.mkdir(directory, { recursive: true, mode: 0o700 });
   if (!(await fsPromises.lstat(directory)).isDirectory()) throw new Error("Project settings directory must not be a symlink.");
@@ -277,11 +310,13 @@ async function updateProjectSettings(workspace: string, change: (current: Record
     if (error.code !== "ENOENT") throw error;
   });
   if (info && (!info.isFile() || info.nlink > 1)) throw new Error("Project settings must be an ordinary, singly linked file.");
-  const current = info ? parseJsonFileForValidation(file, await fsPromises.readFile(file, "utf8")) : { version: DEFAULT_CONFIG.version };
+  const previous = info ? await fsPromises.readFile(file, "utf8") : undefined;
+  const current = previous !== undefined ? parseJsonFileForValidation(file, previous) : { version: DEFAULT_CONFIG.version };
   if (!isPlainObject(current)) throw new Error("Project settings must be a JSON object.");
   const temp = `${file}.${randomUUID()}.tmp`;
-  await fsPromises.writeFile(temp, JSON.stringify(change(current), null, 2) + "\n", { mode: 0o600, flag: "wx" });
-  try { await fsPromises.rename(temp, file); }
+  const content = JSON.stringify(change(current), null, 2) + "\n";
+  await fsPromises.writeFile(temp, content, { mode: 0o600, flag: "wx" });
+  try { await fsPromises.rename(temp, file); return { previous, content }; }
   finally { await fsPromises.rm(temp, { force: true }); }
 }
 

@@ -8,6 +8,7 @@
 import type { ExternalRuntimeId, RuntimeConfiguration, RuntimeLink, RuntimeSelection } from "../runtime/agent.js";
 import type { ReasoningMode } from "../llm/reasoning.js";
 import type { SourceReference } from "../sources.js";
+import type { RunEnd } from "./run-end.js";
 
 export { StreamingRedactor, type StreamingRedactorOptions, type StreamingRedactorUpdate } from "./streaming-redactor.js";
 export {
@@ -112,6 +113,10 @@ export interface SessionEvent {
   guidance?: { id: string };
   /** A message from Code Penguin with background task results, not from the user. */
   background?: import("../core/guidance.js").BackgroundMarker;
+  /** On the event that starts a run: the prompt, or a `meta` event when the run continues without one. */
+  runStart?: { sessionId: string };
+  /** On the `meta` event that ends a run. Read it through `lastRun` (run-end.ts). */
+  runEnd?: RunEnd;
   /** Audit record of files a user restored from a turn checkpoint (`meta` events only). */
   checkpointRestore?: CheckpointRestoreRecord;
   chatSettings?: ChatSettings;

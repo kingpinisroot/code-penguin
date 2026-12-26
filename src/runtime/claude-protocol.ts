@@ -5,8 +5,8 @@
 // This is deliberately separate from runtimeRpc: Claude frames are not
 // JSON-RPC, correlate on a nested ID, and can carry large tool results.
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { runtimeProcess } from "./process.js";
 import { object, runtimeDiagnostics, runtimeEnvironment, string, type RpcObject } from "./rpc.js";
 
 /** The largest single frame accepted from the CLI. */
@@ -55,14 +55,12 @@ type ControlHandler = (request: RpcObject, context: { requestId: string; cancell
 
 export function claudeTransport(options: ClaudeTransportOptions) {
   const label = "Claude Code";
-  const child = spawn(options.command, options.args, {
-    cwd: options.cwd, env: runtimeEnvironment("claude", options.env), stdio: ["pipe", "pipe", "pipe"],
-  });
+  const { child, exited, signal, stop } = runtimeProcess(options.command, options.args,
+    { cwd: options.cwd, env: runtimeEnvironment("claude", options.env) });
   const diagnostic = runtimeDiagnostics(child.stderr);
   const pending = new Map<string, { subtype: string; resolve(error?: Error, value?: RpcObject): void }>();
   const incoming = new Map<string, { controller: AbortController; request: RpcObject }>();
   let closed: Error | undefined;
-  const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
   let onFrame = (_frame: RpcObject) => {};
   let onControl: ControlHandler = async () => { throw new Error("Unsupported control request."); };
   let onClose = (_error: Error) => {};
@@ -75,12 +73,7 @@ export function claudeTransport(options: ClaudeTransportOptions) {
     for (const { controller } of incoming.values()) controller.abort();
     incoming.clear();
     child.stdin.destroy();
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGTERM");
-      const kill = setTimeout(() => child.kill("SIGKILL"), 1500);
-      kill.unref();
-      child.once("close", () => clearTimeout(kill));
-    }
+    stop();
     onClose(error);
   }
   child.on("error", () => close(new Error("Could not launch claude. Install Claude Code and check PATH.")));
@@ -188,10 +181,8 @@ export function claudeTransport(options: ClaudeTransportOptions) {
       try { await exited; }
       finally { clearTimeout(timer); }
     },
-    /** Signal the process directly (SIGINT asks the CLI to stop the turn). */
-    signal(name: NodeJS.Signals) {
-      if (!closed && child.exitCode === null && child.signalCode === null) child.kill(name);
-    },
+    /** Signal the CLI (SIGINT asks it to stop the turn). */
+    signal(name: NodeJS.Signals) { if (!closed) signal(name); },
     stop() { close(new Error("Runtime connection closed.")); },
     exited,
   };

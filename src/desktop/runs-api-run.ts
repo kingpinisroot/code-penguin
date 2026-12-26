@@ -2,12 +2,14 @@
 // ended. The request is read in runs-api-request.ts; questions to the user and tools are set up by the modules below this one.
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import { BROWSER_BUSY_REASON, browserUnavailableReason, type BrowserBindOptions } from "../browser/agent.js";
 import { backgroundMarker, GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate } from "../core/guidance.js";
-import type { AgentRuntime, RuntimeTerminal } from "../runtime/agent.js";
+import type { AgentRuntime, RuntimeTerminal, RuntimeTurn } from "../runtime/agent.js";
 import { defaultRuntime } from "../runtime/registry.js";
 import { createRuntimeSandbox, type SandboxManager } from "../sandbox/manager.js";
-import { loadSession, redactSecretsInString, runtimeLink, type Session } from "../sessions/index.js";
+import { appendSessionEvent, loadSession, redactSecretsInString, runtimeLink, type Session } from "../sessions/index.js";
+import { describeRunEnd, runEndFields, terminalRunEnd } from "../sessions/run-end.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { priceFor } from "../usage/cost.js";
@@ -253,8 +255,25 @@ function observeRuntime(run: ActiveRun, sandbox: SandboxManager, runSession: Ses
 
 // ---- Turns and outcome ----------------------------------------------------------
 
+/**
+ * Ends a run whose lead may not start again for its background results. No turn records this end, so it is saved here:
+ * the chat's file still says that the lead's last turn completed.
+ */
+async function refuseBackgroundTurn({ ctx, scrub }: ActiveRun, sessionId: string, reason: string): Promise<RuntimeTerminal> {
+  const error = scrub(`The background results were not delivered. ${reason}`);
+  const end = terminalRunEnd({ state: "failed", error });
+  try {
+    const session = await loadSession({ id: sessionId, penguinHome: ctx.penguinHome });
+    // `runtimeState` tells the next message about the runtime's own thread. Its last turn did complete, so nothing is
+    // uncertain there and no earlier image has to be sent again.
+    await appendSessionEvent(session, { type: "meta", ...runEndFields(end), runtimeState: "completed" });
+  } catch { /* The user still sees this end live. */ }
+  return { state: "failed", code: 1, error, end };
+}
+
 /** Runs the turn. For an external lead's background tasks, each batch of results gets its own turn in the same thread. */
-async function runTurns({ ctx, plan, slot, signal, orchestrator, send }: ActiveRun, chatOptions: ChatOptions): Promise<RuntimeTerminal> {
+async function runTurns(run: ActiveRun, chatOptions: ChatOptions): Promise<RuntimeTerminal> {
+  const { ctx, plan, slot, signal, orchestrator, send } = run;
   let outcome = await runRuntimeChat(chatOptions);
   for (let wakes = 0; orchestrator && plan.runtime.id !== defaultRuntime.id && outcome.state === "completed" && !signal.aborted &&
     wakes < BACKGROUND_WAKE_LIMIT && (orchestrator.background.ready || orchestrator.background.running); wakes++) {
@@ -263,11 +282,15 @@ async function runTurns({ ctx, plan, slot, signal, orchestrator, send }: ActiveR
       await orchestrator.background.settled(signal);
     }
     if (signal.aborted || !orchestrator.background.ready || !slot.sessionId) break;
+    // The CLI starts again for this turn and reads the project's settings anew, unless trust was revoked meanwhile.
+    let trusted: boolean;
+    try { trusted = await ctx.assertReviewed(plan.runWorkspace); }
+    catch (error) { return refuseBackgroundTurn(run, slot.sessionId, (error as Error).message); }
     const session = await loadSession({ id: slot.sessionId, penguinHome: ctx.penguinHome });
     const results = orchestrator.background.take();
     const delivered = backgroundOutcomes(results);
     send("background", { action: "delivered", taskIds: delivered.taskIds });
-    outcome = await runRuntimeChat({ ...chatOptions, session, handoff: undefined, prompt: backgroundResultsMessage(results),
+    outcome = await runRuntimeChat({ ...chatOptions, trusted: async () => trusted, session, handoff: undefined, prompt: backgroundResultsMessage(results),
       attachments: [], messageAttachments: [], background: backgroundMarker(delivered) });
   }
   return outcome;
@@ -282,12 +305,15 @@ function finishRun({ id, ctx, plan, slot, send, scrub }: ActiveRun, guidance: Gu
     guidance.close(terminal.state === "cancelled" ? "stopped" : terminal.state === "completed" ? "completed" : "failed");
     send("steer_closed", { id });
   }
-  if (terminal.error) send("error", scrub(terminal.error));
   // A safe pause is a clean completion that /continue resumes.
   const paused = terminal.stopReason === "paused" && terminal.state !== "cancelled";
   const stopped = terminal.state === "cancelled";
-  send("finished", { code: terminal.code, stopped, ...(paused ? { paused: true, stopReason: "paused" } : {}) });
-  runs.setOutcome(id, { code: terminal.code, stopped, ...(paused ? { paused: true } : {}),
+  const end = terminal.end ?? terminalRunEnd({ ...terminal, ...(terminal.error ? { error: scrub(terminal.error) } : {}) });
+  if (terminal.error) send("error", end.failure ? describeRunEnd(end).text : scrub(terminal.error));
+  // `code`, `stopped` and `paused` say all there is about the other ends.
+  const failure = end.state === "failed" ? { end } : {};
+  send("finished", { code: terminal.code, stopped, ...(paused ? { paused: true, stopReason: "paused" } : {}), ...failure });
+  runs.setOutcome(id, { code: terminal.code, stopped, ...(paused ? { paused: true } : {}), ...failure,
     ...(terminal.error ? { error: scrub(terminal.error).slice(0, 500) } : {}) });
   // Ends this stream and every reattached one.
   slot.events.close();
@@ -352,10 +378,15 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
     send("started", startedData);
     if (guidance) send("steer_ready", { id, mode: "queued" });
     const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
-    const canEdit = async (file: string) => {
+    const canEdit: RuntimeTurn["canEdit"] = async (file, access = "write") => {
       try {
         const target = await resolveAllowedToolPath(runWorkspace, file, (item) => sandbox.isToolPathDenied(item));
-        sandbox.validateWritePath(target);
+        if (access === "read") sandbox.validateWorkspacePath(target);
+        else {
+          // As named and as resolved: a link must not hide a protected place, nor a protected place its link.
+          sandbox.validateWritePath(path.resolve(runWorkspace, file));
+          sandbox.validateWritePath(target);
+        }
         return true;
       } catch { return false; }
     };
@@ -369,6 +400,7 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
     const mcp = await tools.connectMcp();
     const chatOptions: ChatOptions = {
       runtime: observeRuntime(run, sandbox, runSession), policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
+      trusted: () => ctx.assertReviewed(runWorkspace),
       handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
         settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
       signal, prompt, attachments, messageAttachments, selection: runtimeSelection,

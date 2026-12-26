@@ -3,8 +3,8 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { runtimeProcess } from "./process.js";
 
 export type RpcObject = Record<string, unknown>;
 export const object = (value: unknown): RpcObject =>
@@ -74,14 +74,13 @@ export function runtimeRpc(options: { command: string; args: string[]; cwd: stri
   env?: Record<string, string | undefined> }) {
   // The installed runtime owns authentication. Keep only a bounded diagnostic prefix.
   const environment = runtimeEnvironment(options.environment, options.env);
-  const child = spawn(options.command, options.args, { cwd: options.cwd, env: environment, stdio: ["pipe", "pipe", "pipe"] });
+  const { child, exited, stop } = runtimeProcess(options.command, options.args, { cwd: options.cwd, env: environment });
   const diagnostic = runtimeDiagnostics(child.stderr);
   const pending = new Map<number, { method: string; resolve(error?: Error, value?: RpcObject): void }>();
   const decoder = new StringDecoder("utf8");
   let remainder = "";
   let nextId = 0;
   let closed: Error | undefined;
-  const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
   let onNotification = (_method: string, _params: RpcObject) => {};
   let onRequest = async (_method: string, _params: RpcObject): Promise<RpcObject | undefined> => undefined;
   let onClose = (_error: Error) => {};
@@ -91,12 +90,7 @@ export function runtimeRpc(options: { command: string; args: string[]; cwd: stri
     closed = error;
     for (const { resolve } of pending.values()) resolve(error);
     child.stdin.destroy();
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGTERM");
-      const kill = setTimeout(() => child.kill("SIGKILL"), 1500);
-      kill.unref();
-      child.once("close", () => clearTimeout(kill));
-    }
+    stop();
     onClose(error);
   }
   child.on("error", () => close(new Error(`Could not launch ${options.command}. Install the official CLI and check PATH.`)));

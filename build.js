@@ -1,6 +1,6 @@
 // PENGUIN: build script that bundles the TypeScript CLI into a single ESM file.
 import * as esbuild from "esbuild";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 
@@ -205,6 +205,12 @@ const preloadOptions = {
   external: ["electron"],
 };
 
+// Start from a clean generated output so files from an older build do not linger in the package.
+// dist/packages holds finished packages and is never touched here.
+await Promise.all([
+  rm("dist/desktop", { recursive: true, force: true }),
+  rm("dist/electron", { recursive: true, force: true }),
+]);
 await mkdir("dist/desktop", { recursive: true });
 for (const font of ["geist", "geist-mono"]) {
   await copyFile(

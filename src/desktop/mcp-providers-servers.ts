@@ -1,4 +1,5 @@
 import type { McpServerConfig } from "../config/types.js";
+import { DEFAULT_MCP_CALL_LIMIT_MS, MAX_MCP_CALL_LIMIT_MS, MIN_MCP_CALL_LIMIT_MS } from "../mcp/limits.js";
 import type { CatalogEntry, McpCatalogData, McpProvidersDeps, McpServer } from "./mcp-providers-types.js";
 import type { ChoiceOption, FieldLabel, NextRunResult, NoticeSeverity, RequestFailure } from "./renderer-types.js";
 
@@ -369,6 +370,11 @@ export function mountMcpServers(deps: McpProvidersDeps) {
       placeholder: "SERVICE_API_KEY", pattern: "[A-Za-z_][A-Za-z0-9_]*",
     });
     const authToken = field("Credential", "authToken", "", { type: "password" });
+    const callLimit = field("Tool call limit in seconds (optional)", "callLimit", item?.timeoutMs ? item.timeoutMs / 1000 : "", {
+      type: "number", min: MIN_MCP_CALL_LIMIT_MS / 1000, max: MAX_MCP_CALL_LIMIT_MS / 1000, placeholder: String(DEFAULT_MCP_CALL_LIMIT_MS / 1000),
+      title: "Progress reported by the server restarts this limit, up to one hour in total.",
+    });
+    callLimit.lastElementChild.step = "any";
     const oauthClientId = field("OAuth client ID (optional)", "oauthClientId", item?.oauthClientId ?? "", {
       placeholder: "For servers without dynamic client registration",
     });
@@ -483,12 +489,15 @@ export function mountMcpServers(deps: McpProvidersDeps) {
     for (const input of [name, authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
     oauthScopes.lastElementChild.oninput = syncScopeBoxes;
     update();
-    modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
-      save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
+    modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) => {
+      const { callLimit: seconds, ...values } = Object.fromEntries(form);
+      return save({ ...values, kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
         shareWithRuntimes: form.getAll("shareWithRuntimes"),
-        ...(entry ? { catalogId: entry.id } : {}) }),
+        timeoutMs: seconds ? Math.round(Number(seconds) * 1000) : "",
+        ...(entry ? { catalogId: entry.id } : {}) });
+    },
     [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
-      oauthClientId, oauthScopes, ...(scopeGroup ? [scopeGroup] : []), oauthHelp, ...shares.map(({ share }) => share), help],
+      oauthClientId, oauthScopes, ...(scopeGroup ? [scopeGroup] : []), oauthHelp, callLimit, ...shares.map(({ share }) => share), help],
     entry ? "Available in all projects. Enable this server and grant access per project when ready."
       : !item ? "Available in all projects, enabled here. Enable it in other projects from their settings."
       : item.scope === "global" ? "Changing this definition affects every project that uses it." : undefined);
