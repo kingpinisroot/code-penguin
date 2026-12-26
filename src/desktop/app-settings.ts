@@ -433,6 +433,42 @@ export function mountAppSettings(deps: SettingsDeps) {
     choices($("default-model"), provider ? deps.models.modelOptions(provider) : [["", "Choose a provider first"]], preferred);
   }
 
+  function utilityModelChoices(preferred?: string) {
+    const provider = $<HTMLSelectElement>("utility-provider").value;
+    const model = $<HTMLSelectElement>("utility-model");
+    const autoTitle = $<HTMLInputElement>("utility-auto-title");
+    const handoffSummary = $<HTMLInputElement>("utility-handoff-summary");
+    model.disabled = !provider;
+    autoTitle.disabled = !provider;
+    handoffSummary.disabled = !provider;
+    choices(model, provider ? deps.models.modelOptions(provider) : [["", "Off (disabled)"]], preferred);
+  }
+
+  function renderUtilityModel(draft?: { provider?: string; model?: string; autoTitle?: boolean; handoffSummary?: boolean }) {
+    const saved = state.boot!.preferences.defaults?.utilityModel ?? null;
+    const values = draft ?? {
+      provider: saved?.provider ?? "",
+      model: saved?.model ?? "",
+      autoTitle: saved?.autoTitle !== false,
+      handoffSummary: saved?.handoffSummary !== false,
+    };
+    const options = [["", "Off (disabled)"], ...deps.models.providerOptions(true).filter(([id]) => Boolean(id))] as Array<[string, string]>;
+    choices($<HTMLSelectElement>("utility-provider"), options, values.provider ?? "");
+    $<HTMLInputElement>("utility-auto-title").checked = values.autoTitle !== false;
+    $<HTMLInputElement>("utility-handoff-summary").checked = values.handoffSummary !== false;
+    utilityModelChoices(values.model);
+    if (!draft) manualForms.get("utility-model-form")?.rebase();
+  }
+
+  async function saveUtilityModel() {
+    const provider = $<HTMLSelectElement>("utility-provider").value;
+    const model = $<HTMLSelectElement>("utility-model").value;
+    const autoTitle = $<HTMLInputElement>("utility-auto-title").checked;
+    const handoffSummary = $<HTMLInputElement>("utility-handoff-summary").checked;
+    await deps.boot.save({ kind: "utilityModel", provider, model: provider ? model : "", autoTitle, handoffSummary });
+    notice(provider ? "Background model saved." : "Background model turned off.", "success");
+  }
+
   function renderRunDefaults(draft?: Partial<Record<string, string>>) {
     const { preferences, defaults: effective } = state.boot!;
     const values = draft ?? { provider: preferences.defaults?.provider ?? "", model: preferences.defaults?.model,
@@ -525,6 +561,11 @@ export function mountAppSettings(deps: SettingsDeps) {
       restore: () => renderRunDefaults(),
       save: () => saveRunDefaults(Object.fromEntries(new FormData($("defaults")))),
     }));
+    $<HTMLSelectElement>("utility-provider").onchange = () => utilityModelChoices();
+    manualForms.set("utility-model-form", settingsUi.manual("utility-model-form", {
+      restore: () => renderUtilityModel(),
+      save: () => saveUtilityModel(),
+    }));
     $("notification-settings").elements.notifyApprovals.onchange = event => {
       $("notification-settings").elements.approvalSound.disabled = !(event.target as HTMLInputElement).checked;
     };
@@ -547,7 +588,7 @@ export function mountAppSettings(deps: SettingsDeps) {
 
   return {
     wallpaper, syncDefaultPermission, loadRuntimeSettings, saveRuntimeSettings, syncRuntimeProject, renderBackground, selectSettings,
-    renderRunDefaults, saveRunDefaults, restoreRuntimeForm, manualForms, mountPages, bindForms,
+    renderRunDefaults, renderUtilityModel, saveRunDefaults, restoreRuntimeForm, manualForms, mountPages, bindForms,
     get runtimeSettings() { return runtimeSettings; },
     get savingDefaultPermission() { return savingDefaultPermission; },
     set savingDefaultPermission(value) { savingDefaultPermission = value; },

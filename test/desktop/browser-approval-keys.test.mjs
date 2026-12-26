@@ -74,6 +74,12 @@ test("Shift+Tab in the composer leads to a waiting approval and never allows it 
   await evaluate("window.clock = performance.now(); performance.now = () => clock; void 0");
   await press("Tab", shift);
   assert.equal(await focused(), "one deny", "the oldest request, on the button that comes first");
+  const described = await evaluate(`(() => {
+    const id = document.activeElement.getAttribute("aria-describedby");
+    return id ? document.getElementById(id)?.textContent ?? "" : "";
+  })()`);
+  assert.match(described, /bash/);
+  assert.match(described, /npm test one/);
   assert.match(await evaluate('q("#request-dock .approval > small:last-of-type").textContent'), /^From the composer · Shift\+Tab/);
   // A key still meant for the composer allows nothing.
   await press("a");

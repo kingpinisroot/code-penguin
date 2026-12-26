@@ -40,6 +40,17 @@
                 <div id="fallback-picker" hidden></div>
                 <div class="row-actions save-footer"><button id="edit-fallbacks" data-setting-focus type="button" data-edit disabled>Add fallback…</button><button class="primary" type="submit" disabled>Save fallback order</button><button type="button" data-discard hidden>Discard changes</button><span class="save-hint" data-save-status></span></div>
               </form>
+              <form id="utility-model-form" class="section-block" data-subsection="utility" data-label="Background model" data-setting-id="models.utility" data-save="manual">
+                <h2>Background model <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
+                <p>Optional fast, low-cost model for automatic chat titles and runtime handoff summaries. Leave off to use local defaults.</p>
+                <div class="fields">
+                  <div class="setting" data-setting-id="models.utility-provider"><label>Background provider<select name="provider" id="utility-provider"></select></label></div>
+                  <div class="setting" data-setting-id="models.utility-model"><label>Background model<select name="model" id="utility-model"></select></label></div>
+                  <div class="setting" data-setting-id="models.utility-auto-title"><label class="runtime-check"><input type="checkbox" name="autoTitle" id="utility-auto-title" checked> Auto-name new chats</label></div>
+                  <div class="setting" data-setting-id="models.utility-handoff-summary"><label class="runtime-check"><input type="checkbox" name="handoffSummary" id="utility-handoff-summary" checked> Summarize runtime handoffs</label></div>
+                </div>
+                <div class="row-actions save-footer"><button class="primary" type="submit" disabled>Save background model</button><button type="button" data-discard hidden>Discard changes</button><span class="save-hint" data-save-status>Saved when you choose Save background model</span></div>
+              </form>
               <section class="section-block" data-subsection="runtimes" data-label="Runtimes" data-setting-id="models.runtimes">
                 <h2>Runtimes <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
                 <div id="settings-runtimes"></div>

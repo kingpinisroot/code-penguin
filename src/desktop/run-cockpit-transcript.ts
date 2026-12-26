@@ -144,7 +144,8 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
     }
     const body = entry.details.lastElementChild!;
     // Follow new text only while the reader is already at the bottom.
-    const follow = body.scrollHeight - body.clientHeight - body.scrollTop <= 8;
+    const prevTop = body.scrollTop;
+    const follow = body.scrollHeight - body.clientHeight - prevTop <= 8;
     body.classList.toggle("chat-text", plain);
     if (plain) {
       entry.reasoningPlainNode = renderPlainStream(body, entry.reasoning, entry.reasoningPlainNode,
@@ -153,7 +154,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
       entry.reasoningPlainNode = null;
       body.replaceChildren(...deps.markdown(entry.reasoning).childNodes);
     }
-    if (follow) body.scrollTop = body.scrollHeight;
+    body.scrollTop = follow ? body.scrollHeight : prevTop;
   }
   let renderTimer: Timer | 0 = 0;
   let lastPaint = 0;

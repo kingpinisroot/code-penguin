@@ -428,8 +428,10 @@ export function mountChatList(deps: SidebarDeps, { openSession, renderBranchOrig
       const title = (form.get("title") as string).trim();
       await request(`/api/sessions/${item.id}`, "PATCH", { title });
       item.title = title;
+      item.titleSource = "user";
       if (state.session?.id === item.id) {
         state.session.title = title;
+        state.session.titleSource = "user";
         state.session.renamed = true;
         updateRoute();
       }

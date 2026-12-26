@@ -20,7 +20,7 @@ import { messagesFromEvents, REASONING_OMITTED_MARKER, selectedMessages } from "
 import type {
   AppendSessionEventOptions, ChatSettings, CheckpointRestoreRecord, CreateSessionBranchOptions, CreateSessionOptions,
   DeleteSessionOptions, ListSessionsOptions, LoadSessionOptions, Session, SessionEvent, SessionEventType, SessionMeta,
-  SessionWorktree,
+  SessionTitleSource, SessionWorktree,
 } from "./index.js";
 
 export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
@@ -297,7 +297,7 @@ function exclusively<T>(file: string, action: () => Promise<T>): Promise<T> {
 // ---------------------------------------------------------------------------
 
 export async function createSession(options: CreateSessionOptions): Promise<Session> {
-  const { workspace, model, penguinHome, title, projectId, parentSessionId, branchType, branchFromEventIndex, attachments = [] } = options;
+  const { workspace, model, penguinHome, title, titleSource = "default", projectId, parentSessionId, branchType, branchFromEventIndex, attachments = [] } = options;
   const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
   const id = options.id ?? newSessionId();
   validateSessionId(id);
@@ -316,6 +316,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
     branchFromEventIndex,
     model,
     title,
+    titleSource,
     attachments,
     createdAt,
     updatedAt: createdAt,
@@ -333,6 +334,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
     branchFromEventIndex,
     model,
     title,
+    titleSource,
     attachments: [...attachments],
     messages: [],
     events: [],
@@ -364,6 +366,7 @@ export async function createSessionBranch(options: CreateSessionBranchOptions): 
     model: source.model,
     penguinHome,
     title: title ?? `${source.title || "Conversation"} (${branchType})`.slice(0, 100),
+    titleSource: "user",
     projectId: source.projectId,
     attachments: source.attachments,
     parentSessionId: source.id,
@@ -413,9 +416,31 @@ export async function setSessionWorktree(session: Session, worktree: SessionWork
   });
 }
 
-export async function renameSession(session: Session, title: string): Promise<void> {
+function parseTitleSource(value: unknown): SessionTitleSource | undefined {
+  return value === "default" || value === "auto" || value === "user" ? value : undefined;
+}
+
+export async function renameSession(
+  session: Session,
+  title: string,
+  options?: { source?: SessionTitleSource; onlyIfNotUser?: boolean },
+): Promise<boolean> {
   const file = session.filePath;
-  await exclusively(file, () => patchSessionHeader(file, (meta) => redactHeader({ ...meta, title })));
+  const source: SessionTitleSource = options?.source ?? "user";
+  let updated = false;
+  await exclusively(file, () => patchSessionHeader(file, (meta) => {
+    if (options?.onlyIfNotUser && parseTitleSource(meta.titleSource) === "user") {
+      updated = false;
+      return meta;
+    }
+    updated = true;
+    return redactHeader({ ...meta, title, titleSource: source });
+  }));
+  if (updated) {
+    session.title = redactSecretsInString(title);
+    session.titleSource = source;
+  }
+  return updated;
 }
 
 async function appendToFile(session: Session, event: SessionEvent) {
@@ -733,6 +758,7 @@ export async function loadSession(options: LoadSessionOptions): Promise<Session>
     model: resolvedModel,
     // Titles written before the current patterns are scrubbed again on the way out.
     title: redactSecretsInString(String(meta.title ?? undefined)),
+    ...(parseTitleSource(meta.titleSource) ? { titleSource: parseTitleSource(meta.titleSource) } : {}),
     attachments: Array.isArray(meta.attachments)
       ? meta.attachments as SourceReference[]
       : [],
@@ -792,6 +818,7 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
         branchFromEventIndex: Number.isInteger(meta.branchFromEventIndex) ? meta.branchFromEventIndex as number : undefined,
         model: String((meta as Record<string, unknown>).model ?? ""),
         title: typeof meta.title === "string" ? redactSecretsInString(meta.title) : undefined,
+        ...(parseTitleSource(meta.titleSource) ? { titleSource: parseTitleSource(meta.titleSource) } : {}),
         messageCount: Number((meta as Record<string, unknown>).messageCount ?? 0),
         attachmentCount,
       });

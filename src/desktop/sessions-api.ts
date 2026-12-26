@@ -33,7 +33,8 @@ import { appendRuntimeSegment, appendSessionEvent, chatSettings, createSession, 
 import { validSubagentId, type SubagentTranscriptStore } from "../subagents/transcript.js";
 import { conversationActivity } from "./activity.js";
 import { chatTimeline } from "./chat.js";
-import { buildHandoff, openHandoff } from "./handoff.js";
+import { openHandoff, prepareHandoff } from "./handoff.js";
+import { resolveUtilityTarget } from "./utility-model.js";
 import { bodyOf, HOST_CALL_LIMITS, json, withDeadline } from "./http-core.js";
 import { markPastedImagesUsed } from "./pasted-images.js";
 import { isPermissionPreset, requiresFullAccessConfirmation, resolveEffectiveAccess } from "./permissions.js";
@@ -101,7 +102,7 @@ export interface SessionRouteContext {
     activeIds(runtime: AgentRuntime): Promise<Set<string>>;
   }>;
   runtimeMcp(runtime: AgentRuntime, ids: Set<string>, cwd: string, servers: PenguinConfig["mcpServers"],
-    unavailable: (name: string) => void): ReturnType<typeof prepareRuntimeMcp>;
+    unavailable: (name: string, reason?: string) => void): ReturnType<typeof prepareRuntimeMcp>;
 }
 
 /** Paths this module may answer. Like the session ID patterns behind it, this ignores case. */
@@ -141,7 +142,9 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
     const input = await bodyOf(request);
     // A new conversation can open while other conversations run (Ctrl+N).
     if (ctx.deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
-    const title = typeof input.title === "string" && input.title.trim() ? input.title.trim().slice(0, 100) : "New chat";
+    const explicitTitle = typeof input.title === "string" && input.title.trim() ? input.title.trim().slice(0, 100) : undefined;
+    const title = explicitTitle ?? "New chat";
+    const titleSource = explicitTitle && explicitTitle !== "New chat" ? "user" : "default";
     const model = typeof input.model === "string" ? input.model.slice(0, 200) : "";
     const projectId = typeof input.projectId === "string" ? input.projectId : selectedProjectId ?? "";
     const project = requireProject(projectId);
@@ -156,7 +159,7 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       throw new WorkbenchError(409, "worktree_unsupported", "Choose a project folder before starting a worktree chat.");
     }
     const attachments = input.attachments === undefined ? [] : await normalizeSources(input.attachments, 16, 1024);
-    const session = await createSession({ workspace: sessionWorkspace, penguinHome, title, model, projectId, attachments });
+    const session = await createSession({ workspace: sessionWorkspace, penguinHome, title, titleSource, model, projectId, attachments });
     if (input.worktree === true) {
       // The chat exists first, so its ID names the folder and branch; it is removed again if Git fails.
       try {
@@ -520,8 +523,11 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
       const mcp = inventory
         ? await runtimeMcp(runtime, await inventory.activeIds(runtime), runWorkspace, runPrefs.mcp, () => {})
         : { shared: [], secrets: [] };
-      const handoff = buildHandoff(session.events, mcp.secrets);
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)]);
+      const handoff = await prepareHandoff({
+        events: session.events, title: session.title, secrets: mcp.secrets,
+        utility: resolveUtilityTarget(runPrefs, settings.preferences?.key, "handoffSummary"), signal,
+      });
       const opened = await openHandoff(runtime, session.id, runWorkspace, await settingsTrusted(runWorkspace), handoff, plan.runtimeSelection,
         mcp.shared, mcp.secrets, signal);
       signal.throwIfAborted();
@@ -585,11 +591,15 @@ export async function handleSessionRoute(request: IncomingMessage, response: Ser
         throw new RequestError(400, "Enter a chat name under 100 characters.");
       }
       if (typeof update?.title === "string") {
+        if (update.source !== undefined && update.source !== "default" && update.source !== "user") {
+          throw new RequestError(400, "Invalid title source.", "invalid_parameter", { parameter: "source" });
+        }
+        const source = update.source ?? "user";
         // Renaming only rewrites the header through the session's serialized,
         // locked writer, so it is safe while a run appends to the transcript.
         if (ctx.deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
-        await renameSession(await sessionById(id), update.title.trim());
-        json(response, { id, title: redactSecretsInString(update.title.trim()) });
+        await renameSession(await sessionById(id), update.title.trim(), { source });
+        json(response, { id, title: redactSecretsInString(update.title.trim()), titleSource: source });
         return true;
       }
       sessionGuard(id);

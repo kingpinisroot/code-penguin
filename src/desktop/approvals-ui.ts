@@ -484,14 +484,28 @@ export function mountApprovals(deps: ApprovalsDeps) {
       }
     }
     const denyLabel = !inInbox && input && data.form !== "secrets" ? "Skip" : input || elicitation ? "Decline" : "Deny";
+    const targetHint = !hiddenContent && !data.redacted
+      ? (risk?.command || risk?.paths?.slice(0, 2).join(", ")
+        || (typeof args.command === "string" ? args.command : undefined)
+        || (typeof args.path === "string" ? args.path : typeof args.filePath === "string" ? args.filePath : undefined)
+        || data.summary || data.reason)
+      : (data.summary || data.reason);
+    const descParts = [title, data.tool, targetHint];
+    const descriptionText = descParts.filter(Boolean).join(" · ").slice(0, 140);
+    const descriptionId = "approval-desc-" + (inInbox ? "inbox-" : "") + data.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const description = el("span", descriptionText, "sr-only");
+    description.id = descriptionId;
+    panel.append(description);
     const deny = decision(denyLabel, "D", () => decide(false, false));
     deny.dataset.action = "deny";
     deny.setAttribute("aria-keyshortcuts", inInbox ? "d" : "D");
+    if (descriptionText) deny.setAttribute("aria-describedby", descriptionId);
     controls.append(deny);
     if (valid && !input && !elicitation && !remember && !gitAction && data.canRemember === true) {
       const allowRun = decision("Allow for this run", "Shift+A", () => decide(true, true));
       allowRun.dataset.action = "allow-run";
       allowRun.title = "Allow the same command, the same file or the same call again during this run. Never saved to disk.";
+      if (descriptionText) allowRun.setAttribute("aria-describedby", descriptionId);
       controls.append(allowRun);
     }
     if (valid) {
@@ -499,6 +513,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
       const accept = decision(remember ? "Always allow" : input ? (data.form === "secrets" ? "Save securely" : "Send answers") : urlMode ? "Confirm" :
         elicitation ? "Submit" : inInbox ? "Allow" : "Allow once", "A", () => decide(true), "primary");
       accept.dataset.action = remember ? "always-allow" : "allow";
+      if (descriptionText) accept.setAttribute("aria-describedby", descriptionId);
       controls.append(accept);
     }
     const once = controls.querySelector<HTMLButtonElement>('[data-action="allow"]');

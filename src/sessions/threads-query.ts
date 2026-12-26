@@ -17,7 +17,7 @@ import type { RateLimitSnapshot } from "../llm/usage.js";
 import { selectedSessionEvents } from "./variants.js";
 import {
   DEFAULT_SESSIONS_DIR_NAME, loadSession, readSessionHeader, redactSecretsInString, sessionPreview, sessionWorktree, summarizeTokenUsage,
-  type Session, type SessionEvent, type SessionMessage, type SessionPreview, type SessionTokenUsage, type SessionWorktree,
+  type Session, type SessionEvent, type SessionMessage, type SessionPreview, type SessionTitleSource, type SessionTokenUsage, type SessionWorktree,
 } from "./index.js";
 
 export const THREAD_API_VERSION = 1;
@@ -54,6 +54,7 @@ export function assertId(id: string): void {
 export interface ThreadSummary {
   id: string;
   title?: string;
+  titleSource?: SessionTitleSource;
   createdAt: string;
   updatedAt: string;
   workspace: string;
@@ -100,6 +101,8 @@ export function summaryFromHeader(id: string, meta: Header, projects?: readonly 
   return {
     id,
     ...(typeof meta.title === "string" ? { title: meta.title } : {}),
+    ...(meta.titleSource === "default" || meta.titleSource === "auto" || meta.titleSource === "user"
+      ? { titleSource: meta.titleSource } : {}),
     createdAt: str(meta.createdAt) ?? "",
     updatedAt,
     workspace,

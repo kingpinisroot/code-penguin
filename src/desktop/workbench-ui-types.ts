@@ -33,6 +33,7 @@ export interface WorkbenchDeps extends Pick<RendererDeps, "$" | "modal" | "el" |
   transientMenus: readonly (HTMLElement & { open: boolean })[];
   /** `changed` is set when the project moved to another folder. */
   syncProject(changed?: boolean): Promise<unknown>;
+  sessionTitleChanged?(sessionId: string, title: string, titleSource: "auto" | "default" | "user"): void;
   chat: Pick<ActivityPanelDeps, "toolActivity" | "reasoningBlock" | "helperLogo" | "canRestore" | "restored"> &
     SidechatDeps["chat"] & Parameters<typeof mountAIReview>[0]["chat"];
   documents: Pick<DocumentsDeps, "native" | "openSession" | "openNote" | "codeLabel" | "copyButton"> & Pick<RendererDeps, "field" | "modal">;

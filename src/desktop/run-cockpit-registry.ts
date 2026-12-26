@@ -418,7 +418,9 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
       } catch (error) {
         if (!activeView() || (error as RunApiError).code === "run_not_found") return;
         if ((error as RunApiError).code === "run_ended" && (error as RunApiError).details?.run?.outcome) {
-          event({ type: "finished", data: (error as RunApiError).details!.run!.outcome, at: (error as RunApiError).details!.run!.endedAt });
+          const outcome = (error as RunApiError).details!.run!.outcome!;
+          if (outcome.error) event({ type: "error", data: outcome.error });
+          event({ type: "finished", data: outcome, at: (error as RunApiError).details!.run!.endedAt });
           return;
         }
         const transient = error instanceof TypeError || ["AbortError", "TimeoutError"].includes((error as RunApiError).name) ||

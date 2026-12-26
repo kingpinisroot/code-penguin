@@ -81,9 +81,16 @@ export type DesktopBrowser =
     bind(runId: string, options?: BrowserBindOptions & { sessionId?: string | null; projectId?: string | null; label?: string }): DesktopBrowserHost | undefined }
   | { readonly concurrent?: false; bind(runId: string, options?: BrowserBindOptions): BrowserRunHost };
 
+export interface UtilityModelPreference {
+  provider: string;
+  model: string;
+  autoTitle?: boolean;
+  handoffSummary?: boolean;
+}
+
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
-  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean; duringRunMode?: "queue" | "steer"; queueAfterRun?: boolean; notifyApprovals?: boolean; notifyFinishedRuns?: boolean; approvalSound?: boolean };
+  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; utilityModel?: UtilityModelPreference | null; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean; duringRunMode?: "queue" | "steer"; queueAfterRun?: boolean; notifyApprovals?: boolean; notifyFinishedRuns?: boolean; approvalSound?: boolean };
   /** Electron only: keep running in the tray and start at login (see src/electron/background.ts). */
   background?: { keepRunning: boolean; startAtLogin: boolean; startAtLoginAvailable?: boolean; trayAvailable?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose" | "lime" | "coral"; density?: "normal" | "compact"; systemColor?: "penguin" | "slate" | "ocean" | "sand" | "grove" | "clay"; palette?: ThemePalette };

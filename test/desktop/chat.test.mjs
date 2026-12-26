@@ -194,7 +194,7 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.equal((await send(chat + "/open-workspace", "POST", { path: otherWorkspace })).status, 200);
   assert.deepEqual(opened, [workspace]);
   const renamed = await (await send(chat, "PATCH", { title: "Renamed" })).json();
-  assert.deepEqual(renamed, { id, title: "Renamed" });
+  assert.deepEqual(renamed, { id, title: "Renamed", titleSource: "user" });
   const fork = await (await send(chat + "/fork", "POST", {})).json();
   assert.equal(fork.parentSessionId, id);
   assert.equal(fork.branchFromEventIndex, final.eventIndex);

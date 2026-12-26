@@ -537,6 +537,19 @@ const workbench = mountWorkbench({ $, modal, syncModalBackground, el, button, st
     await changeProject();
     if (workspaceChanged && state.session?.id) await sidebar.refreshChatWorkspace(state.session.id);
   },
+  sessionTitleChanged(sessionId, title, titleSource) {
+    if (state.session?.id === sessionId && !state.session.renamed && state.session.titleSource !== "user") {
+      state.session.title = title;
+      state.session.titleSource = titleSource;
+      updateRoute();
+    }
+    const item = state.sessions.find(({ id }) => id === sessionId);
+    if (item && item.titleSource !== "user") {
+      item.title = title;
+      item.titleSource = titleSource;
+      renderSessions();
+    }
+  },
   chat: chat.workbenchHost(),
 });
 

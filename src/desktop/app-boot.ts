@@ -54,6 +54,12 @@ export function mountAppBoot(deps: BootDeps) {
     deps.permissions.renderPermission();
     deps.settings.syncRuntimeProject();
     deps.settings.renderRunDefaults(deps.settings.settingsUi.locked("defaults") ? Object.fromEntries(new FormData($("defaults"))) as Record<string, string> : undefined);
+    deps.settings.renderUtilityModel(deps.settings.settingsUi.locked("utility-model-form") ? {
+      provider: $<HTMLSelectElement>("utility-provider").value,
+      model: $<HTMLSelectElement>("utility-model").value,
+      autoTitle: $<HTMLInputElement>("utility-auto-title").checked,
+      handoffSummary: $<HTMLInputElement>("utility-handoff-summary").checked,
+    } : undefined);
     $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
     deps.settings.renderBackground(data.background);
     if (!deps.settings.settingsUi.locked("notification-settings")) {

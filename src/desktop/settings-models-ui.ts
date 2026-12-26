@@ -19,6 +19,7 @@ export const defaults = {
   "notifications.message-duration": "normal",
   "notifications.approvals": true, "notifications.finished-runs": true, "notifications.approval-sound": true,
   "models.max-turns": "", "models.auto-continue": "0",
+  "models.utility-provider": "", "models.utility-model": "", "models.utility-auto-title": true, "models.utility-handoff-summary": true,
   "agent.autonomy": "50", "agent.max-concurrent-delegates": "4", "agent.communication": "adaptive", "agent.always-plan": false, "agent.plan-complex": true,
   "agent.clarify-early": true, "agent.implement-after-confirmation": true, "agent.confirm-approach": true,
   "prompt.system-prompt": "standard", "prompt.custom-instructions": "", "prompt.workflow-instructions": "",

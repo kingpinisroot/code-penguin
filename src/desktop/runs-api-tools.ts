@@ -44,7 +44,11 @@ function createRunMcp(run: ActiveRun) {
   const delegateMcp = delegateMcpLoader<McpManager>(run.signal);
   const ensureDelegateMcp = (security: NativeChildSecurity) => delegateMcp.ensure(async () => {
     const prepared = await runtimeMcp(defaultRuntime, capabilitiesOf(defaultRuntime), runWorkspace, config.mcpServers,
-      (name) => send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`));
+      (name, reason) => {
+        const text = `MCP unavailable: ${name}. ${reason ?? "Its saved credential could not be unlocked."}`;
+        send("log", text);
+        send("warning", text);
+      });
     run.addSecrets(prepared.secrets);
     const defs: Record<string, McpServerDef> = Object.fromEntries(Object.entries(prepared.local ?? {})
       .map(([name, entry]) => [name, { ...entry, name }]));
@@ -118,9 +122,11 @@ function createRunMcp(run: ActiveRun) {
       // Penguin can authenticate harness-configured servers too. Vendor sharing
       // remains limited to explicit desktop assignments.
       const servers = runtime.mcp === "local" ? config.mcpServers : runPrefs.mcp;
-      const mcp = await runtimeMcp(runtime, capabilityIds, runWorkspace, servers, (name) => {
+      const mcp = await runtimeMcp(runtime, capabilityIds, runWorkspace, servers, (name, reason) => {
         if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
-        send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
+        const text = `MCP unavailable: ${name}. ${reason ?? "Its saved credential could not be unlocked."}`;
+        send("log", text);
+        send("warning", text);
       });
       run.addSecrets(mcp.secrets);
       const proxied = await proxyStdioMcp(runtime, mcp.proxiedStdio, mcp.secrets, run.signal, (text) => send("log", text));

@@ -380,7 +380,7 @@ export type RuntimeSegment = Omit<RuntimeLink, "threadId"> & { settings: ChatSet
  * a provisional chat for a new conversation and replaces it with the saved one
  * (SavedSessionDetail) when the first run ends or the chat is opened again.
  */
-export interface SessionDetail extends Pick<Session, "id" | "title" | "projectId" | "parentSessionId" | "branchType" | "branchFromEventIndex">,
+export interface SessionDetail extends Pick<Session, "id" | "title" | "titleSource" | "projectId" | "parentSessionId" | "branchType" | "branchFromEventIndex">,
   Partial<Pick<Session, "createdAt" | "updatedAt" | "workspace" | "model" | "attachments" | "messages" | "usage">> {
   events: SessionEvent[];
   settings: ChatSettings;

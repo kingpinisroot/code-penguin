@@ -106,6 +106,11 @@ export function mountWorkbenchPanels(deps: WorkbenchDeps, state: WorkbenchState,
       stopWatch = watchWorkspace({ projectId: state.project.id, request, status: $("wb-watch"),
         syncProject: changed => syncProject(changed).catch((error: unknown) => notice((error as Error).message)),
         refresh(event?: LiveEvent) {
+          if (event?.type === "session_title_changed") {
+            const detail = event as { sessionId?: string; title?: string; titleSource?: "auto" | "default" | "user" };
+            if (detail.sessionId && detail.title && detail.titleSource) deps.sessionTitleChanged?.(detail.sessionId, detail.title, detail.titleSource);
+            return;
+          }
           if (event?.type === "artifact_changed" || event?.type === "memory_draft_changed") return docs.event(event.type, event);
           void activity.git(state.project);
           if (!event) docs.refresh();

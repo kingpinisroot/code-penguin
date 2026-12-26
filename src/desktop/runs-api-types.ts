@@ -84,7 +84,7 @@ export interface RunRouteContext {
     activeIds(runtime: AgentRuntime): Promise<Set<string>>;
   }>;
   runtimeMcp(runtime: AgentRuntime, ids: Set<string>, cwd: string, servers: PenguinConfig["mcpServers"],
-    unavailable: (name: string) => void): ReturnType<typeof prepareRuntimeMcp>;
+    unavailable: (name: string, reason?: string) => void): ReturnType<typeof prepareRuntimeMcp>;
   /** The preview's workspace scope; stops a preview of another project or folder first. */
   previewScope(projectId: string, sessionId?: unknown): Promise<WorkbenchScope>;
   stopPreview(): Promise<void>;

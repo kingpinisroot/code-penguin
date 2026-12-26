@@ -58,7 +58,8 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
   servers: PenguinConfig["mcpServers"], credentials: {
     token?(name: string): Promise<string | undefined>;
     oauth(name: string): Promise<string | undefined>;
-    unavailable(name: string): void;
+    oauthError?(name: string): string | undefined;
+    unavailable(name: string, reason?: string): void;
   }) {
   const local: PenguinConfig["mcpServers"] = {};
   const shared: RuntimeMcpHttpServer[] = [];
@@ -75,13 +76,18 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
     const proxied = remote && !url && shareableStdio(server);
     if (remote && !url && !proxied) continue;
     const oauth = server.transport === "http" && await credentials.oauth(name);
+    const oauthFailure = server.transport === "http" && !oauth ? credentials.oauthError?.(name) : undefined;
     const needsToken = server.transport === "http" ? server.authType : server.authEnv;
     const token = oauth || (needsToken && (remote || server.authToken)
       ? await credentials.token?.(name).catch(() => undefined) : undefined);
-    if (needsToken && (remote || server.authToken) && !token) {
-      if (remote) throw new Error(`Unlock the saved credential for MCP server ${name}.`);
+    if ((needsToken && (remote || server.authToken) && !token) || (oauthFailure && !token)) {
+      if (remote) {
+        throw new Error(oauthFailure
+          ? `MCP server ${name}: ${oauthFailure}`
+          : `Unlock the saved credential for MCP server ${name}.`);
+      }
       local[name] = { ...server, authToken: undefined, disabled: true };
-      credentials.unavailable(name);
+      credentials.unavailable(name, oauthFailure);
       continue;
     }
     const authType = oauth ? "bearer" : server.authType;

@@ -164,7 +164,7 @@ export function mountAppChat(deps: AppChatDeps) {
       helperActivity: helperActivity as CockpitDeps["helperActivity"], formatDuration, updateActivityTimers, settleActivity,
       startActivity, appendActivity, openActivity, appendReasoning, formatModelName, desktopModelName,
       $, icon, request, readEvents: readEvents as CockpitDeps["readEvents"], stream: stream as CockpitDeps["stream"], state, el,
-      button, pretty, notice, updateRoute, show,
+      button, pretty, notice, updateRoute, show, openSettings: section => { show("settings"); deps.settings.selectSettings(section); },
       activeProject, runtimeNames, handoffs, pendingHandoff, activeRuntime, runtimeInfo, vendorDrafts,
       vendorKey, catalog, providerRuntime, sessionRuntime, composerKey, contextFiles,
       pendingAttachments, attachedSkills: attachedSkills as CockpitDeps["attachedSkills"], snapshotPrompt, unsentPastes,

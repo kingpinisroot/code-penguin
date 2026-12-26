@@ -162,6 +162,7 @@ interface SettingsPart {
   loadRuntimeSettings(): Promise<void>;
   syncRuntimeProject(): void;
   renderRunDefaults(draft?: Partial<Record<string, string>>): void;
+  renderUtilityModel(draft?: { provider?: string; model?: string; autoTitle?: boolean; handoffSummary?: boolean }): void;
   renderBackground(prefs?: Partial<NonNullable<BootPayload["background"]>>): void;
   wallpaper(method: HttpMethod, data?: object): Promise<boolean | void>;
 }

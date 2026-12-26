@@ -4,6 +4,21 @@ import type { Token, Tokens } from "marked";
 import { linkify } from "./chat-links.js";
 import type { ButtonFn, DesktopState, DomQuery, ElFn, IconFn, ModalFn, Notice, PermissionPreset, ProjectRecord } from "./renderer-types.js";
 
+/** Forward vertical wheel events at a scroll container's edge to the nearest outer scroller. */
+export function chainEdgeWheel(target: HTMLElement): void {
+  target.addEventListener("wheel", event => {
+    if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    const dy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * target.clientHeight : event.deltaY;
+    const max = target.scrollHeight - target.clientHeight;
+    const atEdge = max <= 1 || (dy < 0 && target.scrollTop <= 0) || (dy > 0 && target.scrollTop >= max - 1);
+    if (!atEdge) return;
+    const outer = target.closest(".chat-scroll, .document-scroll, #sidechat-history, .review-scroll, .settings-detail");
+    if (!outer || outer.scrollHeight <= outer.clientHeight + 1) return;
+    event.preventDefault();
+    outer.scrollTop += dy;
+  }, { passive: false });
+}
+
 /** Numbers the fences of one message, so that each keeps its own view settings. */
 interface FenceScope { messageKey: string; index: number }
 
@@ -342,17 +357,7 @@ export function createChatMarkdown(deps: ChatMarkdownDeps) {
     pre.tabIndex = 0;
     pre.setAttribute("role", "region");
     pre.ariaLabel = filename || language || kind;
-    pre.addEventListener("wheel", event => {
-      if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
-      const dy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * pre.clientHeight : event.deltaY;
-      const max = pre.scrollHeight - pre.clientHeight;
-      const atEdge = max <= 1 || (dy < 0 && pre.scrollTop <= 0) || (dy > 0 && pre.scrollTop >= max - 1);
-      if (!atEdge) return;
-      const outer = pre.closest(".chat-scroll, .document-scroll, #sidechat-history, .review-scroll, .settings-detail");
-      if (!outer || outer.scrollHeight <= outer.clientHeight + 1) return;
-      event.preventDefault();
-      outer.scrollTop += dy;
-    }, { passive: false });
+    chainEdgeWheel(pre);
     block.append(head, pre);
     const copy = copyIcon(() => raw, "Copy code");
     copy.dataset.codeAction = "copy";

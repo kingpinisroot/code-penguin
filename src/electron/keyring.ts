@@ -405,6 +405,28 @@ export async function createPreferencesStore({
           return { provider, model };
         });
         next.defaults = { ...next.defaults, fallbacks };
+      } else if (update.kind === "utilityModel") {
+        const provider = field(update.provider ?? "", 63);
+        const model = field(update.model ?? "", 200);
+        if (!provider) {
+          if (next.defaults) {
+            const { utilityModel: _removed, ...rest } = next.defaults;
+            next.defaults = rest;
+          }
+        } else {
+          if (!prefs.providers?.some((item) => item.id === provider && item.models.includes(model))) {
+            throw bad("Choose a saved provider and model.");
+          }
+          if (update.autoTitle !== undefined && typeof update.autoTitle !== "boolean") {
+            throw bad("Choose on or off for automatic chat titles.");
+          }
+          if (update.handoffSummary !== undefined && typeof update.handoffSummary !== "boolean") {
+            throw bad("Choose on or off for runtime handoff summaries.");
+          }
+          next.defaults = { ...next.defaults, utilityModel: {
+            provider, model, autoTitle: update.autoTitle !== false, handoffSummary: update.handoffSummary !== false,
+          } };
+        }
       } else if (isOneOf(["provider", "removeProvider", "providerModelList", "providerModelSettings"], update.kind)) {
         const id = field(update.id, 63);
         if (!/^profile-[a-z0-9-]+$/.test(id)) throw bad("Invalid provider ID.");

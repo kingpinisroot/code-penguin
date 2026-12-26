@@ -71,7 +71,14 @@ interface LegacyProvider extends StoredProvider {
   manualModels?: string[];
 }
 
-export type Selection = { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }> };
+export interface UtilityModelSelection {
+  provider: string;
+  model: string;
+  autoTitle?: boolean;
+  handoffSummary?: boolean;
+}
+
+export type Selection = { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; utilityModel?: UtilityModelSelection | null };
 type StoredPreferences = { providers?: LegacyProvider[]; defaults?: Selection };
 
 const modelPreference = (profile: ProviderProfile | StoredProvider | undefined, model: string): DesktopModelPreference | undefined =>
@@ -144,6 +151,9 @@ export function cleanProviderSelections(defaults: Selection | undefined, profile
   }
   if (defaults.fallbacks) defaults.fallbacks = defaults.fallbacks.filter(
     ({ provider, model }) => offersModel(profiles, provider, model));
+  if (defaults.utilityModel && !offersModel(profiles, defaults.utilityModel.provider, defaults.utilityModel.model)) {
+    delete defaults.utilityModel;
+  }
 }
 
 export function migrateProviderPreferences(prefs: StoredPreferences, env: EnvLike = process.env): boolean {

@@ -232,11 +232,35 @@ export function createRunEvents(
       toolCalls.get(data.toolCallId)?.documentResult(type === "artifact"
         ? { artifactId: data.artifact.id, title: data.artifact.title, action: data.action }
         : { draftId: data.draft.id, title: data.draft.title });
+    } else if (type === "session_title") {
+      if (data.sessionId && data.title && view.session?.id === data.sessionId && !view.session.renamed && view.session.titleSource !== "user") {
+        view.session.title = data.title;
+        view.session.titleSource = data.titleSource;
+        if (state.session?.id === data.sessionId) {
+          state.session.title = data.title;
+          state.session.titleSource = data.titleSource;
+        }
+        const entry = state.sessions.find(({ id }) => id === data.sessionId);
+        if (entry && entry.titleSource !== "user") {
+          entry.title = data.title;
+          entry.titleSource = data.titleSource;
+        }
+        renderSessions();
+        if (visible()) updateRoute();
+      }
     } else if (type === "log") {
       // Agent runtimes explain here why a mode is off or what they wait for.
       if (info.session === "vendor" && typeof data === "string") {
         view.info = data;
         if (visible()) renderRunNote();
+      }
+    } else if (type === "warning") {
+      if (typeof data === "string" && data) {
+        view.info = data;
+        if (visible()) {
+          notice(data, "warning");
+          renderRunNote();
+        }
       }
     } else if (type === "turn_progress") {
       view.turn = data.turn;

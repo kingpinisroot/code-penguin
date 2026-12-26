@@ -75,6 +75,8 @@ export {
 
 export type SessionEventType = "user" | "assistant" | "tool" | "system" | "meta";
 
+export type SessionTitleSource = "default" | "auto" | "user";
+
 export interface ChatSettings {
   goal?: string | null;
   reasoning?: ReasoningMode;
@@ -175,6 +177,7 @@ export interface SessionMeta {
   projectId?: string;
   model: string;
   title?: string;
+  titleSource?: SessionTitleSource;
   messageCount: number;
   attachmentCount: number;
   parentSessionId?: string;
@@ -201,6 +204,7 @@ export interface Session {
   branchFromEventIndex?: number;
   model: string;
   title?: string;
+  titleSource?: SessionTitleSource;
   attachments: SourceReference[];
   messages: SessionMessage[];
   events: SessionEvent[];
@@ -227,6 +231,7 @@ export interface CreateSessionOptions {
   model: string;
   penguinHome?: string;
   title?: string;
+  titleSource?: SessionTitleSource;
   projectId?: string;
   parentSessionId?: string;
   branchType?: "fork" | "edit" | "regenerate";

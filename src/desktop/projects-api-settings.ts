@@ -32,8 +32,10 @@ function selectionChanges(before: Selection | undefined, after: Selection | unde
   const removed = (before?.fallbacks ?? []).filter((item) =>
     !(after?.fallbacks ?? []).some(({ provider, model }) => provider === item.provider && model === item.model));
   const changed = from && (from.provider !== to?.provider || from.model !== to?.model);
-  return changed || removed.length
-    ? { ...(changed ? { default: { from, to } } : {}), ...(removed.length ? { removedFallbacks: removed } : {}) } : undefined;
+  const clearedUtilityModel = Boolean(before?.utilityModel && !after?.utilityModel);
+  return changed || removed.length || clearedUtilityModel
+    ? { ...(changed ? { default: { from, to } } : {}), ...(removed.length ? { removedFallbacks: removed } : {}),
+      ...(clearedUtilityModel ? { clearedUtilityModel: true } : {}) } : undefined;
 }
 
 /** A trust folder from a request: absolute, no `..`, and (when granting) an existing folder. */
@@ -146,6 +148,16 @@ export async function handlePreferencesRoute(request: IncomingMessage, response:
       if (update.kind === "providerFallbacks" && Array.isArray(update.fallbacks)) {
         for (const target of update.fallbacks) assertModelEnabled(prefs, record(target).provider, record(target).model);
       }
+      if (update.kind === "utilityModel") {
+        for (const flag of ["autoTitle", "handoffSummary"] as const) {
+          if (update[flag] !== undefined && typeof update[flag] !== "boolean") {
+            throw new RequestError(400, "Expected a boolean utility model setting.", "invalid_parameter", { parameter: flag });
+          }
+        }
+        if (update.provider !== undefined && update.provider !== null && update.provider !== "") {
+          assertModelEnabled(prefs, update.provider, update.model);
+        }
+      }
       if (update.kind === "providerModelSettings" &&
           !settings.preferences.get(activeWorkspace).providers?.some(({ id }) => id === update.id)) {
         throw new RequestError(400, "Choose a saved provider.", "invalid_parameter", { parameter: "id" });
@@ -187,7 +199,7 @@ export async function handlePreferencesRoute(request: IncomingMessage, response:
     } finally { ctx.deleting = false; }
     // Window and notification preferences take effect immediately.
     json(response, { saved: true, ...(changedSelections ? { selectionChanges: changedSelections } : {}),
-      ...(["appearance", "composer", "notifications"].includes(String(update.kind)) ? {} : nextRun()) });
+      ...(["appearance", "composer", "notifications", "utilityModel"].includes(String(update.kind)) ? {} : nextRun()) });
     return true;
   }
   return false;

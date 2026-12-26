@@ -219,6 +219,7 @@ export interface RunEventData {
   started: StartedEvent;
   command_result: CommandResultEvent;
   session: string;
+  session_title: { sessionId: string; title: string; titleSource: "auto" };
   turn_start: TurnRef & { cause?: string };
   turn_progress: { turn: number };
   turn_limit: Partial<TurnLimitStats> & { action?: string };
@@ -250,6 +251,7 @@ export interface RunEventData {
   memory_draft: { action: string; draft: MemoryDraftRecord; toolCallId: string };
   context: { kind: string; rules?: unknown[]; dropped?: number };
   log: unknown;
+  warning: string;
   run_paused: PausedRun;
   result: RunResultEvent;
   error: unknown;
@@ -485,6 +487,7 @@ export interface RunCockpitDeps extends SharedDeps {
   pretty(value: unknown): string;
   updateRoute(push?: boolean): void;
   show(name: ViewName): void;
+  openSettings(section: string): void;
   updateBeacon(): void;
   renderSessions(): void;
   refreshSessions(): Promise<void>;

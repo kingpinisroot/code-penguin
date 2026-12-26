@@ -1,3 +1,4 @@
+import { chainEdgeWheel } from "./chat-markdown.js";
 import type { MessageActions } from "./chat-renderer-actions.js";
 import type {
   ChatContent, ChatRendererDeps, ChatSession, MessageBody, PluginEvent, ReasoningState, ResponseModel, TimelineItem, Turn, VariantItem,
@@ -185,6 +186,7 @@ export function mountMessages(deps: ChatRendererDeps, { markdown, renderChatCont
     const body = markdown(text);
     body.classList.add("reasoning-body");
     if (interrupted) body.classList.add("reasoning-partial");
+    chainEdgeWheel(body);
     // The body stays last: its scroll position is saved and restored.
     details.append(summary, ...storageNote(text), body);
     return details;
