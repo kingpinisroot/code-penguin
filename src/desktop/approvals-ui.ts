@@ -1,42 +1,13 @@
+import { createApprovalFields, type Question, type ReadField, type SchemaField } from "./approval-fields.js";
 import { shortcut } from "./commands.js";
 import type { ApiRequest } from "./api-client.js";
 import type { ApprovalRisk } from "./approval-cache.js";
 import type { ButtonFn, DomQuery, ElFn, IconFn, NoticeFn, RequestFailure } from "./renderer-types.js";
+import { allowLocked, revealRequest } from "./request-dock-ui.js";
+import type { DockPhase } from "./request-dock-state.js";
+import { dockOf } from "./run-cockpit-dock.js";
 import type { CockpitView } from "./run-cockpit-ui.js";
 import type { PendingApproval, RunSummary } from "./run-registry.js";
-
-interface Question {
-  id: string;
-  question?: string;
-  header?: string;
-  isSecret?: boolean;
-  isOther?: boolean;
-  multiSelect?: boolean;
-  options?: { label: string; description?: string }[] | null;
-}
-/** Reads the current answer. Called only at submission. */
-type ReadField = () => unknown;
-
-interface SchemaOption { value: unknown; name: string }
-/** The part of an MCP elicitation schema the form supports. */
-interface SchemaField {
-  type?: string;
-  title?: string;
-  description?: string;
-  format?: string;
-  default?: unknown;
-  enum?: unknown[];
-  enumNames?: string[];
-  oneOf?: { const: unknown; title?: string }[];
-  anyOf?: { const: unknown; title?: string }[];
-  items?: SchemaField;
-  minItems?: number;
-  maxItems?: number;
-  minLength?: number;
-  maxLength?: number;
-  minimum?: number;
-  maximum?: number;
-}
 
 /** Tool arguments come from the agent. Named fields are those a card reads for a known tool or request kind. */
 interface ApprovalArgs extends Record<string, unknown> {
@@ -126,127 +97,12 @@ export function mountApprovals(deps: ApprovalsDeps) {
     $, el, button, icon, state, request, notice, pretty, codeLines, formatModelName, runs,
     updateRunCount, updateTimers, restoredStatus, renderSessions, runTitle, focusRun, closeSidebar, focusComposer,
   } = deps;
+  const { setSecretVisibility, questionField, schemaField } = createApprovalFields({ el, button, icon });
 
-  function setSecretVisibility(field: Element, visible: boolean) {
-    const input = field.querySelector("input")!;
-    const toggle = field.querySelector("button")!;
-    input.type = visible ? "text" : "password";
-    toggle.setAttribute("aria-label", visible ? "Hide value" : "Show value");
-    toggle.replaceChildren(icon(visible ? "eye-off" : "eye"));
-  }
-
-  // Read values only at submission. Secret answers never enter the draft or transcript.
-  function questionField(panel: HTMLElement, question: Question): ReadField {
-    const label = el("label", question.question || question.header || question.id);
-    const input = el("input");
-    input.type = question.isSecret ? "password" : "text";
-    input.autocomplete = "off";
-    input.spellcheck = false;
-    input.required = true;
-    const options = question.options ?? [];
-    if (options.length && !question.isSecret) {
-      const group = el("fieldset", undefined, "question-options");
-      group.append(el("legend", label.textContent!));
-      const name = crypto.randomUUID();
-      const choices = options.map(option => {
-        const row = el("label");
-        const choice = el("input");
-        choice.type = question.multiSelect ? "checkbox" : "radio";
-        choice.name = name;
-        choice.value = option.label;
-        const copy = el("span", option.label);
-        if (option.description) copy.append(el("small", option.description, "muted"));
-        row.append(choice, copy);
-        group.append(row);
-        return choice;
-      });
-      const other = question.isOther || question.multiSelect !== undefined;
-      input.placeholder = "Other";
-      input.ariaLabel = "Other";
-      if (other) group.append(input);
-      const answers = () => [...choices.filter(item => item.checked).map(item => item.value),
-        ...(input.value.trim() ? [input.value.trim()] : [])];
-      function validate() {
-        input.required = false;
-        choices[0].setCustomValidity(answers().length ? "" : "Choose an answer.");
-      }
-      for (const choice of choices) choice.onchange = () => {
-        if (!question.multiSelect) input.value = "";
-        validate();
-      };
-      input.oninput = () => {
-        if (!question.multiSelect && input.value.trim()) for (const choice of choices) choice.checked = false;
-        validate();
-      };
-      validate();
-      panel.append(group);
-      return answers;
-    }
-    if (question.isSecret) {
-      const field = el("div", undefined, "secret-field");
-      input.id = "secret-" + crypto.randomUUID();
-      label.htmlFor = input.id;
-      const toggle = button("", () => {
-        const { selectionStart, selectionEnd, selectionDirection } = input;
-        setSecretVisibility(field, input.type === "password");
-        input.focus({ preventScroll: true });
-        input.setSelectionRange(selectionStart, selectionEnd, selectionDirection!);
-      }, "secret-toggle");
-      // A form can ask for several secrets, so each eye names its own.
-      label.id = input.id + "-label";
-      toggle.setAttribute("aria-describedby", label.id);
-      field.append(input, toggle);
-      setSecretVisibility(field, false);
-      panel.append(label, field);
-    } else {
-      label.append(input);
-      panel.append(label);
-    }
-    return () => [input.value];
-  }
-
-  function schemaField(panel: HTMLElement, key: string, field: SchemaField, required: boolean): ReadField {
-    const label = el("label", (field.title || key) + (required ? " *" : ""));
-    if (field.description) label.append(el("small", field.description));
-    const multiple = field.type === "array";
-    const schema = multiple ? field.items : field;
-    const options: SchemaOption[] | null = schema?.enum?.map((value, i) => ({ value, name: schema!.enumNames?.[i] ?? String(value) }))
-      ?? (schema?.oneOf ?? schema?.anyOf)?.map((item) => ({ value: item.const, name: item.title ?? String(item.const) }))
-      ?? (field.type === "boolean" ? [{ value: true, name: "Yes" }, { value: false, name: "No" }] : null);
-    const control = el(options ? "select" : "input");
-    control.required = required;
-    label.append(control);
-    panel.append(label);
-    if (options) {
-      (control as HTMLSelectElement).multiple = multiple;
-      if (!multiple) (control as HTMLSelectElement).add(new Option("Choose a value", ""));
-      for (const [index, option] of options.entries()) {
-        const selected = multiple ? Array.isArray(field.default) && field.default.includes(option.value) : field.default === option.value;
-        (control as HTMLSelectElement).add(new Option(option.name, String(index), false, Boolean(selected)));
-      }
-      const values = () => Array.from((control as HTMLSelectElement).selectedOptions, ({ value }) => value === "" ? undefined : options[Number(value)]?.value);
-      if (multiple) control.onchange = () => {
-        const count = values().length;
-        control.setCustomValidity((count && count < field.minItems!) || count > field.maxItems! ? "Check the number of choices." : "");
-      };
-      if (multiple) (control.onchange as () => void)();
-      return () => {
-        const selected = values();
-        return multiple ? selected.length ? selected : undefined : selected[0];
-      };
-    }
-    if (field.type === "number" || field.type === "integer") {
-      (control as HTMLInputElement).type = "number";
-      (control as HTMLInputElement).step = field.type === "integer" ? "1" : "any";
-      if (field.minimum !== undefined) (control as HTMLInputElement).min = String(field.minimum);
-      if (field.maximum !== undefined) (control as HTMLInputElement).max = String(field.maximum);
-    } else if (field.type === "string") {
-      (control as HTMLInputElement).type = field.format === "email" ? "email" : field.format === "uri" ? "url" : field.format === "date" ? "date" : "text";
-      if (Number.isInteger(field.minLength) && field.minLength! >= 0) (control as HTMLInputElement).minLength = field.minLength!;
-      if (Number.isInteger(field.maxLength) && field.maxLength! >= 0) (control as HTMLInputElement).maxLength = field.maxLength!;
-    } else throw new Error("Unsupported field: " + key);
-    control.value = (field.default ?? "") as string;
-    return () => control.value === "" ? undefined : control.type === "number" ? (control as HTMLInputElement).valueAsNumber : control.value;
+  /** Tells the chat's dock what is happening to a request. Only the server's event closes it. */
+  function dockPhase(runId: string | null | undefined, id: string, phase: DockPhase) {
+    const owner = runs.get(runId!);
+    if (owner) dockOf(owner).setPhase(id, phase);
   }
 
   let inboxItems: ApprovalRequest[] = [];
@@ -401,10 +257,12 @@ export function mountApprovals(deps: ApprovalsDeps) {
    */
   function focusApproval(id?: string): boolean {
     const waiting = runs.get(deps.currentView?.id ?? "")?.approvals ?? new Map<string, { panel: HTMLElement }>();
-    const deny = [...waiting].filter(([key]) => id === undefined || key === id)
-      .map(([, { panel }]) => panel.querySelector<HTMLElement>('[data-action="deny"]:enabled')).find(Boolean);
+    const denies = [...waiting].filter(([key]) => id === undefined || key === id)
+      .map(([, { panel }]) => panel.querySelector<HTMLElement>('[data-action="deny"]:enabled')).filter(item => item !== null);
+    const deny = denies.find(item => item.closest("form")!.dataset.queued === undefined) ?? denies[0];
     if (!deny) return false;
     chatAllowAfter = performance.now() + 500;
+    revealRequest(deny.closest("form")!);
     deny.focus({ preventScroll: true });
     deny.closest("form")!.scrollIntoView({ block: "nearest" });
     return true;
@@ -420,6 +278,8 @@ export function mountApprovals(deps: ApprovalsDeps) {
     const panel = el("form", undefined, "approval");
     panel.dataset.requestId = data.id;
     panel.dataset.runId = view.id!;
+    panel.dataset.tool = data.tool;
+    const body = el("div", undefined, "dock-body");
     const meta = el("div", undefined, "approval-meta");
     meta.append(el("span", undefined, "approval-batch"));
     if (Number.isFinite(data.expiresAt)) {
@@ -428,9 +288,8 @@ export function mountApprovals(deps: ApprovalsDeps) {
       countdown.dataset.duration = String(Math.max(1000, data.expiresAt! - (Number.isFinite(data.createdAt) ? data.createdAt! : Date.now() + deps.clockOffset)));
       meta.append(countdown);
     }
-    if (inInbox) panel.append(el("strong", runTitle(deps.runSummaries.find(run => run.id === view.id) ?? data)));
-    panel.append(meta);
-    updateApprovalMeta(panel, data);
+    if (inInbox) body.append(el("strong", runTitle(deps.runSummaries.find(run => run.id === view.id) ?? data)));
+    body.append(meta);
     panel.autocomplete = "off";
     panel.dataset.kind = data.kind ?? "approval";
     const fields = new Map<string, ReadField>();
@@ -441,8 +300,16 @@ export function mountApprovals(deps: ApprovalsDeps) {
     const args: ApprovalArgs = data.args ?? {};
     const urlMode = elicitation && args.mode === "url";
     const gitTitle = gitAction && ({ git_commit: "Commit changes?", git_push: "Push branch?", git_pull_request: "Open pull request?" } as Record<string, string>)[data.tool];
-    panel.append(el("h3", gitTitle || (input ? data.tool : elicitation ? "Request from " + (args.serverName || data.tool) : `Allow ${data.tool}?`)));
-    if (data.reason) panel.append(el("p", data.reason));
+    const head = el("header", undefined, "dock-head");
+    const title = gitTitle || (input ? data.tool : elicitation ? "Request from " + (args.serverName || data.tool)
+      : data.kind === "permission" ? "Permission request" : "Approval required");
+    // "1 / N" while more requests wait behind this one (request-dock-ui.ts).
+    const queue = el("span", undefined, "dock-queue");
+    queue.hidden = true;
+    head.append(el("span", title, "dock-title"), el("span", input ? "" : data.tool, "dock-tool"), queue);
+    panel.append(head, body);
+    updateApprovalMeta(panel, data);
+    if (data.reason) body.append(el("p", data.reason));
     const risk = data.risk;
     // Only the live chat can show the original arguments. Replayed cards are redacted too.
     const hiddenContent = risk?.signals?.includes("hidden-content");
@@ -450,58 +317,58 @@ export function mountApprovals(deps: ApprovalsDeps) {
     if (risk) {
       const badge = el("strong", formatModelName(risk.level) + " risk · " + risk.summary, "approval-risk");
       badge.dataset.level = risk.level;
-      panel.append(badge);
-      if (risk.command) panel.append(el("pre", [risk.cwd, "$ " + risk.command].filter(Boolean).join("\n"), "approval-command"));
-      if (risk.paths?.length) panel.append(el("p", risk.paths.join(", ") + (risk.pathsTruncated ? " …" : "")));
+      body.append(badge);
+      if (risk.command) body.append(el("pre", [risk.cwd, "$ " + risk.command].filter(Boolean).join("\n"), "approval-command"));
+      if (risk.paths?.length) body.append(el("p", risk.paths.join(", ") + (risk.pathsTruncated ? " …" : "")));
       if (risk.diffStat) {
         const { files, additions, deletions } = risk.diffStat;
-        panel.append(el("p", files + " files · +" + additions + (deletions == null ? "" : " / −" + deletions)));
+        body.append(el("p", files + " files · +" + additions + (deletions == null ? "" : " / −" + deletions)));
       }
-    } else if (data.summary) panel.append(el("p", data.summary));
+    } else if (data.summary) body.append(el("p", data.summary));
     if (data.truncated || risk?.pathsTruncated) {
-      panel.append(el("small", (data.redacted ? "Redacted · " : "") + "Some details were truncated.", "muted"));
-    } else if (data.redacted) panel.append(el("small", "Sensitive values are redacted.", "muted"));
+      body.append(el("small", (data.redacted ? "Redacted · " : "") + "Some details were truncated.", "muted"));
+    } else if (data.redacted) body.append(el("small", "Sensitive values are redacted.", "muted"));
     let valid = !denyOnly;
     try {
       if (input) {
         if (!Array.isArray(args.questions) || !args.questions.length) throw new Error("Missing questions.");
-        for (const q of args.questions) fields.set(q.id, questionField(panel, q));
+        for (const q of args.questions) fields.set(q.id, questionField(body, q));
       } else if (gitAction && !hiddenContent) {
         const hooks = hooksNote(args);
         if (data.tool === "git_commit" && args.stat && Array.isArray(args.files)) {
           const { files, additions, deletions } = args.stat;
-          if (args.branch) panel.append(el("strong", "Branch · " + args.branch));
-          panel.append(el("pre", args.message, "approval-command"),
+          if (args.branch) body.append(el("strong", "Branch · " + args.branch));
+          body.append(el("pre", args.message, "approval-command"),
             el("strong", files + (files === 1 ? " file" : " files") + " · +" + additions + " / −" + deletions),
             el("pre", args.files.map(file => file.status + "  " + file.path).join("\n")));
-          if (files > args.files.length) panel.append(el("small", "Showing the first " + args.files.length + " files.", "muted"));
-          if (hooks) panel.append(el("p", ...hooks));
+          if (files > args.files.length) body.append(el("small", "Showing the first " + args.files.length + " files.", "muted"));
+          if (hooks) body.append(el("p", ...hooks));
         } else {
           if (data.tool !== "git_commit") {
-            panel.append(el("p", "This shares work outside your computer. Check the destination before allowing it.", "approval-warning"));
+            body.append(el("p", "This shares work outside your computer. Check the destination before allowing it.", "approval-warning"));
             const push = data.tool === "git_push";
             const destination = [args.remote, push ? args.remoteBranch : args.base].filter(Boolean).join("/");
-            panel.append(el("strong", [args.head ?? args.branch, destination].filter(Boolean).join(" → ")));
+            body.append(el("strong", [args.head ?? args.branch, destination].filter(Boolean).join(" → ")));
             const description = push ? [args.url, Number.isInteger(args.ahead) && args.ahead + (args.ahead === 1 ? " commit ahead" : " commits ahead"),
               (args.setsUpstream || args.setUpstream) && "Set upstream"] : [args.title, args.body, args.compareUrl];
-            panel.append(el("pre", description.filter(Boolean).join("\n"), "approval-command"));
-            if (hooks) panel.append(el("p", ...hooks));
+            body.append(el("pre", description.filter(Boolean).join("\n"), "approval-command"));
+            if (hooks) body.append(el("p", ...hooks));
           }
           const details = el("details", undefined, "approval-raw");
           details.open = data.tool === "git_commit";
           details.append(el("summary", "Show arguments"), el("pre", pretty(args)));
-          panel.append(details);
+          body.append(details);
         }
       } else if (urlMode) {
         const url = new URL(args.url!);
         if (url.protocol !== "https:" || url.username || url.password) throw new Error("Unsafe request URL.");
-        panel.append(el("p", "Check the destination before opening it in your browser."), el("code", url.href),
+        body.append(el("p", "Check the destination before opening it in your browser."), el("code", url.href),
           button("Copy URL", () => navigator.clipboard.writeText(url.href).catch(() => notice("Could not copy the URL."))));
       } else if (elicitation) {
         const schema = args.requestedSchema;
         if (schema?.type !== "object" || !schema.properties) throw new Error("Unsupported request form.");
         for (const [key, field] of Object.entries(schema.properties)) {
-          fields.set(key, schemaField(panel, key, field, schema.required?.includes(key) ?? false));
+          fields.set(key, schemaField(body, key, field, schema.required?.includes(key) ?? false));
         }
       } else {
         // Only preview live input. Fold the raw arguments once the preview
@@ -517,11 +384,11 @@ export function mountApprovals(deps: ApprovalsDeps) {
           if (diff && diff.length <= 48000) {
             const preview = el("pre", undefined, "approval-diff");
             preview.append(codeLines(diff, "diff", "diff"));
-            panel.append(preview);
+            body.append(preview);
             for (const key of typeof args.patch === "string" ? ["patch"] : ["oldString", "newString"]) shown.add(key);
           }
           if (!risk?.command && typeof args.command === "string") {
-            panel.append(el("pre", args.command, "approval-command"));
+            body.append(el("pre", args.command, "approval-command"));
             shown.add("command");
           }
         }
@@ -530,12 +397,12 @@ export function mountApprovals(deps: ApprovalsDeps) {
         if (keys.length && !hiddenContent && keys.every(key => shown.has(key))) {
           const details = el("details", undefined, "approval-raw");
           details.append(el("summary", "Show arguments"), raw);
-          panel.append(details);
-        } else panel.append(raw);
+          body.append(details);
+        } else body.append(raw);
       }
     } catch (error) {
       valid = false;
-      panel.append(el("p", (error as Error).message));
+      body.append(el("p", (error as Error).message));
     }
     const controls = el("div", undefined, "row-actions");
     const instruction = el("input", undefined, "approval-instruction");
@@ -550,9 +417,9 @@ export function mountApprovals(deps: ApprovalsDeps) {
         const deny = controls.querySelector('[data-action="deny"]');
         if (deny) deny.textContent = instruction.value.trim() ? "Deny with instruction" : "Deny";
       };
-      panel.append(instruction);
+      body.append(instruction);
       if (data.requester) {
-        panel.append(el("small", `The ${data.requester} requested approval. Your instruction goes only to the lead agent.`, "muted"));
+        body.append(el("small", `The ${data.requester} requested approval. Your instruction goes only to the lead agent.`, "muted"));
       }
     }
     if (hiddenContent) {
@@ -560,13 +427,13 @@ export function mountApprovals(deps: ApprovalsDeps) {
         : denyOnly ? "Part of this command is hidden. You can only deny this request."
           : "The command preview is incomplete. Review the full arguments above before allowing it.", "approval-warning");
       warning.setAttribute("role", "alert");
-      panel.append(warning);
+      body.append(warning);
     }
     const failure = el("p", undefined, "approval-error");
     failure.setAttribute("role", "alert");
     async function decide(allow: boolean, rememberChoice = remember, focusedShortcut = false) {
       if (!inInbox && performance.now() < chatDecisionAfter) return;
-      if (allow && !focusedShortcut && performance.now() < (inInbox ? inboxAllowAfter : chatAllowAfter)) return;
+      if (allow && !focusedShortcut && (performance.now() < (inInbox ? inboxAllowAfter : chatAllowAfter) || allowLocked(panel))) return;
       if (deciding.has(data.id) || panel.hidden || allow && (!valid || !panel.reportValidity())) return;
       const payload: ApprovalDecision = { id: data.id, runId: view.id!, allow, remember: allow && Boolean(rememberChoice) };
       if (allow && (input || elicitation && !urlMode)) {
@@ -574,6 +441,7 @@ export function mountApprovals(deps: ApprovalsDeps) {
       }
       const returnToPrompt = !inInbox && controls.contains(document.activeElement);
       deciding.add(data.id);
+      dockPhase(view.id, data.id, "deciding");
       for (const copy of approvalPanels(view, data.id)) {
         for (const field of copy.querySelectorAll(".secret-field")) setSecretVisibility(field, false);
         for (const control of copy.querySelectorAll<HTMLButtonElement>(".row-actions button, .secret-toggle")) control.disabled = true;
@@ -589,16 +457,19 @@ export function mountApprovals(deps: ApprovalsDeps) {
         removeInboxItem(data.id);
         for (const copy of approvalPanels(view, data.id)) {
           copy.reset();
+          delete copy.dataset.queued;
           copy.hidden = true;
         }
         void refreshInbox();
       } catch (error) {
         if ((error as RequestFailure).code === "approval_expired") {
+          dockPhase(view.id, data.id, "expired");
           expired(data.id);
           if (inbox.open) $("approval-feedback").textContent = (error as Error).message;
           else notice((error as Error).message, "warning");
           void refreshInbox();
         } else {
+          dockPhase(view.id, data.id, "open");
           for (const copy of approvalPanels(view, data.id)) {
             copy.querySelector(".approval-error")!.textContent = (error as Error).message;
             if (copy.querySelector(".approval-countdown")?.textContent === "Expired") continue;
@@ -653,9 +524,11 @@ export function mountApprovals(deps: ApprovalsDeps) {
       void focusRun(target, true);
     }, "quiet-button"));
     if (deciding.has(data.id)) for (const control of controls.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = true;
-    panel.append(failure, controls, el("small", (inInbox ? "" : "From the composer · " + shortcut("cycle") + "   /   ") +
+    body.append(failure, controls);
+    panel.append(el("small", (inInbox ? "" : "From the composer · " + shortcut("cycle") + "   /   ") +
       "With a decision button focused · " + ["D · " + deny.textContent, once && "A · " + once.textContent,
-        always && "Shift+A · " + always.textContent].filter(Boolean).join("   /   "), "muted"), links);
+        always && "Shift+A · " + always.textContent].filter(Boolean).join("   /   "), "muted"));
+    body.append(links);
     return panel;
   }
 

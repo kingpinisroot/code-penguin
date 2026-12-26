@@ -67,14 +67,14 @@ test("Shift+Tab in the composer leads to a waiting approval and never allows it 
   assert.equal(await focused(), "composer");
 
   await evaluate('ask("one"); ask("two")');
-  await until('document.querySelectorAll("#messages .approval").length === 2');
+  await until('document.querySelectorAll("#request-dock .approval").length === 2');
   assert.equal(await focused(), "composer", "a new request does not take the focus");
 
   // The clock stands still, so a slow machine cannot run out the guard.
   await evaluate("window.clock = performance.now(); performance.now = () => clock; void 0");
   await press("Tab", shift);
   assert.equal(await focused(), "one deny", "the oldest request, on the button that comes first");
-  assert.match(await evaluate('q("#messages .approval > small:last-of-type").textContent'), /^From the composer · Shift\+Tab/);
+  assert.match(await evaluate('q("#request-dock .approval > small:last-of-type").textContent'), /^From the composer · Shift\+Tab/);
   // A key still meant for the composer allows nothing.
   await press("a");
   assert.deepEqual(await decisions(), []);
@@ -90,7 +90,7 @@ test("Shift+Tab in the composer leads to a waiting approval and never allows it 
   await until("decisions.length === 2");
   assert.deepEqual((await decisions())[1], ["two", true], "the shortcuts of the card work once the user is there");
 
-  await until('!q("#messages .approval") && document.activeElement === q("#prompt")');
+  await until('!q("#request-dock .approval") && document.activeElement === q("#prompt")');
   await press("Tab", shift);
   assert.equal(await focused(), "composer");
   await evaluate("finish()");
@@ -99,10 +99,10 @@ test("Shift+Tab in the composer leads to a waiting approval and never allows it 
 test("the way to an approval follows a changed shortcut and the command palette lists it", threadBrowser, async t => {
   const { evaluate, until, press, focused, decisions } = await open(t, { cycle: "Mod+g" });
   await evaluate('ask("one")');
-  await until('q("#messages .approval")');
+  await until('q("#request-dock .approval")');
   await press("g", ctrl);
   assert.equal(await focused(), "one deny");
-  assert.match(await evaluate('q("#messages .approval > small:last-of-type").textContent'), /^From the composer · (Ctrl\+|⌘\+)G/);
+  assert.match(await evaluate('q("#request-dock .approval > small:last-of-type").textContent'), /^From the composer · (Ctrl\+|⌘\+)G/);
   // Holding the key down answers nothing.
   await press("g", ctrl, true);
   assert.deepEqual([await focused(), await decisions()], ["one deny", []]);

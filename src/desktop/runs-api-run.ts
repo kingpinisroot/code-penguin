@@ -85,6 +85,8 @@ function registerRun(plan: RunPlan, ctx: RunRouteContext): ActiveRun {
     send: (type, data, stored) => {
       slot.subagents.track(type, data);
       trackPhase(slot, type, data);
+      // Before the event goes out, so a request of this turn already names it.
+      if (type === "turn_start") slot.turnId = (data as { turnId: string }).turnId;
       // Per-run token, context and cost figures for GET /api/runs (prices only from user configuration).
       if (type === "model_usage") {
         const providerProfileId = (data as { providerProfileId?: unknown } | undefined)?.providerProfileId;
@@ -216,7 +218,7 @@ function createGuidance({ id, plan, slot, send }: ActiveRun): GuidanceQueue | un
 function startedEvent({ id, ctx, plan, slot }: ActiveRun, browser: RunBrowser, guidance: GuidanceQueue | undefined) {
   const { projectId, message, regenerateAt, runtime, handoffFrom } = plan;
   const { permissionPreset, policy, providerTarget, selected, runReasoning, runtimeSelection } = plan.turn;
-  return { id, sessionId: slot.sessionId ?? null, projectId: projectId ?? null, kind: slot.kind,
+  return { id, sessionId: slot.sessionId ?? null, projectId: projectId ?? null, kind: slot.kind, startedAt: slot.startedAt,
     command: message.command, regenerateAt, runtime: runtime.id, permissionPreset, policy,
     handoff: handoffFrom ? { from: handoffFrom, to: runtime.id } : null,
     browser: { available: Boolean(browser.host), reason: browser.host ? null : browser.reason },
@@ -444,7 +446,7 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
     terminal = { state: "failed", code: 1, error: scrub(error instanceof Error ? error.message : String(error)) };
   } finally {
     await tools.close();
-    for (const decide of [...slot.approvals.values()]) decide({ allow: false });
+    for (const decide of [...slot.approvals.values()]) decide({ allow: false }, { by: "run_ended" });
     browser?.host?.end();
     if (ctx.browserOwner === id) ctx.browserOwner = undefined;
     stream?.stopTimers();

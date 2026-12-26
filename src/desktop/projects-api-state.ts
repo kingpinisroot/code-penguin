@@ -25,7 +25,7 @@ import { activePermissionPreset, modelSelection, permissionFallback } from "./ru
 import { mcpShareRuntimes } from "./runtime-mcp.js";
 import { isEnvironmentFile, isTraversalQuery, MESSAGE_SEARCH_BUDGET_MS, MESSAGE_SEARCH_MIN_QUERY, parseSearchRequest, rankGroup, scoreFile,
   scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
-import { normalizePalette } from "./theme.js";
+import { DEFAULT_ACCENT, normalizePalette } from "./theme.js";
 import { ONBOARDING_STEPS } from "./ui-state.js";
 
 /** Paths handleAppStateRoute may answer. */
@@ -234,7 +234,7 @@ export async function handleAppStateRoute(request: IncomingMessage, response: Se
       ...(prefs.background ? { background: prefs.background } : {}),
       appearance: {
         theme: prefs.appearance?.theme ?? "system",
-        accent: prefs.appearance?.accent ?? "green",
+        accent: prefs.appearance?.accent ?? DEFAULT_ACCENT,
         systemColor: prefs.appearance?.systemColor ?? "penguin",
         ...(prefs.appearance?.density === "compact" ? { density: "compact" } : {}),
         ...(Object.keys(palette).length ? { palette } : {}),

@@ -152,6 +152,15 @@ a presentation heuristic built from the redacted arguments, never an input to
 the permission engine. `POST /api/approval` accepts `instruction` with a denial;
 the note becomes steering guidance for the same run (see docs/RUNTIMES.md).
 
+"Allow for this run" is remembered in memory by that run only
+(`src/desktop/approval-run-cache.ts`) and forgotten when it ends.
+`GET /api/approvals/cache` lists what active runs remember, with redacted
+labels. `POST /api/approvals/cache/clear` takes it back for one entry, a run, a
+chat, a project or all of them; the scope is required. No route adds an entry.
+A stopped run or helper is refused before the remembered approvals are read.
+`src/desktop/REQUEST_DOCK_CONTRACT.md` describes these routes and the state
+behind the request dock and the approval inbox.
+
 A new request never takes the focus. While one waits in the open chat, the
 permission shortcut (Shift+Tab by default) moves the focus from the composer to
 its Deny button, never to Allow. Allow stays off for half a second after that.
@@ -385,6 +394,8 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | `src/plugins/` | Local extension installation, grants, Claude Markdown compatibility and native hooks |
 | `src/desktop/` | Local authenticated API, persistent chat workbench and native settings interfaces |
 | `src/desktop/workbench.ts` | Workspace files, Git status and diffs, turn checkpoints with diff and restore |
+| `src/desktop/request-dock-state.ts` | What a chat waits for from its user, in which order, and how each request ended |
+| `src/desktop/approval-run-cache.ts`, `approval-cache-api.ts` | "Allow for this run" approvals of a run, and the routes that list and clear them |
 | `src/desktop/theme.ts` | Theme schema, color resolution and contrast audit, shared by server and renderer |
 | `src/desktop/catalog.ts` | Theme storage, the bundled local catalog and their routes |
 | `src/desktop/pasted-images.ts` | Pasted composer images: validation, private storage, discard and expiry |
@@ -639,9 +650,16 @@ the app must pass without any repair; this is checked when the server loads.
 the applied theme, then the accent, system color and light/dark presets. A
 custom palette role also drops the theme overrides that depend on it, and a
 custom background of the opposite mode turns the theme off. Density is separate.
-With no theme applied, colors are the same as before themes existed.
 
-Eight themes are bundled from `src/desktop/themes/`. Imported themes are stored
+With no theme applied, the app uses the `penguin` system color, a navy palette,
+and the accent `DEFAULT_ACCENT` (`blue`, shown as Glacier). A saved accent is
+kept. The result also has two derived surfaces that are not theme roles: `well`
+for sunken areas such as code and inputs, and `project` for the chosen project's
+row in the sidebar. Text is checked against `well` like every other surface. The
+`--patch*` tokens in `styles/tokens.css` are fixed: they are neither theme roles
+nor part of the result, and `parseTheme` refuses them.
+
+Ten themes are bundled from `src/desktop/themes/`. Imported themes are stored
 in `PENGUIN_HOME/themes/<id>.json` (folder 0700, files 0600, up to 64 themes of
 16 KiB). They are validated on every read, and damaged or linked files are
 skipped. The applied ID is `ui.theme` in the user's `penguin.json`; a project

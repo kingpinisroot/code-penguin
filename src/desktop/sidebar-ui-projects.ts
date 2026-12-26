@@ -1,4 +1,3 @@
-import { worktreeMessage } from "./sidebar-ui-chats.js";
 import { rowFocus } from "./sidebar-ui-list.js";
 import type { GitStatusResponse } from "./git-read.js";
 import type { HttpMethod, RequestFailure } from "./renderer-types.js";
@@ -10,32 +9,57 @@ import type { Project, SavedSession, SessionItem, SidebarDeps } from "./sidebar-
 
 export function mountProjects(deps: SidebarDeps, { shell, refreshSessions, clearSessions }: ChatListUi, { newChat, resetChat }: ChatsUi) {
   const {
-    $, request, sendRequest, state, el, button, notice, cancelRouteRestore, updateRoute, restoreRoute, activeProject, composerKey, modal, field,
+    $, request, sendRequest, state, el, button, icon, notice, cancelRouteRestore, updateRoute, restoreRoute, activeProject, composerKey, modal, field,
     browsePath, refreshMemory, reloadBoot, syncModalBackground,
   } = deps;
 
   // ---- Worktrees -----------------------------------------------------------
-  async function prepareWorktree() {
-    const projectId = activeProject()?.id;
-    if (!projectId || deps.navigationLocked()) return;
-    const status = el("p", "Checking the project branch…", "muted");
-    modal("New chat in worktree", "Create chat", async () => {
-      if (activeProject()?.id !== projectId) throw new Error("The project changed. Start again.");
-      await newChat(true, true);
-    }, [status]);
-    $<HTMLButtonElement>("confirm").disabled = true;
+  const WORKTREE_TITLE = "New chat in worktree — uncommitted changes stay in the project folder";
+  const worktreeButton = $<HTMLButtonElement>("new-worktree");
+  let creatingWorktree = false;
+  // The runtime picker sets this button's state and title on every sync. Hold the lock and keep the longer enabled title.
+  new MutationObserver(() => {
+    if (creatingWorktree && !worktreeButton.disabled) worktreeButton.disabled = true;
+    if (!worktreeButton.disabled && worktreeButton.title !== WORKTREE_TITLE) worktreeButton.title = WORKTREE_TITLE;
+  }).observe(worktreeButton, { attributeFilter: ["disabled", "title"] });
+
+  async function createWorktreeChat() {
+    if (creatingWorktree) return;
+    creatingWorktree = true;
+    worktreeButton.disabled = true;
+    const before = state.session?.id;
     try {
-      // The base always comes from the main checkout, even inside another worktree.
-      const git = await sendRequest<GitStatusResponse>("/api/git/status?" + new URLSearchParams({ projectId }));
-      if (!status.isConnected || !$<HTMLDialogElement>("dialog").open) return;
-      if (!git.repository) status.textContent = "This project is not a Git repository.";
-      else if (!git.branch?.oid) status.textContent = "Make the first commit in this project before creating a worktree.";
-      else {
-        status.textContent = "Start from " + (git.branch.head || git.branch.oid.slice(0, 12)) +
-          " in a separate folder. Uncommitted changes stay in the project folder.";
-        $<HTMLButtonElement>("confirm").disabled = false;
+      await newChat(true, true);
+      if (state.session?.worktree && state.session.id !== before) {
+        notice("Chat created in a new worktree. Uncommitted changes stay in the project folder.", "success");
       }
-    } catch (error) { status.textContent = worktreeMessage(error as RequestFailure); }
+    } catch (error) { notice((error as Error).message); }
+    finally {
+      creatingWorktree = false;
+      deps.syncControls();
+    }
+  }
+
+  // ---- Branch --------------------------------------------------------------
+  let branchKey = "";
+  /** Read once when a project is loaded or switched. Git status is never polled. */
+  async function syncProjectBranch(project: Project | undefined) {
+    const key = project && project.workspace !== null ? project.id + "\n" + project.workspace : "";
+    if (key === branchKey) return;
+    branchKey = key;
+    const node = $("project-card").querySelector<HTMLElement>(".project-branch")!;
+    node.hidden = true;
+    node.replaceChildren();
+    if (!project || !key) return;
+    try {
+      // Not `request`: that adds the open chat, and with it the branch of its worktree.
+      const { branch } = await sendRequest<GitStatusResponse>("/api/git/status?" + new URLSearchParams({ projectId: project.id }));
+      const name = branch && (branch.head ?? branch.oid?.slice(0, 12));
+      if (branchKey !== key || !name) return;
+      node.replaceChildren(icon("fork"), name);
+      node.title = "Branch of the project folder: " + name;
+      node.hidden = false;
+    } catch { /* The branch is a hint. A folder that cannot be read shows none. */ }
   }
 
   async function refreshChatWorkspace(id: string) {
@@ -156,32 +180,44 @@ export function mountProjects(deps: SidebarDeps, { shell, refreshSessions, clear
       return item;
     }));
     restore();
+    void syncProjectBranch(projects.find(project => project.active));
   }
 
   // ---- Drawer and rail -----------------------------------------------------
   $("breadcrumb-project").onclick = event => {
     event.stopPropagation();
     if (shell.dataset.sidebar !== "expanded") openSidebar(event);
-    $<HTMLDetailsElement>("project-shelf").open = true;
     $<HTMLDetailsElement>("project-picker").open = true;
     $("workspace").focus();
   };
 
   const wideSidebar = matchMedia("(min-width: 1280px)");
-  const drawerSidebar = matchMedia("(max-width: 1024px)");
+  const desktopSidebar = matchMedia("(min-width: 1024px)");
   let sidebarOpener: HTMLElement | null | undefined;
 
-  let sidebarHidden = false;
-  try { sidebarHidden = localStorage.getItem("penguin-sidebar-hidden") === "true"; } catch { /* Optional preference. */ }
-  let preferRail = false;
-  try { preferRail = localStorage.getItem("penguin-sidebar-mode") === "rail"; } catch { /* Optional preference. */ }
+  /** The user's choice for desktop widths. Without one, the window width decides. */
+  let sidebarMode: "expanded" | "rail" | undefined;
+  try {
+    const stored = localStorage.getItem("penguin-sidebar-mode");
+    if (stored === "expanded" || stored === "rail") sidebarMode = stored;
+    // Older versions could hide the sidebar entirely. The rail is what replaces that.
+    const hidden = localStorage.getItem("penguin-sidebar-hidden");
+    if (hidden !== null) {
+      if (hidden === "true") {
+        sidebarMode = "rail";
+        localStorage.setItem("penguin-sidebar-mode", sidebarMode);
+      }
+      localStorage.removeItem("penguin-sidebar-hidden");
+    }
+  } catch { /* Optional preference. */ }
+
   function closeSidebar() {
     const sidebar = $("sidebar");
-    const expanded = !sidebarHidden && wideSidebar.matches && !preferRail;
+    const mode = desktopSidebar.matches ? sidebarMode ?? (wideSidebar.matches ? "expanded" : "rail") : "drawer";
     const focused = document.activeElement;
     const wasOpen = sidebar.classList.contains("open");
-    shell.dataset.sidebar = sidebarHidden ? "hidden" : expanded ? "expanded" : drawerSidebar.matches ? "drawer" : "rail";
-    $("menu").ariaExpanded = String(expanded);
+    shell.dataset.sidebar = mode;
+    $("menu").ariaExpanded = String(mode === "expanded");
     if (wasOpen) {
       sidebar.classList.remove("open");
       sidebar.removeAttribute("role");
@@ -190,9 +226,11 @@ export function mountProjects(deps: SidebarDeps, { shell, refreshSessions, clear
       $("sidebar-scrim").hidden = true;
       syncModalBackground();
     }
-    const lostSplitter = focused === $("sidebar-splitter") && !expanded;
+    const lostSplitter = focused === $("sidebar-splitter") && mode !== "expanded";
     const lostDrawer = wasOpen && (sidebar.contains(focused) || focused === document.body);
-    if ((lostSplitter || lostDrawer || (sidebarHidden && sidebar.contains(focused))) && $("workbench").ariaModal !== "true") {
+    // The rail and the closed drawer both hide controls that may hold the focus.
+    const lostControl = focused !== null && sidebar.contains(focused) && !focused.checkVisibility();
+    if ((lostSplitter || lostDrawer || lostControl) && $("workbench").ariaModal !== "true") {
       const target = sidebarOpener?.checkVisibility() ? sidebarOpener : $("menu");
       target.focus({ preventScroll: true });
     }
@@ -206,7 +244,7 @@ export function mountProjects(deps: SidebarDeps, { shell, refreshSessions, clear
     sidebarOpener = event.currentTarget as HTMLElement;
     sidebar.classList.add("open");
     $("menu").ariaExpanded = "true";
-    if (drawerSidebar.matches) {
+    if (!desktopSidebar.matches) {
       $("sidebar-scrim").hidden = false;
       sidebar.setAttribute("role", "dialog");
       sidebar.ariaModal = "true";
@@ -216,24 +254,40 @@ export function mountProjects(deps: SidebarDeps, { shell, refreshSessions, clear
   }
   $("menu").onclick = event => {
     if ($("sidebar").classList.contains("open")) return closeSidebar();
-    if (!wideSidebar.matches && !sidebarHidden) return openSidebar(event);
-    sidebarHidden = !sidebarHidden;
-    try { localStorage.setItem("penguin-sidebar-hidden", String(sidebarHidden)); } catch { /* Optional preference. */ }
-    for (const menu of $("sidebar").querySelectorAll<HTMLDetailsElement>("details[open]")) {
-      if (menu !== $("project-shelf")) menu.open = false;
-    }
+    if (!desktopSidebar.matches) return openSidebar(event);
+    sidebarMode = shell.dataset.sidebar === "expanded" ? "rail" : "expanded";
+    try { localStorage.setItem("penguin-sidebar-mode", sidebarMode); } catch { /* Optional preference. */ }
+    for (const menu of $("sidebar").querySelectorAll<HTMLDetailsElement>("#project-picker[open], .session-menu[open]")) menu.open = false;
     closeSidebar();
-    if (!wideSidebar.matches) openSidebar(event);
     deps.workbench.resize();
   };
   wideSidebar.addEventListener("change", closeSidebar);
-  drawerSidebar.addEventListener("change", closeSidebar);
+  desktopSidebar.addEventListener("change", closeSidebar);
 
   $("sidebar-scrim").onclick = closeSidebar;
   $("rail-chats").onclick = openSidebar;
   $("rail-project").onclick = $("breadcrumb-project").onclick;
 
-  $("new-worktree").onclick = prepareWorktree;
+  // ---- Rail counts ---------------------------------------------------------
+  // The title bar owns both counts. The rail repeats them while they are not zero.
+  for (const [sourceId, mirrorId, openerId, label] of [
+    ["run-count", "rail-runs", "run-cockpit-open", "Running conversations"],
+    ["approval-count", "rail-approvals", "approval-inbox-open", "Approval inbox"],
+  ] as const) {
+    const source = $(sourceId);
+    const mirror = $<HTMLButtonElement>(mirrorId);
+    const sync = () => {
+      const count = Number(source.textContent) || 0;
+      mirror.hidden = !count;
+      mirror.querySelector("span")!.textContent = String(count);
+      mirror.ariaLabel = mirror.title = label + " \u00b7 " + count;
+    };
+    new MutationObserver(sync).observe(source, { childList: true, characterData: true, subtree: true });
+    mirror.onclick = () => $(openerId).click();
+    sync();
+  }
+
+  $("new-worktree").onclick = () => void createWorktreeChat();
   $("add-project").onclick = $("empty-add-project").onclick = () => projectEditor();
   $("rename-project").onclick = () => projectEditor(activeProject());
   $("delete-project").onclick = () => {

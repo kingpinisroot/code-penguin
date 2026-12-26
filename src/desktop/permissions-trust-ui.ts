@@ -2,7 +2,10 @@ import type { TrustReview } from "../config/trust-review.js";
 import type { ProjectTrustState as FolderTrustState } from "../config/trust.js";
 import type { ApiRequest } from "./api-client.js";
 import type { ApprovalMode, PermissionPreset, ShellMode } from "./permissions.js";
-import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn } from "./renderer-types.js";
+import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, RuntimeDescriptor } from "./renderer-types.js";
+import { feedDockTrust } from "./request-dock-ui.js";
+import { bindSandboxChip, syncSandboxChip } from "./sandbox-chip-ui.js";
+import { DEFAULT_ACCENT } from "./theme.js";
 import { mountTrustReview, type TrustReviewScope } from "./trust-review-ui.js";
 
 type PresetRow = [id: PermissionPreset, label: string, symbol: string, description: string];
@@ -45,6 +48,7 @@ interface PermissionsState {
   view: string;
   draftRuntime?: string;
   catalog?: unknown;
+  runtimes?: RuntimeDescriptor[];
 }
 
 /** What the folder's trust means. Antigravity's CLI has no switch for project files (SECURITY.md), so nothing here may promise otherwise. */
@@ -272,6 +276,10 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
     $("project-trust").textContent = trust?.review ? "Review changes" : trust?.trusted ? "Trusted" : "Review trust";
     $("project-trust").dataset.trusted = String(Boolean(trust?.trusted && !trust.review));
     $("project-trust").title = trustDescription(trust);
+    const restricted = !trust?.trusted || Boolean(trust.review);
+    $("project-card").dataset.trust = restricted ? "restricted" : "trusted";
+    feedDockTrust(trust && restricted ? { projectId: activeProject()?.id ?? null, state: trust.review ? "review" : "untrusted" } : null);
+    syncSandboxChip();
   }
 
   const { reviewTrust } = mountTrustReview({ $, el, button, modal, notice, request, reloadBoot, manageFolders: () => manageFolders() });
@@ -376,7 +384,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
         // Drop waiting autosaves and let sent ones finish, so none can write the old values back.
         await Promise.all([deps.renderAppearance.cancel(), deps.agentForm.cancel(), deps.composerForm.cancel(), deps.notificationForm.cancel(), manualForms.get("prompt-settings")!.settled()]);
         try {
-          await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: "green", systemColor: "penguin", density: "normal", palette: {} });
+          await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: DEFAULT_ACCENT, systemColor: "penguin", density: "normal", palette: {} });
           await deps.renderAppearance.themes.reset();
           await request("/api/preferences", "PUT", { kind: "composer", enterToSend: "true", duringRunMode: "queue", queueAfterRun: "true" });
           await request("/api/preferences", "PUT", { kind: "notifications" });
@@ -455,6 +463,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
 
   function renderPermission() {
     renderTrustBanner();
+    syncSandboxChip();
     const active = activePermissionPreset();
     $("ultracode-note").textContent = "Claude plans and runs several agents for larger tasks. Uses your plan limits faster." +
       (active === "read-only" ? " Ultracode stays off under Read Only." : "");
@@ -564,6 +573,16 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
   }
 
   $("picker-permission").onclick = openSecuritySettings;
+
+  bindSandboxChip({
+    chip: $("sandbox-status"),
+    next: () => state.boot ? {
+      permission: { shell: permissionShell(activePermissionPreset()) },
+      runtime: state.runtimes?.find(({ id }) => id === activeRuntime()),
+      trust: shownTrust ? { trusted: Boolean(shownTrust.trusted), review: shownTrust.review } : null,
+    } : null,
+    runtime: wanted => state.runtimes?.find(({ id }) => id === wanted),
+  });
 
   return {
     permissionPresets, defaultPermissionPreset, activePermissionPreset, permissionShell,

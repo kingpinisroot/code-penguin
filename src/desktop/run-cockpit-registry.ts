@@ -1,3 +1,4 @@
+import { approvalCacheClient, dockOf } from "./run-cockpit-dock.js";
 import { backgroundWait, backoffRetry, isBackoff, keepsRetry, liveHelpers, requestRetry } from "./run-cockpit-status.js";
 import { applyStreamUpdate } from "./run-cockpit-transcript.js";
 import type { InboxItem, RunSummary, RuntimeId, SavedSessionDetail, StreamListener } from "./renderer-types.js";
@@ -160,9 +161,10 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     Object.assign(view, { id: run.id, restored: true, running: true, runtime: run.runtime as RuntimeId | null,
       projectId: run.projectId, kind: run.kind, startedAt: run.startedAt,
       lastSeq: Number.isSafeInteger(after) && after! >= 0 && after! <= run.lastSeq ? after : run.lastSeq ?? 0,
-      runModelLabel: run.model?.model || run.model?.label, runReasoning: run.reasoning } satisfies Partial<CockpitView>);
+      runModelLabel: run.model?.model || run.model?.label, runReasoning: run.reasoning, runPolicy: run.policy } satisfies Partial<CockpitView>);
     view.guidance.start(run.id, run.steering);
     view.guidance.bind(run.sessionId);
+    dockOf(view).bindSession(run.sessionId, run.projectId);
     for (const item of run.guidance?.items ?? []) view.guidance.event(item);
     runs.set(run.id, view);
     return view;
@@ -193,6 +195,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     view.stopping = false;
     view.guidance.end(stopped);
     view.approvals.clear();
+    dockOf(view).endRun();
     view.approval.replaceChildren();
     view.pendingApprovals = 0;
     view.preview?.remove();
@@ -262,7 +265,10 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
         if (known?.sessionId !== info.sessionId && info.sessionId) refreshList = true;
         const view = known ?? restoredView(info);
         if (!known || view.helpers?.length !== (info.subagents?.length ?? 0) || view.pendingApprovals !== info.pendingApprovals || view.steer !== Boolean(info.steering)) changed = true;
-        if (view.sessionId !== info.sessionId) view.guidance.bind(info.sessionId);
+        if (view.sessionId !== info.sessionId) {
+          view.guidance.bind(info.sessionId);
+          dockOf(view).bindSession(info.sessionId);
+        }
         Object.assign(view, {
           sessionId: info.sessionId, pendingApprovals: info.pendingApprovals, steer: Boolean(info.steering),
           phase: runPhase(info), helpers: liveHelpers(info), canPause: Boolean(info.canPause), pauseRequested: Boolean(info.pauseRequested || view.pausePending),
@@ -346,6 +352,8 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
           if (line.type === "attached") {
             view.reconnecting = false;
             const { run, replay } = line.data as AttachedEvent;
+            // The missed events may have closed requests. Those that are open are sent again.
+            if (replay?.gap && run.approvalIds) dockOf(view).retain(run.approvalIds);
             if (replay?.gap && run.approvalIds && !view.restored) {
               for (const id of view.approvals.keys()) {
                 if (!run.approvalIds.includes(id)) event({ type: "approval_closed", data: { id, allow: null } });
@@ -425,8 +433,11 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
         } else if (type === "session") {
           view.sessionId = data;
           view.guidance.bind(data);
+          dockOf(view).bindSession(data);
           void restoreRuns();
         } else if (type === "approval" || type === "approval_closed") {
+          if (type === "approval") dockOf(view).open(data);
+          else dockOf(view).close(data);
           void deps.refreshInbox();
           void restoreRuns();
         } else if (type === "guidance") view.guidance.event(data);
@@ -457,6 +468,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
         } else if (type === "finished") {
           view.finished = true;
           view.outcome = data;
+          dockOf(view).endRun();
         }
       }) as StreamListener);
     } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
@@ -481,5 +493,5 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     void restoreRuns();
   }
 
-  return { runTitle, focusRun, updateRunCount, restoreRuns, reattachRun };
+  return { runTitle, focusRun, updateRunCount, restoreRuns, reattachRun, approvalCache: approvalCacheClient(request) };
 }

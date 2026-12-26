@@ -151,8 +151,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     })()`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".session-row .session span")].map((node) => node.textContent)`), ["Workbench fixture"]);
     // A collapsed sidebar has no visible row, so the pending search refresh would drop the preview.
-    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
-    await waitFor(() => evaluate(`document.querySelector(".session-row .session")?.getClientRects().length > 0`), "visible chat row");
+    await evaluate(`if (document.querySelector(".shell").dataset.sidebar !== "expanded") document.querySelector("#menu").click()`);
+    await waitFor(() => evaluate(`document.querySelector(".shell").dataset.sidebar === "expanded" && document.querySelector(".session-row .session")?.getClientRects().length > 0`), "visible chat row");
     await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseenter"))`);
     await waitFor(() => evaluate(`document.querySelector(".session-preview")?.textContent.includes("Original answer.")`), "session hover preview");
     const preview = await evaluate(`(() => {
@@ -175,7 +175,7 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     assert.match(preview.body, /^Original answer\./);
     await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseleave"))`);
     assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
-    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
+    await evaluate(`if (document.querySelector(".shell").dataset.sidebar !== "expanded") document.querySelector("#menu").click();
       document.querySelector(".session-row .session").focus()`);
     await waitFor(() => evaluate(`!!document.querySelector(".session-preview")`), "session focus preview");
     await evaluate(`document.querySelector(".session-row .session").blur()`);
@@ -206,7 +206,7 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       mode.value = "high";
       mode.dispatchEvent(new Event("change")); })()`);
     await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "high" && !document.querySelector("#reasoning-mode").disabled`), "saved chat effort");
-    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
+    await evaluate(`if (document.querySelector(".shell").dataset.sidebar !== "expanded") document.querySelector("#menu").click();
       document.querySelector("#project-picker").open = true`);
     for (const selector of ["#scroll", "#sessions", "#project-menu"]) {
       const scroll = await evaluate(`(() => {
@@ -219,7 +219,7 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       assert.ok(scroll[2] > 0, selector);
     }
     await evaluate(`document.querySelector("#project-picker").open = false; document.querySelector("#scroll").scrollTop = 0;
-      if (document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
+      if (document.querySelector(".shell").dataset.sidebar === "expanded") document.querySelector("#menu").click()`);
     const bounds = () => evaluate(`[".titlebar", "#scroll", ".composer-wrap"].map(selector => {
       const {x,y,width,height} = document.querySelector(selector).getBoundingClientRect();
       return [x,y,width,height];
@@ -1278,7 +1278,7 @@ test("empty Tools, keyboard ownership and panel widths work with blocked prefere
   await evaluate('q("#prompt").dispatchEvent(new KeyboardEvent("keydown", {key:"b",ctrlKey:true,bubbles:true,cancelable:true}))');
   assert.ok(await evaluate('q("#sidebar").offsetWidth > 200 && q("#tab-details").ariaSelected === "true"'));
   await evaluate('q("#menu").click()');
-  assert.equal(await evaluate('q("#sidebar").offsetWidth'), 0);
+  assert.ok(await evaluate('q("#sidebar").offsetWidth === 56 && q(".shell").dataset.sidebar === "rail" && q("#menu").ariaExpanded === "false"'));
 });
 
 test("Git and Tools keep independent tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
@@ -2277,9 +2277,8 @@ test("Worktree chats follow the branch, isolate staging and require confirmation
   git("add", "README.md");
   git("commit", "-qm", "Initial commit");
   await evaluate('q("#new-worktree").click()');
-  await until('q("#dialog").open && !q("#confirm").disabled && q("#dialog-body").textContent.includes("feature")');
-  await evaluate('q("#confirm").click()');
-  await until('!q("#dialog").open && !q("#chat-worktree").hidden && q(".session .worktree-badge")');
+  assert.equal(await evaluate('q("#dialog").open'), false, "worktree chats start in one click");
+  await until('!q("#chat-worktree").hidden && q(".session .worktree-badge")');
   const [branch, path] = await evaluate('[q("#chat-worktree").textContent, q("#chat-worktree").title]');
   assert.match(branch, /^penguin\//);
   assert.ok(path.startsWith(join(root, "data") + "/"));
@@ -2331,6 +2330,7 @@ test("Stage C question choices, skip and Git approvals", threadBrowser, async t 
     await until('q("#approval form")');
   };
   const submit = async action => {
+    if (["allow", "allow-run", "always-allow"].includes(action)) await delay(550);
     await evaluate(`q("#approval [data-action=${action}]").click()`);
     await until('!q("#approval form")');
   };

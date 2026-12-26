@@ -1,4 +1,5 @@
 import { describeRunEnd, nativeRunEnd, terminalRunEnd, type RunEnd } from "../sessions/run-end.js";
+import { dockOf, syncDock } from "./run-cockpit-dock.js";
 import { backoffRetry, endNote, isBackoff, keepsRetry, requestRetry, resultLimit } from "./run-cockpit-status.js";
 import type { LiveModel, SessionDetail } from "./renderer-types.js";
 import type { RunRegistryUi } from "./run-cockpit-registry.js";
@@ -58,7 +59,7 @@ export function createRunEvents(
         turn: 0, maxTurns: 0, autoContinued: 0, autoContinueLimit: 0, recoveryNote: "",
         runModelLabel: typeof model === "string" ? model : model?.model ? desktopModelName(profile, model.model)
           : model?.label || modelLabel,
-        runReasoning: data.reasoning ?? null, startedAt: Date.now(),
+        runReasoning: data.reasoning ?? null, runPolicy: data.policy ?? null, runtime, startedAt: data.startedAt ?? Date.now(),
       } satisfies Partial<CockpitView>);
       timing.textContent = "";
       timing.title = "";
@@ -75,6 +76,8 @@ export function createRunEvents(
       view.sessionId = data.sessionId ?? view.sessionId;
       view.projectId = data.projectId ?? projectId;
       view.kind = data.kind ?? "chat";
+      dockOf(view).bindRun(data.id);
+      syncDock(view);
       runs.set(data.id, view);
       void restoreRuns();
       guidance.start(data.id, data.guidance ? data.guidance.mode : info.steeringMode);
@@ -125,6 +128,7 @@ export function createRunEvents(
       notice(data.message, "info");
     } else if (type === "session") {
       view.sessionId = data;
+      dockOf(view).bindSession(data);
       guidance.bind(data);
       if (view.session?.id === data) return;
       if (chosenReasoning) deps.effort.drafts.set(data, chosenReasoning);
@@ -189,8 +193,12 @@ export function createRunEvents(
     else if (type === "tool_end" || type === "tool_error") {
       transcript.endTool(data, type === "tool_end" ? data.result : { error: data.error || "Tool failed", details: data.details });
       status.textContent = type === "tool_error" ? "Tool failed · continuing…" : "Reading the tool result…";
-    } else if (type === "approval") transcript.askApproval(data);
-    else if (type === "approval_closed") {
+    } else if (type === "approval") {
+      dockOf(view).open(data);
+      transcript.askApproval(data);
+    } else if (type === "approval_closed") {
+      // First, because the event says more about the outcome than the card that is removed.
+      dockOf(view).close(data);
       clearApproval(data.id, data.allow);
       if (data.reason === "expired") report("The approval request expired after five minutes and was denied.");
     } else if (type === "agent_started") {
@@ -285,6 +293,8 @@ export function createRunEvents(
       }));
       const { paused, limit, loopGuard } = endNote(end, runtime);
       Object.assign(view, { limit, loopGuard, paused: paused && (view.paused ?? { ...paused, turns: paused.turns ?? view.turn }) });
+      dockOf(view).endRun();
+      syncDock(view);
       view.pauseRequested = false;
       view.completed = end.state === "completed" || end.state === "paused";
       view.steer = false;

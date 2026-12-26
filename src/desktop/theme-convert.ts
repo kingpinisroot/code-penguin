@@ -1,7 +1,7 @@
 // PENGUIN: Convert imported theme input (native Penguin JSON or T3 Code theme
 // JSON) into validated Penguin themes. Data only: CSS is never kept, evaluated
 // or injected.
-import { contrastRatio, isThemeId, parseTheme, THEME_LIMITS, ThemeError, themeColors,
+import { contrastRatio, DEFAULT_ACCENT, isThemeId, parseTheme, THEME_LIMITS, ThemeError, themeColors,
   type ThemeDefinition, type ThemeRole } from "./theme.js";
 
 /** Raw import limit. T3 themes can carry up to 100,000 characters of CSS, which is dropped. */
@@ -289,7 +289,7 @@ const T3_TOP_FIELDS = new Set(["version", "id", "name", "appearance", "colors", 
   "canvas", "accent", "css", "collection", "managed", "author"]);
 
 function modeDefaults(appearance: Appearance) {
-  const colors = themeColors("penguin", "green", appearance === "dark", {});
+  const colors = themeColors("penguin", DEFAULT_ACCENT, appearance === "dark", {});
   return { canvas: colors.canvas, surface: colors.surface, accent: colors.accent };
 }
 

@@ -91,7 +91,7 @@
   color: var(--text);
   border: 1px solid var(--control-stroke);
   border-radius: 14px;
-  box-shadow: 0 12px 36px #0003;
+  box-shadow: var(--elev-2);
 }
 #run-list, #approval-list, #trusted-folders, .run-card { display: grid; gap: 10px; }
 #run-list, #approval-list { margin-top: 12px; grid-template-columns: minmax(0, 1fr); }
@@ -437,21 +437,6 @@
 
 /* Transcript detail, tool lifecycle and review */
 #transcript-detail strong { margin-inline-start: auto; color: var(--accent); font-size: 12px; }
-.tool-status { container: tool / inline-size; }
-.tool-status > summary > svg { flex: none; }
-.tool-status > summary .tool-state { border-radius: 999px; line-height: 1.4; }
-.tool-status[data-lifecycle="pending"] .tool-state { color: var(--warn); }
-.tool-status[data-lifecycle="cancelled"] .tool-state { color: var(--muted); }
-.tool-elapsed, .test-summary {
-  flex: none;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.test-summary { border-inline-start: 1px solid var(--stroke); padding-inline-start: 7px; }
-.tool-elapsed:empty, .test-summary:empty { display: none; }
-.tool-output [data-stream] { border-inline-start: 2px solid var(--stroke); padding-inline-start: 8px; }
-.tool-output [data-stream="stderr"] { border-color: var(--warn); }
 .test-card {
   display: flex;
   flex-wrap: wrap;
@@ -476,13 +461,6 @@
 .ansi-3 { color: var(--warn); }
 .ansi-4, .ansi-5, .ansi-6 { color: var(--accent); }
 .ansi-7 { color: var(--text); }
-@container tool (max-width: 470px) {
-  .tool-status > summary:has(.test-summary:not(:empty)) { flex-wrap: wrap; }
-  .tool-status > summary .test-summary { order: 1; flex-basis: 100%; padding-inline-start: 22px; border: 0; }
-}
-@container tool (max-width: 300px) {
-  .tool-status > summary .tool-server { display: none; }
-}
 .turn-summary, .checkpoint-list { min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .turn-summary { margin-block-start: -8px; }
 :is(.turn-summary, .review-file, .checkpoint-list .checkpoint) > summary {

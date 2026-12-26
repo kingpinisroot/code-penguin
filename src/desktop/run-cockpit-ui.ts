@@ -5,6 +5,8 @@ import type { RunRegistryUi } from "./run-cockpit-registry.js";
 import type { RunStatusUi } from "./run-cockpit-status.js";
 import type { RunCockpitDeps } from "./run-cockpit-types.js";
 
+export { dockOf } from "./run-cockpit-dock.js";
+export type { ApprovalCacheClient, ApprovalCacheTarget } from "./run-cockpit-dock.js";
 export type { ActivityModel, CockpitLimit, CockpitView, FailedSend, RunOutcomeRecord } from "./run-cockpit-types.js";
 
 /**
@@ -16,12 +18,12 @@ export function mountRunCockpit(deps: RunCockpitDeps) {
   const registry: RunRegistryUi = mountRunRegistry(deps, status, view => sender.runFollowUp(view));
   const sender = mountRunSender(deps, status, registry);
   const { serverNow, renderHelperStrip, stopHelper, restoredStatus, runPhase, updateTimers, renderRunNote } = status;
-  const { runTitle, focusRun, updateRunCount, restoreRuns, reattachRun } = registry;
+  const { runTitle, focusRun, updateRunCount, restoreRuns, reattachRun, approvalCache } = registry;
   const { failedSends, removeFailure, runChat, runFollowUp, runCommand } = sender;
 
   return {
     serverNow, helpersOf, renderHelperStrip, stopHelper, restoredStatus, runTitle, focusRun,
     runPhase, updateTimers, updateRunCount, restoreRuns, endNote, runCommand, renderRunNote,
-    reattachRun, failedSends, sameAttachments, removeFailure, runChat, runFollowUp,
+    reattachRun, approvalCache, failedSends, sameAttachments, removeFailure, runChat, runFollowUp,
   };
 }

@@ -1,6 +1,7 @@
 import type { ToolDisplayStatus } from "../core/tool-display.js";
 import type { StreamingRedactorUpdate } from "../sessions/streaming-redactor.js";
 import type { ChatTurn } from "./chat-turns.js";
+import { dockOf } from "./run-cockpit-dock.js";
 import type { RunStatusUi } from "./run-cockpit-status.js";
 import type {
   ActivitiesEvent, LiveRun, MessageEvent, PendingResponse, RunCockpitDeps, RunEventData, RuntimeActivityEvent, Timer, ToolCallRef, ToolRow,
@@ -396,6 +397,8 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
 
   // ---- Approvals --------------------------------------------------------------
   function clearApproval(id: string, allow?: boolean | null) {
+    // Without an event nothing says how the request ended. If one came first, this changes nothing.
+    dockOf(view).close({ id, allow: null });
     const entry = view.approvals.get(id);
     if (!entry) return;
     if (typeof allow === "boolean" && entry.tool && !entry.tool.finished) entry.tool.set(allow ? "Running" : "Denied");
@@ -409,8 +412,6 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
         status.textContent = allow ? "Running tool…" : "Continuing…";
         if (!entry.tool && liveGroup?.dataset.startedAt) startActivity(liveGroup, "Working…");
       }
-      if (visible()) $("guidance").before(view.approval);
-      else view.approval.remove();
     }
     renderSessions();
     syncControls();
@@ -425,11 +426,8 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
     if (tool) tool.set("Waiting for approval");
     else if (liveGroup?.dataset.startedAt) startActivity(liveGroup, status.textContent);
     const panel = deps.approve(data, view, clearApproval);
-    // The panel shrinks the chat while it is still docked above the composer.
-    keepFollowing(() => {
-      view.approval.append(panel);
-      append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
-    });
+    // The card grows the dock above the composer, which shrinks the chat.
+    keepFollowing(() => view.approval.append(panel));
     void deps.refreshInbox();
     view.approvals.set(data.id, { panel, tool, helper: Boolean(data.subagentId) });
     view.pendingApprovals = view.approvals.size;

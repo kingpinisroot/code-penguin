@@ -8,6 +8,7 @@ import type {
   SealedTurn, TimelineAction, TimelineItem, ToolRow, Turn, TurnReview, WritableDataset,
 } from "./chat-renderer-types.js";
 import type { ConversationTurns } from "./chat-turns.js";
+import { drawFolds, showDock } from "./request-dock-ui.js";
 import { FIRST_TURNS, JUMP_TURNS, SCROLL_TURNS, windowStart } from "./chat-window.js";
 import type { EarlierQuestion } from "./turn-rail.js";
 
@@ -147,8 +148,12 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       announce: text => {
         if (view === deps.currentView && state.view === "chat") $("action-announcement").textContent = text;
       } });
+    // The chat the window starts with is never mounted, so its dock is followed from here.
+    if (!deps.currentView) followDock(view);
     return view;
   }
+
+  const followDock = (view: ConversationView) => showDock(view, { $, el, icon, displayText: deps.displayText });
 
   // Announce milestones only. Timers, token deltas and background conversations
   // must never turn the transcript into a stream of screen-reader announcements.
@@ -214,12 +219,12 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       clearTimeout(announcementTimer);
       $("response-announcement").textContent = "";
       $("action-announcement").textContent = "";
-      if (!old.messages.contains(old.approval)) old.approval.remove();
       chatFind.close();
       old.messages.replaceWith(view.messages);
       old.status.replaceWith(view.status);
       old.timing.replaceWith(view.timing);
-      if (!view.messages.contains(view.approval)) $("guidance").before(view.approval);
+      // Every chat keeps its own cards. The one on screen sits in the request dock.
+      old.approval.replaceWith(view.approval);
       if (view.approval.childElementCount > 0) deps.workbench?.exitBrowserFullscreen();
       $("alert").hidden = true;
       deps.currentView = view;
@@ -250,6 +255,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     setEmpty(!live && !view.messages.children.length);
     renderRunNote();
     renderHelperStrip(deps.helpersOf(view));
+    followDock(view);
     turnRail.sync();
     syncEarlier();
     if (focusedAction?.isConnected) focusedAction.focus({ preventScroll: true });
@@ -416,6 +422,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
     const first = view.messages.firstElementChild!;
     const { top } = first.getBoundingClientRect();
     view.turns.prepend(reviews.keys(), root.childNodes);
+    drawFolds();
     syncEarlier();
     // The browser keeps the text in place, except at the very top. Writing the position in vain would stop a wheel scroll.
     const moved = first.getBoundingClientRect().top - top;
@@ -515,7 +522,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       if (reattached && Number.isFinite(tool.proposedAt)) (elapsed.dataset as WritableDataset).startedAt = tool.proposedAt! - deps.clockOffset;
     }
     const latestBlock = $("messages").querySelector<HTMLElement>(":scope > .chat-turn:last-of-type > .message.assistant");
-    if (reattached && latestBlock?.lastElementChild!.matches(".tool-group, .plugin-inclusions, .document-cards")) {
+    if (reattached && latestBlock?.lastElementChild!.matches(".tool-group, .plugin-inclusions, .document-cards, .decision-fold")) {
       const group = openActivity(latestBlock, el, icon);
       const since = Date.parse(previousTimestamp!) - deps.clockOffset;
       startActivity(group, "", Number.isFinite(since) ? since - (elapsedTime(group) ?? 0) : undefined);
@@ -530,6 +537,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       }
       if (!state.busy) $("run-status").textContent = describeRunEnd(end).status;
     }
+    drawFolds();
     setEmpty(!$("messages").childElementCount);
     turnRail.sync();
     syncEarlier();

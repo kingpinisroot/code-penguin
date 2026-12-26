@@ -109,6 +109,8 @@ interface RunView {
   session?: OpenSession | null;
   running?: boolean;
   pendingApprovals?: number;
+  /** Epoch milliseconds of the server, for the elapsed time of a running chat. */
+  startedAt?: number;
   error?: unknown;
 }
 

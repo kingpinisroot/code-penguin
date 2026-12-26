@@ -173,22 +173,25 @@ function towards(color: string, endpoint: string, passes: (hex: string) => boole
 
 const surfaces = {
   // Canvas, sidebar, panel, hover, divider. Each pair is light then dark.
-  penguin: [["#f6f8f9", "#edf1f3", "#ffffff", "#e9eef1", "#d5dee3"], ["#0b0f12", "#080b0d", "#12171b", "#1a2126", "#26323a"]],
+  penguin: [["#ffffff", "#f3f5f9", "#ffffff", "#ebeef5", "#dce1ea"], ["#171d29", "#101622", "#1c2332", "#232c3f", "#2d384f"]],
   slate: [["#f6f7fb", "#eceef6", "#ffffff", "#e6e8f4", "#d6d9e8"], ["#171820", "#11121a", "#21232e", "#303343", "#393d50"]],
   ocean: [["#f3fafc", "#e6f3f6", "#fcffff", "#dceff3", "#c8dfe6"], ["#091a20", "#061319", "#10262e", "#193740", "#28434d"]],
   grove: [["#f3f8f2", "#e7f0e5", "#fcfffa", "#deebdd", "#cfdecc"], ["#101a14", "#0b140e", "#19261d", "#28372a", "#35513d"]],
   clay: [["#fff5f0", "#f8e9df", "#fffdfb", "#f7e5df", "#e4d1cb"], ["#211819", "#180f11", "#2c2021", "#3b2b2c", "#50383a"]],
   sand: [["#faf7f1", "#f2ede4", "#fffefa", "#eee7da", "#ded6c9"], ["#1c1916", "#141310", "#27231f", "#36312b", "#443e36"]],
 };
+/** The accent of a profile that has not chosen one. `data-accent` in index.html and tokens.css start with the same. */
+export const DEFAULT_ACCENT = "blue" as const;
+
 // Persisted preference keys stay stable. Light ink is white for all presets.
 const accents = {
-  green:  { light: "#007568", dark: "#5fe3c6", darkInk: "#04211b" }, // Aurora
-  blue:   { light: "#0b6a8a", dark: "#7fd4f0", darkInk: "#06222a" }, // Glacier
-  purple: { light: "#5c3fb8", dark: "#b9a4ff", darkInk: "#1e1433" }, // Twilight
-  orange: { light: "#9a5200", dark: "#ffc072", darkInk: "#2e1a02" }, // Ember
-  lime:   { light: "#49670a", dark: "#b9e878", darkInk: "#162508" },
-  coral:  { light: "#aa3b29", dark: "#ffab91", darkInk: "#33150e" },
-  rose:   { light: "#b02a55", dark: "#ffa1b8", darkInk: "#331019" },
+  green:  { light: "#006454", dark: "#65e2c6", darkInk: "#101622" }, // Aurora
+  blue:   { light: "#284bca", dark: "#98b6ff", darkInk: "#101622" }, // Glacier
+  purple: { light: "#6837b4", dark: "#c5adff", darkInk: "#101622" }, // Twilight
+  orange: { light: "#8a4708", dark: "#ee8a4f", darkInk: "#101622" }, // Ember
+  lime:   { light: "#45610d", dark: "#b9e878", darkInk: "#101622" },
+  coral:  { light: "#a33127", dark: "#ffab91", darkInk: "#101622" },
+  rose:   { light: "#a32559", dark: "#ffa1bd", darkInk: "#101622" },
 };
 
 /** Theme overrides that only make sense with the theme's own color for a palette role. */
@@ -206,6 +209,9 @@ const DEPENDENT_ROLES: Record<keyof ThemePalette, readonly ThemeRole[]> = {
  *    and is ignored when a custom background belongs to the opposite mode;
  * 3. the `systemColor` and `accent` presets in the `dark` or light mode.
  * Contrast repair applies last, whatever the source.
+ *
+ * The four `--patch*` tokens of tokens.css (the signal color of the signature) are not here on purpose:
+ * no theme or palette may change them, so they are neither a theme role nor part of this result.
  */
 export function themeColors(systemColor: keyof typeof surfaces, accent: keyof typeof accents, dark: boolean, custom: ThemePalette,
   applied?: ThemeDefinition | null) {
@@ -225,14 +231,17 @@ export function themeColors(systemColor: keyof typeof surfaces, accent: keyof ty
   const raised = surface(set.raised ?? (palette.surface ? mix(base, ink, .06) : hover));
   const sidebar = surface(set.sidebar ?? (palette.background ? mix(canvas, "#000000", mode ? .22 : .04) : rail));
   const standard = ramp === surfaces.penguin && !palette.background && !palette.surface;
-  const overlay = surface(set.overlay ?? (standard && mode ? "#1f272d" : base));
+  const overlay = surface(set.overlay ?? (standard && mode ? "#252f44" : base));
   const windowBackground = surface(set["window-bg"] ??
-    (ramp === surfaces.penguin && !palette.background ? (mode ? "#121315" : "#fafbfc") : canvas));
+    (ramp === surfaces.penguin && !palette.background ? (mode ? "#171d29" : "#ffffff") : canvas));
   const scheme = mode ? "dark" : "light";
-  const preset = accents[accent] ?? accents.green;
+  const preset = accents[accent] ?? accents[DEFAULT_ACCENT];
   const seed = palette.accent ?? preset[scheme];
-  const selected = surface(set["accent-surface"] ?? mix(base, seed, .12));
-  const layers = [canvas, sidebar, base, raised, overlay, selected, ...(set["window-bg"] ? [windowBackground] : [])];
+  // The default colors are exact design values; every other combination is derived.
+  const glacier = standard && preset === accents.blue && !palette.accent;
+  const selected = surface(set["accent-surface"] ?? (glacier ? (mode ? "#253658" : "#e9efff") : mix(base, seed, .12)));
+  const well = surface(standard ? (mode ? "#121825" : "#f4f6fa") : mix(canvas, "#000000", mode ? .18 : .03));
+  const layers = [canvas, sidebar, base, raised, overlay, well, selected, ...(set["window-bg"] ? [windowBackground] : [])];
   const readable = (color: string, ratio = 4.5) => towards(color, ink,
     hex => layers.every(layer => contrastRatio(hex, layer) >= ratio));
   const action = readable(seed);
@@ -242,13 +251,13 @@ export function themeColors(systemColor: keyof typeof surfaces, accent: keyof ty
     contrastRatio(presetInk, hoverAction) >= 4.5 ? presetInk : accentInk(action);
   const divider = set.border ?? (palette.background || palette.surface ? mix(base, ink, .16) : border);
   // The dark control edge also has to clear 3:1 on overlays and selected rows.
-  const control = readable(set["border-control"] ?? (mode ? "#687984" : "#74848e"), 3);
-  const text = readable(palette.text ?? (mode ? "#e9eff3" : "#0d1418"));
-  const muted = readable(set["text-muted"] ?? (mode ? "#9aabb5" : "#4e606b"));
-  const success = readable(set.success ?? (mode ? "#86d9a7" : "#0e6e45"));
-  const warning = readable(set.warning ?? (mode ? "#f0c97e" : "#7a5200"));
-  const danger = readable(set.danger ?? (mode ? "#ff9c96" : "#ab2430"));
-  const keyword = readable(set["syntax-keyword"] ?? accents.purple[scheme]);
+  const control = readable(set["border-control"] ?? (mode ? "#7384a0" : "#68768d"), 3);
+  const text = readable(palette.text ?? (mode ? "#edf2ff" : "#151f33"));
+  const muted = readable(set["text-muted"] ?? (mode ? "#a3b1c9" : "#515f76"));
+  const success = readable(set.success ?? (mode ? "#72ddba" : "#086344"));
+  const warning = readable(set.warning ?? (mode ? "#f5d485" : "#795509"));
+  const danger = readable(set.danger ?? (mode ? "#ffa0ac" : "#a32743"));
+  const keyword = readable(set["syntax-keyword"] ?? (mode ? "#d5a5ff" : "#7138a2"));
   const functionName = readable(set["syntax-function"] ?? accents.blue[scheme]);
   const identifier = set["syntax-identifier"] ? readable(set["syntax-identifier"]) : text;
   // Reduce the tint when a custom surface leaves too little contrast for the text.
@@ -258,21 +267,25 @@ export function themeColors(systemColor: keyof typeof surfaces, accent: keyof ty
     legible(mix(base, color, amount), foreground);
 
   return {
-    scheme, canvas, sidebar, surface: base, raised, overlay,
+    scheme, canvas, sidebar, surface: base, raised, overlay, well,
+    // The chosen project's row on the sidebar.
+    project: legible(standard ? (mode ? "#1c2942" : "#e5ebf6") : mix(sidebar, action, .08), muted),
     "window-bg": windowBackground,
     border: divider, "border-control": control,
-    "border-strong": set["border-strong"] ?? (standard ? (mode ? "#3a4953" : "#a9b8c0") : mix(base, ink, .28)),
-    text, "text-muted": muted, "text-faint": readable(set["text-faint"] ?? (mode ? "#6b7c86" : "#6e808b"), 3),
+    "border-strong": set["border-strong"] ?? (standard ? (mode ? "#435270" : "#b4bfd1") : mix(base, ink, .28)),
+    text, "text-muted": muted, "text-faint": readable(set["text-faint"] ?? (mode ? "#7f8fa9" : "#67758d"), 3),
     accent: action, "accent-ink": actionInk, "accent-hover": hoverAction, "accent-surface": selected,
     "selection-bg": set["selection-bg"] ? legible(set["selection-bg"], text) : tint(action, .28, text),
-    success, warning, danger, info: readable(set.info ?? (mode ? "#7cc8ff" : "#1b5fa8")),
+    success, warning, danger, info: readable(set.info ?? (mode ? "#8ac7ff" : "#1859a3")),
     "syntax-keyword": keyword, "syntax-function": functionName,
     "syntax-string": set["syntax-string"] ? readable(set["syntax-string"]) : success,
     "syntax-number": set["syntax-number"] ? readable(set["syntax-number"]) : warning,
     "syntax-comment": set["syntax-comment"] ? readable(set["syntax-comment"]) : muted,
     "syntax-identifier": identifier,
-    "diff-add-bg": tint(success, .14), "diff-add-word": tint(success, .28),
-    "diff-del-bg": tint(danger, .14), "diff-del-word": tint(danger, .28),
+    "diff-add-bg": standard ? legible(mode ? "#173932" : "#e4f6ef", success) : tint(success, .14),
+    "diff-add-word": tint(success, .22),
+    "diff-del-bg": standard ? legible(mode ? "#422635" : "#fce8ed", danger) : tint(danger, .14),
+    "diff-del-word": tint(danger, .22),
 
     // Also expose the original hex-valued API to the palette editor and its consumers.
     stroke: divider, "control-stroke": control, muted, ink: actionInk, "action-hover": hoverAction,
@@ -291,7 +304,7 @@ export interface ThemeAudit {
 
 /** Contrast of text, muted text, accent and accent ink for a theme without user customization. */
 export function auditTheme(theme: ThemeDefinition): ThemeAudit {
-  const colors = themeColors("penguin", "green", theme.appearance === "dark", {}, theme);
+  const colors = themeColors("penguin", DEFAULT_ACCENT, theme.appearance === "dark", {}, theme);
   const shown = colors as Record<string, string>;
   const pair = (role: string, on: string) => {
     const ratio = contrastRatio(shown[role], shown[on]);

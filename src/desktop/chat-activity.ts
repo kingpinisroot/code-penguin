@@ -174,6 +174,14 @@ export function formatDuration(ms: number | undefined) {
   return `${Math.floor(ms! / 60_000)}m ${Math.floor((ms! % 60_000) / 1000)}s`;
 }
 
+/** "2:14", or "1:02:05" from an hour on. For the running time in the chat list. */
+export function formatClock(ms: number) {
+  const total = Math.max(0, Math.floor(ms / 1000)) || 0;
+  const two = (value: number) => String(value).padStart(2, "0");
+  const minutes = Math.floor(total / 60) % 60;
+  return (total >= 3600 ? Math.floor(total / 3600) + ":" + two(minutes) : String(minutes)) + ":" + two(total % 60);
+}
+
 // Displays describe a call in the past tense, also while it still runs.
 const present: Record<string, string> = {
   Applied: "Applying", Called: "Calling", Checked: "Checking", Clicked: "Clicking", Created: "Creating",
@@ -183,6 +191,8 @@ const present: Record<string, string> = {
   Used: "Using", Waited: "Waiting", Went: "Going", Wrote: "Writing",
 };
 const ongoing = new Set(Object.values(present));
+/** Whether a label starts with what the call does, in the past or the present tense. */
+export const isActionVerb = (word: string) => Object.hasOwn(present, word) || ongoing.has(word) || word === "Asked" || word === "Looked";
 export function presentTense(label: string) {
   const verb = label.split(" ", 1)[0];
   return present[verb] ? present[verb] + label.slice(verb.length) : label;
@@ -197,7 +207,7 @@ function currentAction(row: HTMLElement) {
 // responses. Plugin markers, approvals and a response without text do not end it.
 export function openActivity(block: Element, el: ElFn, icon: IconFn, before?: Element | null) {
   let last = before ? before.previousElementSibling : block.lastElementChild;
-  while (last?.matches(".plugin-inclusions, .document-cards, #approval, .assistant-response.pending:not(.answering)")) last = last.previousElementSibling;
+  while (last?.matches(".plugin-inclusions, .document-cards, .decision-fold, .assistant-response.pending:not(.answering)")) last = last.previousElementSibling;
   if (last?.classList.contains("tool-group")) return last as HTMLDetailsElement;
   const group = el("details", undefined, "tool-group");
   const heading = el("summary");
@@ -341,6 +351,18 @@ export function updateActivityTimers(root: ParentNode) {
 
 const repeats: Record<string, string> = { command: "commands", mcp: "MCP calls", read: "file reads", search: "file searches", web: "web searches" };
 
+/** Column headings of the tool ledger. A group without tool rows, such as reasoning or helpers only, has none. */
+function syncLedgerHead(group: HTMLElement, el: ElFn) {
+  const head = group.querySelector(":scope > .ledger-head");
+  if (!group.querySelector(":scope > .tool-status, :scope > .tool-batch")) head?.remove();
+  else if (!head) {
+    const next = el("div", undefined, "ledger-head");
+    next.setAttribute("aria-hidden", "true");
+    next.append(...["Action", "Target", "Result", "Time"].map(name => el("span", name)));
+    group.firstElementChild!.after(next);
+  }
+}
+
 export function refreshActivity(row: HTMLElement, el: ElFn, icon: IconFn) {
   const group = row.closest<HTMLElement>(".tool-group");
   if (!group) return;
@@ -350,6 +372,7 @@ export function refreshActivity(row: HTMLElement, el: ElFn, icon: IconFn) {
     while (last.nextElementSibling?.matches(".helper-worker")) last = last.nextElementSibling;
     last.after(row);
   }
+  syncLedgerHead(group, el);
   // A tool history that holds nothing but its summary, followed by helper rows, is hidden (a class, not :has(), keeps style recalculation cheap).
   group.classList.toggle("helpers-only", group.childElementCount === 1 && group.firstElementChild?.matches("summary") &&
     Boolean(group.nextElementSibling?.matches(".helper-worker")));

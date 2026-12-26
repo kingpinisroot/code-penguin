@@ -10,7 +10,7 @@ import { join } from "node:path";
 import type { Untrusted } from "../desktop/ipc-types.js";
 import type { McpPreferenceStore, StoredMcpServer } from "../desktop/mcp-preferences.js";
 import {
-  cleanProviderSelections, desktopMcpServers, grantMcpServers, isMcpCallLimit, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
+  cleanProviderSelections, DEFAULT_ACCENT, desktopMcpServers, grantMcpServers, isMcpCallLimit, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
   migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, normalizePalette, RequestError, storedMcpOAuth, updateGlobalHooks,
   updateModelPreferences, updateProviderProfile, type DesktopOptions, type DesktopPreferences,
 } from "../desktop/server.js";
@@ -187,7 +187,7 @@ export async function createPreferencesStore({
         defaults: prefs.defaults,
         appearance: {
           theme: prefs.appearance?.theme ?? "system",
-          accent: prefs.appearance?.accent ?? "green",
+          accent: prefs.appearance?.accent ?? DEFAULT_ACCENT,
           systemColor: prefs.appearance?.systemColor ?? "penguin",
           density: prefs.appearance?.density === "compact" ? "compact" : "normal",
           palette: normalizePalette(prefs.appearance?.palette),
@@ -285,7 +285,7 @@ export async function createPreferencesStore({
           return () => setStartAtLogin(before);
         }
       } else if (update.kind === "appearance") {
-        const previous = next.appearance ?? { theme: "system", accent: "green", systemColor: "penguin" };
+        const previous = next.appearance ?? { theme: "system", accent: DEFAULT_ACCENT, systemColor: "penguin" };
         const theme = update.theme === undefined ? previous.theme : field(update.theme);
         const accent = update.accent === undefined ? previous.accent : field(update.accent);
         const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);

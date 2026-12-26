@@ -414,8 +414,7 @@ export type LiveModel = ResponseMetadata & { turnId?: string };
 
 /**
  * An approval request on its way to a card. The live stream delivers the
- * original arguments; replayed and listed requests are redacted. A plain tool
- * approval has no `kind` in the live event.
+ * original arguments; replayed and listed requests are redacted.
  */
 export interface ApprovalRequest extends Omit<PendingApproval, "kind" | "canRemember" | "eventSeq" | "redacted"> {
   kind?: ApprovalKind;

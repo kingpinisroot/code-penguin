@@ -243,7 +243,7 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
       project && "penguin-workbench-width:" + project.id, destinations[state.destination!].width);
   }
   const sidebarWidth = installSplitter(sidebar, $("sidebar-splitter"), {
-    initial: 280, direction: 1, limits: () => ({ min: 248, max: 320 }),
+    initial: 268, direction: 1, limits: () => ({ min: 248, max: 320 }),
     apply(width) {
       shell.style.setProperty("--sidebar-width", width + "px");
       stageWidth.resize();

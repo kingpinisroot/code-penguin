@@ -42,14 +42,32 @@ run. Every NDJSON line is `{ type, data, at }`. Key events by run and conversati
 
 | Event | Fields |
 | --- | --- |
-| `started` | `id` (run ID), `sessionId` (`null` for a new chat until `session`), `projectId`, `kind` (`chat`/`tool`), plus the existing `runtime`, `permissionPreset`, `policy`, `browser`, `guidance` |
+| `started` | `id` (run ID), `sessionId` (`null` for a new chat until `session`), `projectId`, `kind` (`chat`/`tool`), plus the existing `runtime`, `permissionPreset`, `policy`, `browser`, `guidance`, and `startedAt` (ms, the same value as in `GET /api/runs`) |
 | `session` | The conversation ID (string). From here on the run belongs to that chat. |
 | `message_start`, `message`, `message_delta` | `responseId = <runId>:<turn>` and `turnId = <sessionId>:<userEventIndex>`, unchanged |
-| `approval` | `id` (approval ID), `runId`, plus the request |
-| `approval_closed`, `guidance`, `steer_ready`, `steer_closed`, `turn_limit`, `result`, `error`, `finished` | Scoped by the stream they arrive on |
+| `approval` | `id` (approval ID), `runId`, `sessionId`, `projectId`, `kind` (`tool`/`input`/`elicitation`/`permission`), `turnId`, `title` (the chat, redacted), `summary`, `createdAt`, `expiresAt`, plus the request. `form` is `questions` or `secrets` for Penguin's own forms |
+| `approval_closed` | See [Closed requests](#closed-requests) |
+| `guidance`, `steer_ready`, `steer_closed`, `turn_limit`, `result`, `error`, `finished` | Scoped by the stream they arrive on |
 
 Keep a map `runId → { sessionId, stream state }` and route each event by its
 stream. Never apply an event to "the active chat" by position.
+
+### Closed requests
+
+`approval_closed` is sent once per request:
+
+| Field | Value |
+| --- | --- |
+| `id`, `allow` | The request and whether it was allowed |
+| `by` | `user`, `expired` (time limit), `aborted` (the run was stopped), `run_ended` or `subagent_stopped`. Only `user` can allow. |
+| `remembered` | "Allow for this run" was chosen and applies |
+| `kind`, `form?`, `tool`, `summary` | What was asked, redacted, for a client that never saw the request |
+| `callId?`, `turnId?`, `requester?`, `subagentId?` | Where it belongs in the conversation |
+| `decidedAt` | ms |
+| `instruction?` | What the user wrote with a denial, redacted |
+| `reason?` | `expired` or `aborted`, the older form of `by` for these two |
+
+The event never has the arguments, answers, secrets or a cache key.
 
 ## Controls are per run
 
@@ -60,6 +78,7 @@ stream. Never apply an event to "the active chat" by position.
 | `POST /api/steer { id, text }` | Guidance or steering for that run only. Other runs never see it. Ended: 409 `run_ended`. |
 | `POST /api/steer/cancel { id, guidanceId }` | As before, scoped to that run. |
 | `POST /api/approval { id, allow, runId? }` | Approval IDs are unique across runs. If `runId` is sent and does not own the approval, the response is 409 `approval_expired`. |
+| `GET /api/approvals/cache`, `POST /api/approvals/cache/clear { scope, id }` | Lists what active runs may do without asking again, and takes it back. See `REQUEST_DOCK_CONTRACT.md`. |
 | `GET /api/runs` | `{ limit, runs: [{ id, kind, sessionId, projectId, startedAt, steering, pendingApprovals, subagents? }] }`. `subagents` lists the working helpers. Use it after a renderer reload to reattach state. |
 
 ## What waits for what
@@ -121,6 +140,7 @@ The running conversation itself stays protected: its model, reasoning effort, pe
 
 - A run holds the cross-process lease of its conversation for its whole lifetime, and transcript writes go through that conversation's locked writer.
 - Approvals, guidance queues and steering handlers are stored per run.
+- What the user allowed for the rest of a run ("Allow for this run") is kept in memory by that run and forgotten when it ends. No other run, chat or later run reads it. A run that is stopped, and a helper that is being stopped, are refused even if the action was remembered.
 - Each concurrent native run gets its own workbench browser slot (`BrowserPool`, see `BROWSER_AGENT_CONTRACT.md`, "Concurrent browser sessions"): the first uses the primary slot, the others get `run:<runId>` slots that act in the background. Only when all 8 slots belong to running conversations does a run get `started.browser = { available: false, reason: "Another conversation is using the workbench browser…" }` and no browser tools. A non-pooled browser host keeps the old rule: the first native run that receives it keeps it until it ends.
 - Shared local MCP servers for an external runtime (`src/desktop/stdio-mcp-proxy.ts`) are per run: each run, and each delegate of a run, starts its own server processes behind its own proxy slots and tokens, and stops them when it ends.
 - Each run keeps its own permission preset, sandbox and approval flow. Concurrency changes none of them.

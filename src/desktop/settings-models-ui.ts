@@ -2,6 +2,7 @@ import { mountModelData } from "./settings-models-data.js";
 import { mountModelDetails } from "./settings-models-details.js";
 import { mountModelLists } from "./settings-models-lists.js";
 import { mountModelPage } from "./settings-models-page.js";
+import { DEFAULT_ACCENT } from "./theme.js";
 import type { ModelAtelierDeps } from "./settings-models-data.js";
 
 export type { CurrentChat, ModelAtelierDeps, SettingsUi } from "./settings-models-data.js";
@@ -9,7 +10,7 @@ export type { CurrentChat, ModelAtelierDeps, SettingsUi } from "./settings-model
 // Values a fresh profile starts with. Resetting writes them through the live
 // controls, so the same validation and save path applies.
 export const defaults = {
-  "interface.light-theme": "", "interface.dark-theme": "", "interface.theme": "system", "interface.accent": "green", "interface.system-color": "penguin", "interface.density": "normal",
+  "interface.light-theme": "", "interface.dark-theme": "", "interface.theme": "system", "interface.accent": DEFAULT_ACCENT, "interface.system-color": "penguin", "interface.density": "normal",
   "chat-input.enter-to-send": "true", "chat-input.during-run": "queue", "chat-input.queue-after-run": true,
   "chat-input.escape-interrupt": false,
   "voice.language": "", "voice.device": "auto", "voice.unload-after": "5", "voice.trim-silence": true, "voice.remove-fillers": true,

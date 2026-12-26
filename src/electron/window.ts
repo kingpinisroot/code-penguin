@@ -17,7 +17,7 @@ export interface MainWindowOptions {
 export function createMainWindow({ icon, preload, getLocalOrigin, trayShown }: MainWindowOptions): BrowserWindow {
   const window = new BrowserWindow({
     width: 1360, height: 900, minWidth: 520, minHeight: 540,
-    show: false, backgroundColor: "#141d27", title: "Code Penguin",
+    show: false, backgroundColor: "#171d29", title: "Code Penguin",
     ...(existsSync(icon) ? { icon } : {}),
     autoHideMenuBar: true,
     webPreferences: {

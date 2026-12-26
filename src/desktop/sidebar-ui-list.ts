@@ -1,5 +1,7 @@
 import { describeRunEnd, runNeedsLook } from "../sessions/run-end.js";
+import { formatClock } from "./chat-activity.js";
 import type { RequestFailure } from "./renderer-types.js";
+import { sessionNeedsAttention } from "./sandbox-status.js";
 import type { SessionItem, SidebarDeps, Worktree } from "./sidebar-ui-types.js";
 
 // The chat list: its rows with their status, preview and menu, grouped by what needs attention, and
@@ -11,6 +13,13 @@ interface SessionPage {
 }
 
 type SessionStatus = "" | "approval" | "running" | "error" | "done" | "unread";
+
+/** The chat groups in the order they are shown. What needs the user comes before what is merely recent. */
+const GROUPS = [
+  ["needs-you", "Needs you"], ["running", "Running"], ["unread", "Unread"], ["pinned", "Pinned"],
+  ["today", "Today"], ["yesterday", "Yesterday"], ["earlier", "Earlier"], ["archived", "Archived"],
+] as const;
+type GroupId = (typeof GROUPS)[number][0];
 
 interface ChatFilters {
   query: string;
@@ -203,8 +212,7 @@ export function mountChatList(deps: SidebarDeps, { openSession, renderBranchOrig
       const text = [item.title, item.id, ...(item.tags ?? []), item.preview?.firstPrompt, item.preview?.lastMessage].join(" ").toLowerCase();
       return words.every(word => text.includes(word));
     });
-    const groups = new Map(["Needs you", "Running", "Unread", "Pinned", "Today", "Yesterday", "Earlier", "Archived"]
-      .map((name): [string, HTMLDivElement[]] => [name, []]));
+    const groups = new Map(GROUPS.map(([id]): [GroupId, HTMLDivElement[]] => [id, []]));
     const now = Date.now();
     const day = new Date(now);
     const today = day.setHours(0, 0, 0, 0);
@@ -212,8 +220,10 @@ export function mountChatList(deps: SidebarDeps, { openSession, renderBranchOrig
     for (const item of items) {
       const status = sessionStatus(item);
       const updated = Date.parse(item.updatedAt as string);
-      const name = archived ? "Archived" : status === "approval" ? "Needs you" : status === "running" ? "Running"
-        : item.unread ? "Unread" : item.pinned ? "Pinned" : updated >= today ? "Today" : updated >= yesterday ? "Yesterday" : "Earlier";
+      const run = deps.runFor(item.id);
+      const attention = sessionNeedsAttention({ pendingApprovals: run?.pendingApprovals, running: Boolean(run), runEnd: lastEnd(item) });
+      const groupId: GroupId = archived ? "archived" : attention ? "needs-you" : run ? "running"
+        : item.unread ? "unread" : item.pinned ? "pinned" : updated >= today ? "today" : updated >= yesterday ? "yesterday" : "earlier";
       const row = el("div", undefined, "session-row");
       row.dataset.sessionId = item.id;
       const open = button("", () => {
@@ -224,7 +234,6 @@ export function mountChatList(deps: SidebarDeps, { openSession, renderBranchOrig
       const time = el("small", !Number.isFinite(updated) ? "—" : minutes < 1 ? "now" : minutes < 60 ? minutes + "m" : minutes < 1440 ?
         Math.floor(minutes / 60) + "h" : Math.floor(minutes / 1440) + "d");
       if (Number.isFinite(updated)) time.title = new Date(updated).toLocaleString();
-      const run = deps.runFor(item.id);
       const count = run && deps.helpersOf(run).length;
       const workers = count ? count + (count === 1 ? " helper" : " helpers") : "";
       if (workers) {
@@ -237,7 +246,15 @@ export function mountChatList(deps: SidebarDeps, { openSession, renderBranchOrig
         worktreeBadge(badge, item.worktree);
         title.append(badge);
       }
-      open.append(title, time);
+      open.append(title);
+      if (groupId === "running" && run!.startedAt !== undefined) {
+        // updateTimers (run-cockpit-status.ts) counts it up.
+        const elapsed = el("small", formatClock(now - run!.startedAt), "session-elapsed");
+        elapsed.dataset.startedAt = String(run!.startedAt);
+        elapsed.title = "Running time";
+        if (workers) open.append(time);
+        open.append(elapsed);
+      } else open.append(time);
       if (item.pinned) open.prepend(icon("pin"));
       if (status) {
         row.dataset.status = status;
@@ -255,22 +272,23 @@ export function mountChatList(deps: SidebarDeps, { openSession, renderBranchOrig
       if (status === "approval") row.classList.add("awaiting");
       if (status === "approval" || status === "running") row.classList.add("running");
       row.append(open, sessionMenu(item));
-      groups.get(name)!.push(row);
+      groups.get(groupId)!.push(row);
     }
     const previous = new Map([...$("sessions").querySelectorAll<HTMLDetailsElement>(".session-group")]
       .map((group): [string | undefined, HTMLDetailsElement] => [group.dataset.group, group]));
     const sections: HTMLDetailsElement[] = [];
-    for (const [name, rows] of groups) {
+    for (const [id, label] of GROUPS) {
+      const rows = groups.get(id)!;
       if (!rows.length) continue;
       const group = el("details", undefined, "session-group");
-      group.dataset.group = name;
-      group.open = Boolean(query || pinned || unread || archived || name === "Needs you" || name === "Running"
-        || (previous.get(name)?.open ?? name !== "Earlier"));
-      group.toggleAttribute("data-expanded", Boolean(previous.get(name)?.hasAttribute("data-expanded")));
-      const heading = el("summary", name);
-      heading.append(el("small", rows.length));
+      group.dataset.group = id;
+      group.open = Boolean(query || pinned || unread || archived || id === "needs-you" || id === "running"
+        || (previous.get(id)?.open ?? id !== "earlier"));
+      group.toggleAttribute("data-expanded", Boolean(previous.get(id)?.hasAttribute("data-expanded")));
+      const heading = el("summary");
+      heading.append(el("span", label, "group-name"), el("small", rows.length, "group-count"));
       group.append(heading, ...rows);
-      if (name === "Unread" && rows.length > 5 && !query && !unread && !previous.get(name)?.hasAttribute("data-expanded")) {
+      if (id === "unread" && rows.length > 5 && !query && !unread && !previous.get(id)?.hasAttribute("data-expanded")) {
         const extra = rows.slice(5);
         for (const row of extra) row.hidden = true;
         const more = button("+" + extra.length + " more", () => {

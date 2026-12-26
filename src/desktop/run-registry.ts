@@ -8,7 +8,7 @@ import type { GuidanceQueue } from "../core/guidance.js";
 import type { InteractionResponse } from "../runtime/agent.js";
 import type { RunEnd } from "../sessions/run-end.js";
 import { CostAccumulator, type CostEstimate } from "../usage/cost.js";
-import type { ApprovalRisk } from "./approval-cache.js";
+import type { ApprovalCacheEntryView, ApprovalRisk, RunApprovalCache } from "./approval-cache.js";
 import { RequestError } from "./request.js";
 import { RunSubagents, type LiveSubagent } from "./run-subagents.js";
 
@@ -44,6 +44,15 @@ export type RunKind = "chat" | "tool" | "review" | "switch";
 /** `tool` for ordinary tool approvals; runtimes ask for input, MCP elicitation or permission grants. */
 export type ApprovalKind = "tool" | "input" | "elicitation" | "permission";
 
+/** Penguin's own forms: `questions` go to the agent, `secrets` stay in Penguin. */
+export type ApprovalForm = "questions" | "secrets";
+
+/**
+ * What closed a request: the user's answer, its time limit, the run being stopped, the run having ended, or the helper that
+ * asked being stopped. Only `user` can allow anything.
+ */
+export type ApprovalClosedBy = "user" | "expired" | "aborted" | "run_ended" | "subagent_stopped";
+
 /**
  * An open approval as the server keeps it for re-delivery: the redacted
  * request (same fields as the `approval` stream event) plus where it belongs,
@@ -55,6 +64,10 @@ export interface PendingApproval {
   sessionId: string | null;
   projectId: string | null;
   kind: ApprovalKind;
+  /** Always an ApprovalForm. The type stays open while approvals-ui.ts declares its own request with `form?: string`. */
+  form?: ApprovalForm | (string & {});
+  /** The chat's title or the start of its prompt, redacted. */
+  title?: string | null;
   tool: string;
   reason: string;
   /** One-line redacted description, for lists and notifications. */
@@ -63,6 +76,8 @@ export interface PendingApproval {
   args: Record<string, unknown>;
   turn?: number;
   callId?: string;
+  /** The conversation turn that asked (RUN_TURNS_CONTRACT.md). */
+  turnId?: string;
   canRemember: boolean;
   createdAt: number;
   expiresAt: number;
@@ -86,14 +101,32 @@ export interface PendingApproval {
   subagentId?: string;
 }
 
-/** How a user decided an approval, beyond allow/deny. */
+/** How a request was closed, beyond allow/deny. */
 export interface ApprovalDecisionDetail {
+  by: ApprovalClosedBy;
   /** Deny with instruction: what the agent should do instead (already redacted and bounded for the stream). */
   instruction?: string;
 }
 
-/** Decides an open approval. `detail` carries a deny-with-instruction note for the stream event. */
-export type ApprovalDecider = (reply: InteractionResponse, detail?: ApprovalDecisionDetail) => void;
+/** Decides an open approval. `detail` says who did, and carries a deny-with-instruction note for the stream event. */
+export type ApprovalDecider = (reply: InteractionResponse, detail: ApprovalDecisionDetail) => void;
+
+/** The `approval_closed` event. It names the request but never an answer, a secret or a cache key. */
+export interface ApprovalClosedEvent extends Pick<PendingApproval,
+  "id" | "kind" | "tool" | "summary" | "callId" | "turnId" | "requester" | "subagentId"> {
+  form?: ApprovalForm;
+  allow: boolean;
+  by: ApprovalClosedBy;
+  /** "Allow for this run" was chosen, so the run stops asking for the same action. */
+  remembered: boolean;
+  decidedAt: number;
+  /** Older name of `by` for the two ends nobody chose. */
+  reason?: "expired" | "aborted";
+  instruction?: string;
+}
+
+/** Whose remembered approvals to forget. Everything but `all` needs an ID. */
+export type ApprovalCacheScope = "entry" | "run" | "session" | "project" | "all";
 
 /** Token counters as providers report them; only counters that were reported appear. */
 export interface RunTokenCounts {
@@ -291,6 +324,10 @@ export interface RunSlot {
   canPause?: boolean;
   /** Set once a pause was requested; the loop polls it at safe boundaries. */
   pauseRequested?: boolean;
+  /** The conversation turn the run is in, from its `turn_start` events. */
+  turnId?: string;
+  /** What the user allowed for the rest of this run. */
+  approvalCache?: RunApprovalCache;
   /** Redacted copies of the open approvals, by approval ID (same keys as `approvals`). */
   pending: Map<string, PendingApproval>;
   /** Approval requests of the current batch: queued in total, and already decided. */
@@ -476,6 +513,30 @@ export class RunRegistry {
     return all.sort((a, b) => a.createdAt - b.createdAt);
   }
 
+  /** What active runs may do without asking again, oldest first. Ended runs remember nothing. */
+  rememberedApprovals(filter: { sessionId?: string | null; projectId?: string | null; runId?: string | null } = {}): ApprovalCacheEntryView[] {
+    const all: ApprovalCacheEntryView[] = [];
+    for (const slot of this.#runs.values()) {
+      if (filter.runId && slot.id !== filter.runId) continue;
+      if (filter.sessionId && slot.sessionId !== filter.sessionId) continue;
+      if (filter.projectId && slot.projectId !== filter.projectId) continue;
+      const run = { runId: slot.id, sessionId: slot.sessionId ?? null, projectId: slot.projectId ?? null, title: slot.info.label ?? null };
+      all.push(...(slot.approvalCache?.list() ?? []).map((entry) => ({ ...entry, ...run })));
+    }
+    return all.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** Makes active runs ask again. Returns how many entries were forgotten; a run that has ended had none left. */
+  forgetApprovals(scope: ApprovalCacheScope, id?: string): number {
+    let count = 0;
+    for (const { id: runId, sessionId, projectId, approvalCache: cache } of this.#runs.values()) {
+      if (!cache) continue;
+      if (scope === "entry") count += id !== undefined && cache.forget(id) ? 1 : 0;
+      else if (scope === "all" || (id !== undefined && id === { run: runId, session: sessionId, project: projectId }[scope])) count += cache.clear();
+    }
+    return count;
+  }
+
   /** A run that ended recently, while it is remembered. */
   ended(id: unknown): (EndedRun & { log?: RunEventLog }) | undefined {
     if (typeof id !== "string") return undefined;
@@ -525,7 +586,8 @@ export class RunRegistry {
   end(id: string): void {
     const slot = this.#runs.get(id);
     if (!slot) return;
-    for (const decide of [...slot.approvals.values()]) decide({ allow: false });
+    for (const decide of [...slot.approvals.values()]) decide({ allow: false }, { by: "run_ended" });
+    slot.approvalCache?.clear();
     slot.approvals.clear();
     slot.pending.clear();
     this.#runs.delete(id);
@@ -631,9 +693,9 @@ export class RunRegistry {
 
 /**
  * A one-line description of a redacted approval request: the command, path or
- * address it concerns when there is one, else its reason. At most 200 characters.
+ * address it concerns when there is one, else its reason. At most `limit` characters.
  */
-export function approvalSummary(request: { tool: string; reason?: string; args: Record<string, unknown> }): string {
+export function approvalSummary(request: { tool: string; reason?: string; args: Record<string, unknown> }, limit = 200): string {
   const args = request.args ?? {};
   const input = args.input && typeof args.input === "object" && !Array.isArray(args.input) ? args.input as Record<string, unknown> : {};
   const pick = (...keys: string[]) => {
@@ -648,7 +710,7 @@ export function approvalSummary(request: { tool: string; reason?: string; args: 
     : pick("path", "file", "filePath", "file_path", "url", "uri", "query");
   const text = target ? `${request.tool}: ${target}` : request.reason?.trim() ? `${request.tool}: ${request.reason.trim()}` : request.tool;
   const line = text.replace(/\s+/g, " ");
-  return line.length > 200 ? `${line.slice(0, 199)}…` : line;
+  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
 }
 
 const TOKEN_KEYS = ["promptTokens", "completionTokens", "totalTokens", "cachedInputTokens", "cacheCreationInputTokens",

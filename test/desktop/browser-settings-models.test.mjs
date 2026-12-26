@@ -45,16 +45,21 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await evaluate(`document.querySelector("#workbench-close").click()`);
     await waitFor(() => evaluate(`[...document.querySelectorAll(".brand img, #empty img")].length === 2 &&
       [...document.querySelectorAll(".brand img, #empty img")].every((img) => img.naturalWidth === 256 && img.naturalHeight === 256)`), "sidebar and welcome branding");
-    assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
-      document.querySelector("#workspace-directory").textContent === ${JSON.stringify(workspace)} &&
-      !document.querySelector(".starters, #sidebar [data-view=agents], #sidebar [data-view=builtin]")`));
+    assert.ok(await evaluate(`(() => {
+      const button = document.querySelector(".new-chat-row #new"), sidebar = document.querySelector("#sidebar");
+      return document.querySelector(".shell").dataset.sidebar === "rail" && sidebar.offsetWidth === 56 &&
+        button.getClientRects().length > 0 && button.offsetWidth >= 32 && button.offsetWidth <= 40 &&
+        document.querySelector("#workspace-directory").textContent === ${JSON.stringify(workspace)} &&
+        !document.querySelector(".starters, #sidebar [data-view=agents], #sidebar [data-view=builtin]");
+    })()`));
     // One dockyard entry replaces the four separate integration views; a
     // disclosure beside it links straight to each hub target.
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button[data-view]")].map((item) => item.dataset.view)`),
       ["integrations"]);
     // The toggle sits in the sidebar, which starts as a rail in this window.
-    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
-    await waitFor(() => evaluate(`document.querySelector("#sidebar").classList.contains("open")`), "sidebar open for integration links");
+    await evaluate(`if (document.querySelector(".shell").dataset.sidebar !== "expanded") document.querySelector("#menu").click()`);
+    await waitFor(() => evaluate(`document.querySelector(".shell").dataset.sidebar === "expanded" &&
+      document.querySelector("#integrations-toggle").getClientRects().length > 0`), "sidebar expanded for integration links");
     const integrationLinks = () => evaluate(`(() => {
       const toggle = document.querySelector("#integrations-toggle");
       const links = document.querySelector("#integration-links");
@@ -149,7 +154,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
       await evaluate(`document.querySelector("#back-to-chat").click()`);
       assert.ok(await evaluate(`!document.querySelector("#chat").hidden`));
     }
-    await evaluate(`document.querySelector(".brand #new").click()`);
+    await evaluate(`document.querySelector(".new-chat-row #new").click()`);
     assert.ok(await evaluate(`!document.querySelector("#chat").hidden && !document.querySelector("#empty").hidden`));
     // View changes are addressable: Back walks the dockyard entry and tab.
     await evaluate(`document.querySelector('#sidebar [data-view="integrations"]').click();
@@ -353,6 +358,8 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     const ask = async (kind, args, canRemember) => {
       await evaluate(`emit("approval", ${JSON.stringify({ id: kind, kind, tool: "Fixture question", args, canRemember })})`);
       await visible(`#approval [data-kind="${kind}"]`);
+      // Allow stays locked briefly while a newly shown card settles.
+      await delay(550);
     };
     const decide = async (number, selector = "#approval .primary") => {
       await click(selector);
@@ -958,7 +965,7 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.ok(await evaluate('q("#chat-actions").open=true; ring("#usage-open")'));
   await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
   await until('!q("#agent-settings fieldset").disabled');
-  assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(18, 19, 21)");
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(23, 29, 41)");
   assert.ok(await evaluate(`ring("#settings-search") && ring("[name=theme]:checked", "[name=theme]:checked + span")`), "settings keyboard focus");
   for (const [query, selector] of [
     ["autonomy", "#autonomy"], ["project instructions", "#project-behavior textarea"],
@@ -978,7 +985,7 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.equal(appearance.theme, "light");
   assert.deepEqual(appearance.palette, {});
   assert.equal(await evaluate('q("#palette-hex").value'), "#oops");
-  assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(250, 251, 252)");
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(255, 255, 255)");
   assert.ok(await evaluate('ring("#palette-role")'));
   await evaluate('input("#palette-hex", "#121315")');
   await until('q("#appearance-status").textContent === "Saved"');
@@ -1417,11 +1424,15 @@ test("panel migration, Settings suspension and main sidebar visibility survive n
   await evaluate('q("#workbench-toggle").click()');
   assert.equal(await evaluate('q("#workbench").offsetWidth'), 492);
   await evaluate('q("#menu").focus(); q("#menu").dispatchEvent(new KeyboardEvent("keydown", {key:"b",ctrlKey:true,bubbles:true,cancelable:true}))');
-  assert.ok(await evaluate('!q("#sidebar").offsetWidth && q("main").offsetLeft === 0 && q("#menu").ariaExpanded === "false"'));
+  assert.ok(await evaluate(`q("#sidebar").offsetWidth === 56 && q("main").offsetLeft === 56 &&
+    q("#menu").ariaExpanded === "false" && q(".shell").dataset.sidebar === "rail" &&
+    localStorage.getItem("penguin-sidebar-mode") === "rail"`));
   await reload();
-  await until('!q("#sidebar").offsetWidth && q("#workbench").offsetWidth === 492');
+  await until(`q("#sidebar").offsetWidth === 56 && q(".shell").dataset.sidebar === "rail" &&
+    q("#workbench").offsetWidth === 492 && localStorage.getItem("penguin-sidebar-mode") === "rail"`);
   await evaluate('q("#menu").click()');
-  await until('q("#sidebar").offsetWidth > 200');
+  await until(`q("#sidebar").offsetWidth > 200 && q(".shell").dataset.sidebar === "expanded" &&
+    localStorage.getItem("penguin-sidebar-mode") === "expanded"`);
   for (const width of [1360, 1024, 520]) {
     await size(width);
     await evaluate('q("[data-view=settings]").click(); q("[data-settings=security]").click()');

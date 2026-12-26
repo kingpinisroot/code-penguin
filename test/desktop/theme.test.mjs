@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { accentInk, contrastRatio, normalizePalette, themeColors } from "../../src/desktop/theme.ts";
+import { DEFAULT_ACCENT, accentInk, contrastRatio, normalizePalette, themeColors } from "../../src/desktop/theme.ts";
 
 test("stored palettes recover valid roles without accepting malformed CSS", () => {
   for (const invalid of [null, 42, "red", ["#aabbcc"]]) assert.deepEqual(normalizePalette(invalid), {});
@@ -32,4 +32,20 @@ test("text, status, selection and control contrast hold across all opaque layers
       verify(colors);
     }
   }
+});
+
+test("Glacier stays the default blue palette and Dark Ember keeps its ember accent", () => {
+  assert.equal(DEFAULT_ACCENT, "blue");
+  const glacierLight = themeColors("penguin", "blue", false, {});
+  const glacierDark = themeColors("penguin", "blue", true, {});
+  assert.deepEqual(
+    [glacierLight.canvas, glacierDark.canvas, glacierLight.well, glacierDark.well, glacierLight.project, glacierDark.project],
+    ["#ffffff", "#171d29", "#f4f6fa", "#121825", "#e5ebf6", "#1c2942"],
+  );
+  assert.equal(glacierLight.accent, "#284bca");
+  assert.equal(glacierDark.accent, "#98b6ff");
+  assert.equal(themeColors("penguin", "orange", false, {}).accent, "#8a4708");
+  assert.equal(themeColors("penguin", "orange", true, {}).accent, "#ee8a4f");
+  assert.equal(themeColors("penguin", DEFAULT_ACCENT, false, {}).accent, glacierLight.accent);
+  assert.equal(themeColors("penguin", DEFAULT_ACCENT, true, {}).accent, glacierDark.accent);
 });

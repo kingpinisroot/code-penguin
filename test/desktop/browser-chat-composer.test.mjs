@@ -256,7 +256,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await waitFor(ready, "reloaded permissions");
     await open("First chat");
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
-    await click(".brand #new");
+    await click(".new-chat-row #new");
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
     await click("#permission-picker summary");
     await click(".permission-configure");
@@ -285,7 +285,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await waitFor(() => evaluate(`!${get("#dialog")}.open && ${preset}.value === "full-access"`), "saved default");
     assert.deepEqual(presetWrites, [{ kind: "permissionPreset", preset: "full-access", confirmFullAccess: true }]);
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Full Access");
-    await click(".brand #new");
+    await click(".new-chat-row #new");
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Full Access");
     assert.equal(await evaluate(`${get(".permission-note")}.textContent`),
       "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.");
@@ -505,7 +505,7 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
   assert.match(await evaluate('tool("shell").innerText'), /npm test && echo <ok>/);
   assert.ok(await evaluate('tool("shell").querySelector(".hljs-built_in") && !tool("shell").querySelector("ok")'));
   await evaluate('emit("approval",{id:"ask",callId:"shell",tool:"bash",args:{command:"npm test"}})');
-  await until('q(".assistant #approval form") && tool("shell").innerText.includes("Waiting for approval")');
+  await until('q("#approval form") && tool("shell").innerText.includes("Waiting for approval")');
   assert.equal(await evaluate('tool("browser").dataset.state'), "running");
   assert.ok(await evaluate('activity.classList.contains("waiting") && heading().startsWith("Waiting for approval")'));
   await evaluate('emit("approval_closed",{id:"ask",allow:true})');
@@ -1409,7 +1409,7 @@ test("chat menu entries are unified between the titlebar and session rows", thre
   });
   await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.textContent.includes("First chat")).click()`);
   await until('q("#breadcrumb").textContent === "First chat" && !q("#chat-actions").hidden');
-  await evaluate('if (!q("#sidebar").classList.contains("open")) q("#menu").click()');
+  await evaluate('if (q(".shell").dataset.sidebar !== "expanded") q("#menu").click()');
   const entries = selector => evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)} + " .action-menu [data-chat-action]")].map(button => ({
     id: button.dataset.chatAction,
     label: button.textContent.trim(),
@@ -1649,6 +1649,8 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('q("#approval form") && q("#messages").textContent.includes("Work on first")');
   assert.ok(await evaluate('q("#guidance").hidden && !q("#messages").innerText.includes("second")'));
   assert.ok(await evaluate('q(".pending-stage .chat-text") && !q(".run-actions")'));
+  // Allow stays locked briefly while a newly shown card settles.
+  await delay(550);
   await evaluate('q("#approval .primary").click()');
   await until('!q("#approval form")');
   await evaluate('switchTo(1)');
@@ -1979,7 +1981,7 @@ test("approval inbox shows countdown, batch, risk and shortcuts with deny instru
       risk: panel.querySelector(".approval-risk").textContent,
       level: panel.querySelector(".approval-risk").dataset.level,
       command: panel.querySelector("pre").textContent,
-      small: [...panel.querySelectorAll(":scope > small.muted")].map(node => node.textContent),
+      small: [...panel.querySelectorAll("small.muted")].map(node => node.textContent),
       instruction: panel.querySelector(".approval-instruction")?.placeholder,
       shortcuts: [...panel.querySelectorAll("[aria-keyshortcuts]")].map(node => [node.textContent, node.getAttribute("aria-keyshortcuts")]),
       links: [...panel.querySelectorAll(".approval-links button")].map(node => node.textContent),
@@ -3120,6 +3122,7 @@ test("secret answers stay masked in place and leave no copy after a decision", t
   assert.equal(await evaluate("submits"), 0, "the eye never submits the form");
 
   // Submit masks at once; the answer goes in the request and nowhere else.
+  await delay(550);
   await evaluate(`q('${form("secret-1")} .primary').click()`);
   await until("requests.length === 1");
   const pending = await evaluate(`(() => {

@@ -19,6 +19,7 @@ import type {
   RunAgentState, RunSummary, RunView, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeModelOption, SessionDetail,
   SessionEvent, ShellMode, SkillDetail, StreamEvent, StreamFn, TimelineMessage, ViewName,
 } from "./renderer-types.js";
+import type { DockClosed, RequestDock } from "./request-dock-state.js";
 import type { EndedRun, RunInfo, RunKind } from "./run-registry.js";
 import type { SubagentState } from "./run-subagents.js";
 
@@ -90,6 +91,8 @@ export interface CockpitView extends RunView {
   activity: ActivityModel;
   turns: ConversationTurns;
   guidance: GuidanceQueue;
+  /** What the chat wants from its user. The renderer creates views without one: read it with `dockOf` (run-cockpit-dock.ts). */
+  dock?: RequestDock;
   options?: RunOptions;
   info?: string;
   error?: string;
@@ -111,6 +114,8 @@ export interface CockpitView extends RunView {
   gap?: boolean;
   runModelLabel?: string | null;
   runReasoning?: string | null;
+  /** The policy the run started with, for resolveSandboxStatus (sandbox-status.ts). */
+  runPolicy?: string | null;
   turn?: number;
   maxTurns?: number;
   autoContinued?: number;
@@ -143,8 +148,11 @@ interface StartedEvent {
   sessionId?: string | null;
   projectId?: string | null;
   kind?: RunKind;
+  /** When the server registered the run. */
+  startedAt?: number;
   model?: RunInfo["model"];
   reasoning?: string | null;
+  policy?: string | null;
   canPause?: boolean;
   command?: { name: string };
   handoff?: { from: RuntimeId; to: RuntimeId } | null;
@@ -228,7 +236,7 @@ export interface RunEventData {
   tool_end: TurnRef & { id: string; tool: string; result: unknown; display?: ToolDisplay };
   tool_error: TurnRef & { id: string; tool: string; error?: string; details?: unknown; display?: ToolDisplay };
   approval: ApprovalRequest & TurnRef;
-  approval_closed: { id: string; allow: boolean | null; reason?: string };
+  approval_closed: DockClosed;
   agent_started: AgentEvent;
   agent_status: TurnRef & { id: string; status?: SubagentState; activity?: string };
   agent_event: TurnRef & { id: string; event: { type: string; data: { name?: string; tool?: string } } };

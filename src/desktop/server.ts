@@ -39,7 +39,7 @@ export { cleanProviderSelections, migrateProviderPreferences, updateModelPrefere
 export { RequestError } from "./request.js";
 export type { DesktopBrowser, DesktopBrowserHost, DesktopNotification, DesktopOptions, DesktopPreferences } from "./server-types.js";
 export { buildSkillCatalog, desktopSkills, migrateSkillPreferences } from "./skill-catalog.js";
-export { normalizePalette } from "./theme.js";
+export { DEFAULT_ACCENT, normalizePalette } from "./theme.js";
 
 /** Static files by request path. A logo is registered here and in build.js; the catalog tests look for its line in this file. */
 const assets = new Map([
