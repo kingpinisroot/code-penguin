@@ -12,9 +12,10 @@ import { isInside as inside } from "../util/pathContainment.js";
 import { isDenied, type DenyRules } from "./deny-rules.js";
 import { hookScriptsFolder, isGitFolder, sandboxGitExecution, type GitExecution } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
+import { GitRedirects, type Repository } from "./git-redirects.js";
 import type { ExposedTrees, MountedPath } from "./exposed-trees.js";
 import type { WalkedFolders } from "./launch-check.js";
-import { BWRAP, holdSandbox, mountsInHostFolders, type HeldSandbox, type LaunchRecord, type ToolChild } from "./launch.js";
+import { BWRAP, holdSandbox, mountsInHostFolders, settle, type HeldSandbox, type LaunchRecord, type ToolChild } from "./launch.js";
 import type { HardlinkGroups } from "./link-masks.js";
 import { linkWarningText } from "./link-warnings.js";
 import { aliasesOfHidden, findLinkedGit, mountLinkedGit, readSmall, type BindRoot, type DenyCheck, type GitFolder, type Identity, type LinkedGit } from "./linked-git.js";
@@ -47,6 +48,7 @@ interface LinuxSandboxOptions {
   network: SandboxNetwork;
   toolEnvironment?: NodeJS.ProcessEnv;
   onWarning?: SandboxRequest["onWarning"];
+  onStart?: SandboxRequest["onStart"];
   signal?: AbortSignal;
   runtimeMounts?: readonly RuntimeMount[];
   runtimeLinks?: readonly RuntimeLink[];
@@ -293,7 +295,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   }
   const masked = outermostMasks(everywhere);
   if (protectedGit.length || writableGit) {
-    await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, writableGit, masked, bindRoot, args, data, handles, options.signal);
+    await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, writableGit, masked, bindRoot, args, data, handles, options.signal, record?.redirects);
   }
   const currentWorkspace = await fs.lstat(fsPath(workspace), { bigint: true });
   if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
@@ -318,7 +320,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     if (!walked) throw new Error("The sandbox's workspace inspection is incomplete.");
     record.mounts = mountsInHostFolders(args, views, walked);
     record.folders = { walked, workspace, rules: options.denyRules, home: homedir(), protectGit: writableGit, maxEntries: MAX_ENTRIES,
-      hidden: [...hostMasks.keys(), ...aroundPlugins, ...covered], own: [workspace, ...(linked ? [linked.common.host] : [])] };
+      hidden: [...hostMasks.keys(), ...aroundPlugins, ...covered, ...(record.redirects?.paths ?? [])], own: [workspace, ...(linked ? [linked.common.host] : [])] };
   }
   return args;
 }
@@ -418,7 +420,9 @@ async function refuseGitLinks(folder: string, label: string) {
  */
 async function protectGitMetadata(workspace: string, checkouts: Set<string>,
   hardlinks: HardlinkGroups, folders: ReadonlyArray<GitFolder>, writable: boolean,
-  masked: ReadonlyMap<string, boolean>, bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
+  masked: ReadonlyMap<string, boolean>, bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal,
+  redirects?: GitRedirects) {
+  const repositories: Repository[] = [];
   const contents: Array<[string, string]> = [];
   const covered: string[] = [];
   /** What must also not be replaced together with a folder around it, and the checkout or Git folder it belongs to. */
@@ -481,6 +485,10 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
         if (names.includes(name)) await protect(path.join(folder, name), false);
       }
     }
+    const repository: Repository = { folder, label: relative, layout: {} };
+    // A linked worktree's folder stays one even if a command has put the parts of a complete repository into it.
+    const linksOnward = names.includes("commondir") && (!common || names.includes("gitdir") && path.basename(path.dirname(folder)) === "worktrees");
+    if (common && !linksOnward) repositories.push(repository);
     // A missing file is mounted empty, so it cannot be created during a command that may write.
     for (const name of common ? ["config", "config.worktree"] : ["config.worktree"]) {
       const file = path.join(folder, name);
@@ -494,6 +502,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
         continue;
       }
       const config = await sanitizedGitConfig(content, signal);
+      if (name === "config") repository.layout = config.layout;
       let entries = config.entries;
       // A hooks folder inside the project (husky) keeps working, read-only. It is relative to the working tree.
       const configured = config.hooksPath && !config.hooksPath.startsWith("~") ? config.hooksPath : undefined;
@@ -517,7 +526,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
       // info/attributes can switch on filters from the host configuration, so the whole folder is read-only.
       await protect(path.join(folder, "info"), true);
     }
-    if (names.includes("commondir")) await protect(path.join(folder, "commondir"), false);
+    if (linksOnward) await protect(path.join(folder, "commondir"), false);
     const backLink = path.join(folder, "gitdir");
     if (names.includes("gitdir") && writable && names.includes("commondir") && !masked.has(visibleOf(backLink))) {
       if (!await inspect(backLink, false)) continue;
@@ -532,6 +541,8 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     } else if (names.includes("gitdir")) await protect(backLink, false);
   }
   if (writable) {
+    const occupied = redirects?.prepare(repositories);
+    occupied?.catch(() => {});
     // What the host's Git uses beyond these config files: a hooks folder from the user's own configuration, one of a
     // repository that contains the project, and included configuration files.
     for (const { top, host } of folders) checkouts.add(top ?? host);
@@ -543,6 +554,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
       const batch = directories.slice(offset, offset + GIT_QUERY_BATCH);
       executions.push(...await Promise.all(batch.map((directory) => sandboxGitExecution(directory, signal))));
     }
+    for (const [file, source] of await occupied ?? []) args.push("--ro-bind", source, visibleOf(file));
     for (const [index, checkout] of directories.entries()) {
       const { hooks } = executions[index]!, link = await readSmall(path.join(checkout, ".git"));
       if (hooks) anchored.push({ place: hookScriptsFolder(hooks.path, hooks.top), within: checkout });
@@ -697,9 +709,10 @@ export async function spawnIsolated(
       throw new Error("Invalid sandbox runtime PATH directory.");
     }
   }
+  const redirects = new GitRedirects();
   return measureSandboxSetup(async () => {
     for (let launch = 1; ; launch++) {
-      const record: LaunchRecord = { mounts: [] };
+      const record: LaunchRecord = { mounts: [], redirects };
       const held = await prepareSandbox(command, argv, options, variables, stdin, scanner, record);
       // New folders can be looked for while Bubblewrap mounts: what the scan did see is checked at its mounts.
       const arrived = scanner.check({ check: "folders", ...record.folders! }, options.signal);
@@ -707,10 +720,12 @@ export async function spawnIsolated(
       let moved: string | undefined;
       try {
         const root = await held.mounted;
-        moved = await arrived ?? await scanner.check({ check: "mounts", root, folders: record.mounts }, options.signal);
+        moved = await arrived ?? await scanner.check({ check: "mounts", root, folders: record.mounts }, options.signal) ?? redirects.hold();
         options.signal?.throwIfAborted();
         if (moved === undefined) {
           held.release();
+          const settled = settle(held, redirects);
+          options.onStart?.(settled);
           return held.child;
         }
         await held.stop();
@@ -726,6 +741,9 @@ export async function spawnIsolated(
           "Retry when no other program is moving them.");
       }
     }
+  }).catch(async (error: unknown) => {
+    await redirects.release().catch(() => undefined);
+    throw error;
   });
 }
 
@@ -789,7 +807,7 @@ export class LinuxBubblewrapProvider implements SandboxProvider {
     try {
       return await spawnIsolated(request.command, request.args, {
         workspace: policy.workspaceRoot, cwd: request.cwd, mode: policy.mode, network: policy.network,
-        signal: request.signal, toolEnvironment: request.toolEnvironment, onWarning: request.onWarning,
+        signal: request.signal, toolEnvironment: request.toolEnvironment, onWarning: request.onWarning, onStart: request.onStart,
         runtimeMounts: request.runtimeMounts, runtimeLinks: request.runtimeLinks, runtimePathDirs: request.runtimePathDirs,
         readPaths: policy.readPaths, denyPaths: policy.denyPaths, pluginReadRoots: policy.pluginReadRoots,
         denyRules: policy.denyRules,

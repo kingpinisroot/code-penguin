@@ -87,7 +87,8 @@ export class WorkspaceWatcher {
         try {
           const watcher = watch(directory, { persistent: false }, (_type, name) => {
             const file = name?.toString() ?? "";
-            if (!file.endsWith(".lock")) this.queue(undefined, undefined, true);
+            // The sandbox occupies `commondir` during a command (sandbox/git-redirects.ts). Neither is a change of the repository.
+            if (!file.endsWith(".lock") && file !== "commondir") this.queue(undefined, undefined, true);
           });
           watcher.on("error", () => { watcher.close(); this.degrade(); });
           this.gitWatchers.push(watcher);

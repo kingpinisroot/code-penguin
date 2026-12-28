@@ -3,6 +3,7 @@ import path from "path";
 import { homedir } from "node:os";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { SandboxConfig } from "../config/index.js";
 import { dedicatedWorkspace, LinuxBubblewrapProvider, LINUX_ISOLATION } from "./linux.js";
@@ -25,6 +26,9 @@ export const DEFAULT_DENY_PATHS = [
   // The application's own process environment and memory are visible here.
   "/proc",
 ];
+
+/** How long to wait for the last processes of a sandbox after its command. */
+const SETTLE_MS = 2_000;
 
 const SENSITIVE_ENV_KEYS = [
   "PENGUIN_API_KEY",
@@ -295,10 +299,13 @@ export class SandboxManager {
     // A sandbox that had to be prepared again reports the same things once more.
     const warnings = new Set<string>();
     const failureWarnings = new Set<string>();
+    let settled: Promise<readonly string[]> | undefined;
     const child = await this.provider.execute({
       ...request, onWarning: (warning, onlyOnFailure) => { (onlyOnFailure ? failureWarnings : warnings).add(warning); },
+      onStart: (promise) => { settled = promise; },
     }, this.policy);
     return { child, enforcement, completion: processCompletion(child, request.signal),
+      ...(settled ? { settled: () => Promise.race([settled!, delay(SETTLE_MS, [], { ref: false })]) } : {}),
       ...(warnings.size ? { warnings: [...warnings] } : {}), ...(failureWarnings.size ? { failureWarnings: [...failureWarnings] } : {}) };
   }
 
@@ -362,7 +369,7 @@ export class SandboxManager {
   async diagnose() {
     if (this.mode === "off") return { status: "off", mode: this.mode, network: "host", detail: "Host execution explicitly enabled." } as const;
     try {
-      const child = await this.spawn("/usr/bin/true", [], this.workspaceRoot, {}, "ignore");
+      const { child, settled } = await this.execute("/usr/bin/true", [], this.workspaceRoot, {}, "ignore");
       const detail = await new Promise<string>((resolve) => {
         let stderr = "";
         const timer = setTimeout(() => {
@@ -377,6 +384,7 @@ export class SandboxManager {
           resolve(code === 0 ? "" : stderr.trim() || `Bubblewrap probe exited with code ${code}.`);
         });
       });
+      await settled?.();
       if (detail) throw new Error(detail);
       return { status: "available", mode: this.mode, network: this.network, mechanisms: { ...LINUX_ISOLATION, namespaces: [...LINUX_ISOLATION.namespaces, ...(this.network === "blocked" ? ["network"] : [])] } } as const;
     } catch (error) {

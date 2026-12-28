@@ -33,6 +33,27 @@ export interface SanitizedConfig {
   entries: Array<[string, string]>;
   /** `core.hooksPath` as written, when set: the caller protects the folder it names. */
   hooksPath?: string;
+  layout: RepositoryLayout;
+}
+
+/** What a repository's own config file says about the repository as a whole. */
+export interface RepositoryLayout {
+  bare?: boolean;
+  /** `core.worktree` as written, relative to the Git folder. */
+  worktree?: string;
+  /** How references are stored; Git's default is "files". */
+  refStorage?: string;
+  /** Whether each worktree has its own config file. */
+  worktreeConfig?: boolean;
+}
+
+const isTrue = (value: string | undefined) => value !== undefined && /^(?:true|yes|on|0*1)$/i.test(value.trim());
+
+function layoutOf(entries: ReadonlyArray<readonly [string, string]>): RepositoryLayout {
+  const last = (key: string) => entries.findLast(([name]) => name === key)?.[1];
+  const worktree = last("core.worktree"), refStorage = last("extensions.refstorage");
+  return { bare: isTrue(last("core.bare")), worktreeConfig: isTrue(last("extensions.worktreeconfig")),
+    ...(worktree === undefined ? {} : { worktree }), ...(refStorage === undefined ? {} : { refStorage }) };
 }
 
 const withoutCredentials = (value: string) => value.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1");
@@ -110,7 +131,7 @@ function parseSanitized(content: Buffer, signal?: AbortSignal): Promise<Sanitize
           const allowed = keep(key, value);
           if (allowed !== undefined) kept.push([key, allowed]);
         }
-        resolve(Object.freeze({ entries: Object.freeze(kept) as Array<[string, string]>, ...(hooksPath ? { hooksPath } : {}) }));
+        resolve(Object.freeze({ entries: Object.freeze(kept) as Array<[string, string]>, ...(hooksPath ? { hooksPath } : {}), layout: layoutOf(entries) }));
       });
     child.stdin?.on("error", () => undefined);
     child.stdin?.end(content);

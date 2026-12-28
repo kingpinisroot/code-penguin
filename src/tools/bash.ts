@@ -78,12 +78,14 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
     let timer: NodeJS.Timeout | null = null;
     let hardTimer: NodeJS.Timeout | null = null;
 
-    const finish = (code: number | null) => {
+    const finish = async (code: number | null) => {
       if (closed) return;
       closed = true;
       if (timer) clearTimeout(timer);
       if (hardTimer) clearTimeout(hardTimer);
       context?.signal?.removeEventListener("abort", stop);
+      const late = await execution.settled?.();
+      if (late?.length) stderrBuf = Buffer.concat([stderrBuf, Buffer.from(late.join("\n") + "\n")]);
       if (code !== 0 && execution.failureWarnings?.length) {
         stderrBuf = Buffer.concat([Buffer.from(execution.failureWarnings.join("\n") + "\n"), stderrBuf]);
       }
@@ -115,11 +117,11 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
       stderrBuf = Buffer.concat([stderrBuf, Buffer.from(String(err.message ?? err))]);
-      finish(1);
+      void finish(1);
     });
 
     child.on("close", (code: number | null) => {
-      finish(code);
+      void finish(code);
     });
 
     function stop() {
@@ -128,7 +130,7 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
       // A host-mode descendant can retain its parent's pipes. Bound the wait.
       hardTimer = setTimeout(() => {
         try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
-        finish(timedOut ? 124 : 130);
+        void finish(timedOut ? 124 : 130);
       }, 1_100);
       hardTimer.unref?.();
     }

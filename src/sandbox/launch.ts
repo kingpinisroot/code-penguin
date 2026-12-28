@@ -10,10 +10,11 @@ import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type { Duplex, Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import type { GitRedirects } from "./git-redirects.js";
 import type { FolderCheck, MountCheck, WalkedFolders } from "./launch-check.js";
 import { MAX_LAUNCH_OPTIONS } from "./mount-budget.js";
 import type { MountViews } from "./mount-views.js";
-import { nativeFs as fs } from "./native-fs.js";
+import { nativeFs as fs, nativeFsSync } from "./native-fs.js";
 import { fsPath } from "./path-bytes.js";
 
 export const BWRAP = "/usr/bin/bwrap";
@@ -27,6 +28,8 @@ export type ToolChild = ChildProcessByStdio<Writable | null, Readable, Readable>
 
 /** What the setup has to tell the check. Filled while the arguments are built. */
 export interface LaunchRecord {
+  /** Keeps Git's places for this sandbox. Without it nothing in the project is changed. */
+  redirects?: GitRedirects;
   folders?: Omit<FolderCheck, "check">;
   mounts: MountCheck["folders"];
 }
@@ -114,6 +117,19 @@ export interface HeldSandbox {
   release(): void;
   /** End it without running the command. Resolves with Bubblewrap's own error if it had ended already. */
   stop(): Promise<string | undefined>;
+  /** Settles once no process of the sandbox is left. Its first one outlives Bubblewrap for a moment, with what the command started. */
+  ended(): Promise<void>;
+  /** End all of them now, for the end of the application. */
+  kill(): void;
+}
+
+/** When a process started, in the kernel's count; undefined once it has ended. */
+function startOf(pid: number): string | undefined {
+  try {
+    const stat = nativeFsSync.readFileSync(`/proc/${pid}/stat`, "latin1");
+    const [state, ...fields] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return state === "Z" || state === "X" ? undefined : fields[18];
+  } catch { return undefined; }
 }
 
 /** Everything the other side writes until it closes the descriptor. */
@@ -185,10 +201,15 @@ export async function holdSandbox({ command, argv, args, handles, data, variable
   send(mountedFd, "");
 
   const running = () => child.exitCode === null && child.signalCode === null;
+  /** The first process in the sandbox. All others in there end with it. */
+  let first: { pid: number; start: string | undefined } | undefined;
+  const left = () => first?.start !== undefined && startOf(first.pid) === first.start;
   return {
     child,
     mounted: Promise.all([info, ready]).then(async ([text]) => {
-      const root = `/proc/${/"child-pid":\s*(\d+)/.exec(text)?.[1] ?? "none"}/root/newroot`;
+      const pid = /"child-pid":\s*(\d+)/.exec(text)?.[1];
+      if (pid) first = { pid: Number(pid), start: startOf(Number(pid)) };
+      const root = `/proc/${pid ?? "none"}/root/newroot`;
       // Bubblewrap closes this file when it has reached it, but also when it fails before. Then it is about to end.
       await fs.lstat(root + MOUNTED).catch(async (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") await Promise.race([exited, delay(1_000, undefined, { ref: false })]);
@@ -209,5 +230,37 @@ export async function holdSandbox({ command, argv, args, handles, data, variable
       for (const stream of stdio) stream?.destroy();
       return child.exitCode === null ? undefined : errors || `Bubblewrap ended with code ${child.exitCode}.`;
     },
+    ended: async () => {
+      if (running()) await once(child, "exit");
+      for (let wait = 1; left(); wait = Math.min(2 * wait, 50)) await delay(wait);
+    },
+    kill: () => {
+      for (const pid of [-child.pid!, ...(left() ? [first!.pid] : [])]) try { process.kill(pid, "SIGKILL"); } catch { /* it has ended */ }
+      for (let waited = 0; left() && waited < 1_000; waited++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    },
   };
+}
+
+/** Sandboxes whose command may still run. */
+const active = new Set<{ held: HeldSandbox; redirects: GitRedirects }>();
+let watchesExit = false;
+
+/** Put right what the command left in Git's places as soon as it has ended, or before the application does. */
+export async function settle(held: HeldSandbox, redirects: GitRedirects): Promise<readonly string[]> {
+  const entry = { held, redirects };
+  active.add(entry);
+  if (!watchesExit) process.on("exit", () => {
+    for (const { held } of active) held.kill();
+    for (const { redirects } of active) try { redirects.restoreSync(); } catch { /* the next command tries again */ }
+  });
+  watchesExit = true;
+  await held.ended();
+  try {
+    const messages = await redirects.restore();
+    active.delete(entry);
+    return messages;
+  } catch (error) {
+    // It is tried again before the application ends.
+    return [`Cannot check Git's files after the command: ${error instanceof Error ? error.message : String(error)}`];
+  }
 }

@@ -5,7 +5,7 @@ import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import { displayToolPath, readTextEntries, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, isReadOnly, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 import { SandboxManager } from "../sandbox/manager.js";
-import { SandboxFailure } from "../sandbox/contract.js";
+import { SandboxFailure, type SandboxExecution } from "../sandbox/contract.js";
 
 export interface GrepArgs {
   pattern: string;
@@ -71,7 +71,8 @@ function ripgrepSearch(
   const relativeRoot = relativeInside(workspace, rootAbs);
   // Read roots are mounted at their host path, while the project is /workspace.
   const searchRoot = sandboxed && relativeRoot !== undefined ? path.join(resultRoot, relativeRoot) : rootAbs;
-  return new Promise((resolve, reject) => {
+  let settled: SandboxExecution["settled"];
+  return new Promise<{ matches: GrepMatch[]; truncated: boolean } | null>((resolve, reject) => {
     const args = [
       "--json",
       "--no-messages",
@@ -83,6 +84,7 @@ function ripgrepSearch(
     ];
     void sandbox.execute("rg", args, workspace, env, "ignore", signal).then((execution) => {
       const proc = execution.child;
+      settled = execution.settled;
       const enforcement = execution.enforcement;
       const abort = setTimeout(() => proc.kill("SIGKILL"), GREP_TIMEOUT_MS);
       const cancel = () => proc.kill("SIGKILL");
@@ -159,7 +161,7 @@ function ripgrepSearch(
       else if (error instanceof SandboxFailure && (error.kind === "runtime-unavailable" || error.kind === "backend-unavailable")) resolve(null);
       else reject(error);
     });
-  });
+  }).finally(() => settled?.());
 }
 
 async function fallbackSearch(

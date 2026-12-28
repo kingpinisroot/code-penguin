@@ -1,4 +1,5 @@
 // PENGUIN: Hook manager - lifecycle hooks for agent events (M3).
+import type { SandboxExecution } from "../sandbox/contract.js";
 import type { SandboxManager } from "../sandbox/manager.js";
 import type { HookEvent, HookDef } from "./index.js";
 
@@ -223,7 +224,7 @@ export class HookManager {
     const sandbox = this.options.sandbox;
     if (!sandbox) return { allowed: false, error: "Hook execution requires an explicit sandbox context." };
     const hookCwd = sandbox.getMode() === "off" ? workspace : "/workspace";
-    let child;
+    let child: SandboxExecution["child"], ended: SandboxExecution["settled"];
     try {
       // Hook variables reach the process through the tool environment, which
       // also survives the sandbox's cleared environment. this.env stays untouched.
@@ -231,8 +232,8 @@ export class HookManager {
         CLAUDE_PROJECT_DIR: hookCwd,
         ...(hook.env ?? {}),
       };
-      child = (await sandbox.execute("/bin/sh", ["-c", hook.command], workspace,
-        { ...this.env, ...hookEnvironment }, "pipe", signal, hookEnvironment)).child;
+      ({ child, settled: ended } = await sandbox.execute("/bin/sh", ["-c", hook.command], workspace,
+        { ...this.env, ...hookEnvironment }, "pipe", signal, hookEnvironment));
     } catch (error) {
       return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -248,7 +249,8 @@ export class HookManager {
         settled = true;
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
-        resolve(result);
+        if (ended) void ended().then(() => resolve(result));
+        else resolve(result);
       };
 
       const killGroup = (): void => {

@@ -42,6 +42,11 @@ export interface SandboxExecution {
   completion: Promise<ProcessCompletion>;
   warnings?: readonly string[];
   failureWarnings?: readonly string[];
+  /**
+   * After the command: resolves once none of its processes is left and Git's files are as they should be, usually within
+   * a few milliseconds and at the latest after two seconds, with what to tell about that.
+   */
+  settled?: () => Promise<readonly string[]>;
 }
 
 export interface SandboxRequest {
@@ -52,6 +57,8 @@ export interface SandboxRequest {
   stdin: "ignore" | "pipe";
   signal?: AbortSignal;
   onWarning?: (warning: string, onlyOnFailure?: boolean) => void;
+  /** Called when the command starts, with the promise behind `SandboxExecution.settled`. */
+  onStart?: (settled: Promise<readonly string[]>) => void;
   toolEnvironment?: NodeJS.ProcessEnv;
   runtimeMounts?: readonly RuntimeMount[];
   runtimeLinks?: readonly RuntimeLink[];

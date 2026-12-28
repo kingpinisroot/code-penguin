@@ -276,3 +276,27 @@ test("abandoned pending directories of dead acquirers are removed during recover
   assert.equal(await withFileLock(lockPath, async () => "ok", 1_000), "ok");
   assert.deepEqual(await fs.readdir(directory), []);
 });
+
+test("a direct attempt takes the lock only while nobody has it or puts it in order", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-lock-sync-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const lockPath = path.join(directory, "state.lock");
+  const { processIdentity, tryFileLockSync, withFileLock } = await import(fileLockModule);
+  const owner = { pid: process.pid, ...await processIdentity(process.pid) };
+  let ran = 0;
+  const attempt = () => tryFileLockSync(lockPath, owner, () => { ran++; });
+  assert.equal(attempt(), true);
+  await withFileLock(lockPath, async () => assert.equal(attempt(), false));
+  await fs.writeFile(`${lockPath}.reap-other`, "");
+  assert.equal(attempt(), false);
+  await fs.rm(`${lockPath}.reap-other`);
+  // Whoever waits meanwhile gets it afterwards, also when the action fails.
+  let waiting;
+  assert.throws(() => tryFileLockSync(lockPath, owner, () => {
+    waiting = withFileLock(lockPath, async () => { ran++; });
+    throw new Error("failed");
+  }), /failed/);
+  await waiting;
+  assert.equal(ran, 2);
+  assert.deepEqual(await fs.readdir(directory), []);
+});

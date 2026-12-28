@@ -103,6 +103,24 @@ test("watcher reports debounced changes, follows new and removed folders, and ig
   assert.deepEqual(events.events, []);
 });
 
+test("files that Git or the sandbox only hold for a moment are not a change of the repository", { timeout: 30_000 }, async (t) => {
+  const root = await temp(t, "penguin-watch-git-");
+  const gitDirectory = join(root, ".git");
+  await mkdir(gitDirectory);
+  const watcher = new WorkspaceWatcher(root, denyEnv, { debounceMs: 50, maxDelayMs: 300, gitDirectory });
+  t.after(() => watcher.close());
+  await watcher.start();
+  const events = collector(watcher);
+  for (const name of ["index.lock", "commondir"]) {
+    await writeFile(join(gitDirectory, name), ".\n");
+    await rm(join(gitDirectory, name));
+  }
+  await delay(300);
+  assert.deepEqual(events.events, []);
+  await writeFile(join(gitDirectory, "HEAD"), "ref: refs/heads/topic\n");
+  await events.next((event) => event.type === "git_changed");
+});
+
 test("watcher enforces directory and path limits and closes when the workspace is removed", { timeout: 30_000 }, async (t) => {
   const parent = await temp(t, "penguin-watch-limits-");
   const root = join(parent, "workspace");

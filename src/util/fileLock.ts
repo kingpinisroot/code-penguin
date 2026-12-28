@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-interface ProcessOwner {
+export interface ProcessOwner {
   pid: number;
   bootId?: string;
   startTime?: string;
@@ -259,4 +260,26 @@ export async function withFileLock<T>(lockPath: string, action: () => Promise<T>
   const owner = await acquire(lockPath, timeoutMs);
   try { return await action(); }
   finally { await release(lockPath, owner); }
+}
+
+/** Runs `action` at once if the lock is free, and says whether it was. `owner` is this process with its `processIdentity`. */
+export function tryFileLockSync(lockPath: string, owner: ProcessOwner, action: () => void): boolean {
+  const { dir, base } = path.parse(lockPath);
+  const isBlocked = () => fsSync.readdirSync(dir).some((entry) => entry.startsWith(`${base}.reap-`) || entry.startsWith(`${base}.stale-`));
+  const pending = fsSync.mkdtempSync(`${lockPath}.pending-`);
+  try {
+    fsSync.writeFileSync(path.join(pending, "owner.json"), JSON.stringify({ ...owner, token: randomUUID() }), { mode: 0o600 });
+    if (isBlocked()) return false;
+    try { fsSync.renameSync(pending, lockPath); }
+    catch { return false; }
+  } finally {
+    fsSync.rmSync(pending, { recursive: true, force: true });
+  }
+  try {
+    if (isBlocked()) return false;
+    action();
+    return true;
+  } finally {
+    fsSync.rmSync(lockPath, { recursive: true, force: true });
+  }
 }
