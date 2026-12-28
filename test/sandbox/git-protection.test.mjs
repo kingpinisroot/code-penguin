@@ -156,6 +156,26 @@ test("the recovery hint identifies only the affected checkout, including from a 
   }
 });
 
+test("the recovery hint follows a submodule's .git file to its store", async (t) => {
+  const { workspace } = await setup(t);
+  const identity = ["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+  const source = join(workspace, "../library");
+  host(workspace, "init", "-q", source);
+  host(source, ...identity, "commit", "--allow-empty", "-qm", "library");
+  host(workspace, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "module");
+  const store = join(workspace, ".git/modules/module/objects");
+  const hash = host(join(workspace, "module"), "rev-parse", "HEAD");
+  await link(join(store, hash.slice(0, 2), hash.slice(2)), join(workspace, "../shared-object"));
+  await mkdir(join(workspace, "module/src"));
+  for (const mode of ["workspace-write", "read-only"]) {
+    const context = { workspace, sandbox: new SandboxManager(mode, [], workspace) };
+    const result = await bash({ command: "git log -1 --format=%s", cwd: "module/src" }, context);
+    assert.notEqual(result.exitCode, 0);
+    assert.match(result.stderr, /in "\/workspace\/module" may be unavailable/);
+    assert.match(result.stderr, /git clone --no-hardlinks/);
+  }
+});
+
 test("a large local clone runs ordinary commands with a read-only hidden object store; --no-hardlinks restores Git", async (t) => {
   const { workspace: origin } = await setup(t);
   const parent = join(origin, "../projects");

@@ -8,12 +8,12 @@ import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
 import { entryRules, type DenyRules, type EntryRule } from "./deny-rules.js";
 import { isGitFolder } from "./git-execution.js";
-import { entryName, fsPath } from "./path-bytes.js";
+import { entryName, fsPath, pathText } from "./path-bytes.js";
 import { nativeFsSync as fs } from "./native-fs.js";
 
 /** Entries counted against the limit and inspected together before any of them is acted on. */
 const STAT_BATCH = 128;
-/** Above this many external hard links, group masks for dependency folders or individual Git stores. */
+/** Above this many external hard links, group masks: dependency folders together, Git stores within one shared budget. */
 const MANY_LINK_MASKS = 1_000;
 /** Linux O_PATH: refers to a file without opening its contents. Node does not name it. */
 const O_PATH = 0o10000000;
@@ -184,14 +184,43 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
 // Only for reporting and widening a mask to the entire object store. No name can exempt a hard link.
 const OBJECT_PATH = /(?:^|\/)objects\/(?:[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?|pack\/pack-[a-f0-9]{40}(?:[a-f0-9]{24})?\.(?:pack|idx|rev|bitmap))$/;
 
-/** Locate the nearest checkout for diagnostics, including during read-only scans. */
-function currentGitFolder(workspace: string, cwd: string, listings: ReadonlyMap<string, string[]>): string | undefined {
+/** The nearest checkout and the Git store holding its objects. Only words the recovery hint: no mount depends on it. */
+function currentCheckout(workspace: string, cwd: string, listings: ReadonlyMap<string, string[]>) {
   for (let folder = cwd; ; folder = path.dirname(folder)) {
     const relative = path.relative(workspace, folder);
     const names = listings.get(relative);
-    if (names?.includes(".git")) return path.join(relative, ".git");
-    if (names && isGitFolder(relative, names)) return relative;
+    if (names?.includes(".git")) {
+      const git = path.join(relative, ".git");
+      return { checkout: relative, store: listings.has(git) ? git : linkedStore(workspace, folder, listings) };
+    }
+    if (names && isGitFolder(relative, names)) return { checkout: relative, store: relative };
     if (folder === workspace || folder === "/") return;
+  }
+}
+
+/** Follow a `.git` file (submodule, worktree, separate Git folder) to a store the walk has listed. */
+function linkedStore(workspace: string, checkout: string, listings: ReadonlyMap<string, string[]>): string | undefined {
+  const link = smallText(path.join(checkout, ".git"));
+  if (!link?.startsWith("gitdir: ")) return;
+  const admin = path.resolve(checkout, link.slice("gitdir: ".length));
+  const relative = path.relative(workspace, admin);
+  if (!listings.get(relative)?.includes("commondir")) return relative;
+  const common = smallText(path.join(admin, "commondir"));
+  return common === undefined ? undefined : path.relative(workspace, path.resolve(admin, common));
+}
+
+/** The first line of a small regular file, or undefined. Never follows a link or waits on a pipe. */
+function smallText(target: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(fsPath(target), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!fs.fstatSync(fd).isFile()) return;
+    const buffer = Buffer.alloc(4_096);
+    return pathText(buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0))).split(/\r?\n/)[0];
+  } catch {
+    return;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 
@@ -230,19 +259,24 @@ function maskExternalLinks({ workspace, cwd }: ScanRequest, hardlinks: HardlinkG
   }
   for (const [relative, directory] of masks) events.push({ kind: "mask", relative, directory });
   if (!gitMasks.size) return;
-  const current = currentGitFolder(workspace, cwd, listings);
+  // Bubblewrap refuses more than 9,000 arguments, so all stores share one budget of single masks.
+  // The smallest stores keep their other objects readable; the rest are hidden as a whole.
+  const folded = new Set<string>();
+  let single = 0;
+  for (const [git, files] of [...gitMasks].sort(([, a], [, b]) => a.length - b.length)) {
+    if (single + files.length > MANY_LINK_MASKS) folded.add(git);
+    else single += files.length;
+  }
+  const current = currentCheckout(workspace, cwd, listings);
   // Keep enclosing store masks last, even if a repository is nested inside another object store.
   for (const [git, files] of [...gitMasks].sort(([a], [b]) => b.length - a.length)) {
-    const wholeStore = files.length > MANY_LINK_MASKS;
+    const wholeStore = folded.has(git);
     if (wholeStore) {
       events.push({ kind: "mask", relative: path.join(git, "objects"), directory: true, gitObjects: true });
     } else {
       for (const relative of files) events.push({ kind: "mask", relative, directory: false });
     }
-    if (git === current) {
-      const checkout = path.basename(git) === ".git" ? path.dirname(git) : git;
-      events.push({ kind: "git-history-warning", checkout, wholeStore });
-    }
+    if (git === current?.store) events.push({ kind: "git-history-warning", checkout: current.checkout, wholeStore });
   }
 }
 
