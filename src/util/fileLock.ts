@@ -20,15 +20,16 @@ export class FileLockError extends Error {
   readonly code = "LOCKED";
 }
 
-export async function processIdentity(pid: number): Promise<{ bootId: string; startTime: string } | undefined> {
+export async function processIdentity(pid: number): Promise<{ bootId: string; startTime: string; zombie?: true } | undefined> {
   try {
     const [bootId, stat] = await Promise.all([
       fs.readFile("/proc/sys/kernel/random/boot_id", "utf8"),
       fs.readFile(`/proc/${pid}/stat`, "utf8"),
     ]);
     const close = stat.lastIndexOf(")");
-    const startTime = stat.slice(close + 2).trim().split(/\s+/)[19];
-    return startTime ? { bootId: bootId.trim(), startTime } : undefined;
+    const fields = stat.slice(close + 2).trim().split(/\s+/);
+    const startTime = fields[19];
+    return startTime ? { bootId: bootId.trim(), startTime, ...(fields[0] === "Z" ? { zombie: true } : {}) } : undefined;
   } catch {
     return undefined;
   }
@@ -37,6 +38,8 @@ export async function processIdentity(pid: number): Promise<{ bootId: string; st
 export async function ownerIsAlive(owner: ProcessOwner): Promise<boolean> {
   if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
   const identity = await processIdentity(owner.pid);
+  // A zombie still has its original start time and passes kill(pid, 0) until its parent reaps it.
+  if (identity?.zombie) return false;
   if (identity && owner.bootId && owner.startTime) {
     return identity.bootId === owner.bootId && identity.startTime === owner.startTime;
   }

@@ -11,7 +11,8 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { main } from "../../src/cli.ts";
 import { startDesktop } from "../../src/desktop/server.ts";
-import { processIdentity } from "../../src/util/fileLock.ts";
+import { removeLeftovers } from "../../src/sandbox/stand-ins.ts";
+import { ownerIsAlive, processIdentity } from "../../src/util/fileLock.ts";
 
 const skip = process.platform !== "linux" || !fs.existsSync("/usr/bin/bwrap");
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, LC_ALL: "C" } }).trim();
@@ -126,6 +127,36 @@ test("a number that another process had before this one does not keep its files"
   fs.writeFileSync(record, JSON.stringify([[commondir, { content: ".\n", folders: [], users: [{ pid: process.pid, bootId, startTime: `${Number(startTime) - 1}`, id: "x" }] }]]));
   await starts["the CLI"](t, elsewhere);
   assert.equal(await gone(commondir), true);
+});
+
+test("a killed process releases its stand-ins before its parent reaps it", { skip: process.platform !== "linux" }, async (t) => {
+  const { commondir, record } = setup(t);
+  // Keep the parent's event loop from reaping its child until we close stdin.
+  const parent = spawn(process.execPath, ["-e", `
+    const fs = require("node:fs");
+    const child = require("node:child_process").spawn("/usr/bin/sleep", ["60"]);
+    fs.writeSync(1, String(child.pid));
+    fs.readSync(0, Buffer.alloc(1));
+    child.kill("SIGKILL");
+  `], { stdio: ["pipe", "pipe", "inherit"] });
+  const exited = once(parent, "exit");
+  t.after(async () => { parent.stdin.end(); await exited; });
+  const pid = Number((await once(parent.stdout, "data"))[0]);
+  const owner = { pid, ...await processIdentity(pid), id: "x" };
+  fs.mkdirSync(path.dirname(record), { mode: 0o700 });
+  fs.writeFileSync(commondir, ".\n");
+  fs.writeFileSync(record, JSON.stringify([[commondir, { content: ".\n", folders: [], users: [owner] }]]));
+  await removeLeftovers();
+  assert.equal(present(commondir), true);
+
+  process.kill(pid, "SIGKILL");
+  const state = () => fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(" ")[2];
+  for (let attempt = 0; attempt < 100 && state() !== "Z"; attempt++) await delay(10);
+  assert.equal(state(), "Z");
+  await removeLeftovers();
+  assert.equal(present(commondir), false);
+  assert.equal(present(record), false);
+  assert.equal(await ownerIsAlive({ pid }), false, "owner without boot ID or start time");
 });
 
 test("starting leaves no trace where there is nothing to put away", { skip }, async (t) => {
