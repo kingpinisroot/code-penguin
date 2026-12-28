@@ -11,6 +11,8 @@ import { treeRules } from "./deny-rules.js";
 import type { FolderRecord } from "./launch-check.js";
 import { maskExposedLinks, type HardlinkGroups, type ProjectLinks } from "./link-masks.js";
 import type { MountBudget } from "./mount-budget.js";
+import { nativeFsSync as fs } from "./native-fs.js";
+import { fsPath } from "./path-bytes.js";
 import { identity, type ProtectedFiles } from "./protected-files.js";
 import { walkTree } from "./tree-walk.js";
 import type { ScanEvent, ScanRequest } from "./workspace-scan.js";
@@ -40,6 +42,7 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
   const rulesFor = treeRules(rules, home);
   const sizes = new Map<string, number>();
   const covered = new Set(trees.covered);
+  for (const host of covered) protectedFiles.addFolder(host);
   const mounted = new Map([{ host: workspace, dev: request.dev, ino: request.ino }, ...trees.readOnly, ...trees.nested,
     ...(trees.git ? [trees.git.common, trees.git.admin] : [])].map((place) => [place.host, place]));
   // Walked on their own, whatever encloses them.
@@ -89,8 +92,11 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
         }
         return false;
       },
-      // Nothing in there can be inspected, and little of it could be read.
-      unreadable: (relative) => { hide(at(relative), true); },
+      // Nothing in there can be inspected, and little of it could be read. Any file might have a further name in it.
+      unreadable: (relative) => {
+        protectedFiles.addFolder(at(relative));
+        hide(at(relative), true);
+      },
     });
   }
 
@@ -105,6 +111,24 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
     events.push({ kind: "hide", host, directory });
     budget.spendMask(directory, budget.exposedViews);
     return false;
+  }
+
+  /** A file the owner named stays visible unless another of its names is protected, or might be. */
+  function checkFile({ host, ...place }: MountedPath) {
+    const key = identity(place);
+    const info = fs.lstatSync(fsPath(host), { bigint: true, throwIfNoEntry: false });
+    if (!info || identity(info) !== key) throw new Error(`An approved file was replaced during sandbox setup: ${host}. Retry when it is stable.`);
+    if (!protectedFiles.isNamed(key)) {
+      const known = new Set([host]);
+      for (const tree of [...writable, ...readOnly]) for (const file of tree.hardlinks.get(key)?.paths ?? []) known.add(path.resolve(tree.host, file));
+      if (BigInt(known.size) === info.nlink || !protectedFiles.hasName(key)) return;
+      if (protectedFiles.unsearched !== undefined) {
+        throw new Error(`An approved file may be another name of a protected file: ${host}. It has names that were not found, and the folder ` +
+          `${protectedFiles.unsearched} could not be looked through for them. Make that folder readable for your account, leave it out of the ` +
+          "approved folders, or replace the file with a copy.");
+      }
+    }
+    throw new Error(`An approved file is another name of a protected file: ${host}`);
   }
 
   const readOnly: Walked[] = trees.readOnly.map((place) => {
@@ -133,10 +157,8 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
   const found = new Map<string, number>();
   for (const { hardlinks } of [...writable, ...readOnly]) for (const [key, { paths }] of hardlinks) found.set(key, (found.get(key) ?? 0) + paths.length);
   for (const { hardlinks } of writable) walked?.addLinked(hardlinks, hidden);
-  for (const { host, ...place } of trees.files) {
-    if (protectedFiles.isNamed(identity(place))) throw new Error(`An approved file is another name of a protected file: ${host}`);
-  }
   const granted = new Set(trees.files.map(({ host }) => host));
+  for (const place of trees.files) checkFile(place);
   const files = new Map<string, string[]>();
   for (const tree of [...readOnly, ...(git ? [git] : [])]) {
     const aliases: string[] = [];
