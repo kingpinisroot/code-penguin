@@ -29,8 +29,8 @@ export class ProtectedFiles {
   private readonly folders: string[] = [];
   /** Identities of files with several names in protected folders, once one was asked for. */
   private inFolders?: Set<string>;
-  /** A protected folder in view could not be looked through: any file might have a name in it. */
-  private incomplete = false;
+  /** A protected folder in view that could not be looked through: any file might have a name in it. */
+  unsearched?: string;
 
   constructor(private readonly rules: DenyRules, { files, folders }: ProtectedPaths = { files: new BigUint64Array(), folders: [] }) {
     for (let index = 0; index < files.length; index += 2) this.addFile({ dev: files[index]!, ino: files[index + 1]! });
@@ -57,27 +57,28 @@ export class ProtectedFiles {
     if (this.files.has(key)) return true;
     if (!this.inFolders) {
       this.inFolders = new Set();
-      this.incomplete = !this.collect(this.folders, MAX_VISIBLE);
+      this.unsearched = this.collect(this.folders, MAX_VISIBLE);
       this.collect(this.rules.paths.filter((host) => !isInside("/proc", host) && !this.folders.some((folder) => isInside(folder, host))), MAX_ELSEWHERE);
     }
-    return this.incomplete || this.inFolders.has(key);
+    return this.unsearched !== undefined || this.inFolders.has(key);
   }
 
-  /** Breadth first, so that a limit leaves out the deepest files. False when something was left out. */
-  private collect(roots: readonly string[], limit: number): boolean {
+  /** Breadth first, so that a limit leaves out the deepest files. Returns the first folder of which something was left out. */
+  private collect(roots: readonly string[], limit: number): string | undefined {
     const queue = [...roots];
-    let complete = true;
+    const rootOf = (host: string) => roots.find((root) => isInside(root, host)) ?? host;
+    let unsearched: string | undefined;
     for (const [index, host] of queue.entries()) {
-      if (index >= limit) return false;
+      if (index >= limit) return unsearched ?? rootOf(host);
       try {
         const info = fs.lstatSync(fsPath(host), { bigint: true, throwIfNoEntry: false });
         if (info?.isDirectory()) {
           if (!inPluginRoot(this.rules, host)) for (const name of listNamesSync(host)) queue.push(path.join(host, name));
         } else if (info?.isFile() && info.nlink > 1n) this.inFolders!.add(identity(info));
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") complete = false;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") unsearched ??= rootOf(host);
       }
     }
-    return complete;
+    return unsearched;
   }
 }

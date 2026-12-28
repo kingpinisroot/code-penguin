@@ -157,7 +157,7 @@ test("runtime packages hide aliases at every destination and are refused with pr
   const sandbox = sandboxFor(workspace, { runtimes: [tool] });
   assert.deepEqual(await readable(sandbox, workspace, files), files.slice(0, 5));
   const failed = await bash({ command: "exit 3" }, { workspace, sandbox });
-  assert.match(failed.stderr, /2 files below ".*" are hidden because they have hard links elsewhere/);
+  assert.match(failed.stderr, /2 files below ".*" are hidden because they are other names \(hard links\) of protected files/);
   write(temp, { "store/dep/.env": HIDDEN });
   await assert.rejects(bash({ command: "true" }, { workspace, sandbox }), /runtime path is protected/);
   // The owner names this file itself, so its further names do not matter unless one of them is protected.

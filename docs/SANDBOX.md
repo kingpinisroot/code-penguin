@@ -35,13 +35,16 @@ Bash starts in `/workspace` or a validated subdirectory of it. Paths passed to b
 
 The shell sees a shared live workspace. The launcher checks the current type of each entry and tolerates ordinary files disappearing between enumeration and inspection. It opens directories without following symlinks and rejects a replaced workspace root. Existing masked paths are determined at launch, and a mask stays on its file when a folder around it is moved during the command. Host processes that create credentials, mounts or aliases during setup or execution can change what is visible. Use a dedicated checkout with trusted concurrent writers. Install dependencies inside the approved tree with a distribution runtime. Global stores, cache directories, and hard links to files outside the workspace stay outside the supported dependency layout. The kernel and system runtime are shared with the host. Disk, CPU, memory and process quotas are outside this isolation model. Data already in allowed files can be read using an approved tool. Explicit attached sources are available to the application's read-only source tools and are not mounted into Bash. Hooks use the selected shell policy and run as lifecycle extensions once configured or granted.
 
-Workspaces with many external hard links may take longer to launch. Code
-Penguin uses an empty read-only mount for subtrees that contain only those
-protected links when the number of per-file mounts would be large. Package
-managers with external stores can use copy-based imports to keep dependency
-files available inside the workspace. This applies to the project only; read roots
-and runtime packages may consist of links to a store. The launcher still checks the workspace
-inspection budget and fails closed if the kernel refuses a mount.
+Workspaces with many external hard links may take longer to launch. Code Penguin
+uses an empty read-only mount for subtrees that contain only those protected
+links when the number of per-file mounts would be large. Package managers with
+external stores can use copy-based imports to keep dependency files available
+inside the workspace. This applies to the project only; read roots and runtime
+packages may consist of links to a store. When a command fails or an MCP server
+does not start while files are hidden for their links, the message says how
+many, names an example or the folder, and says what helps. The launcher still
+checks the workspace inspection budget and fails closed if the kernel refuses a
+mount.
 
 Folders can also be moved while the sandbox is prepared, and files can get
 further names, for example by a second command in the same project. Before a

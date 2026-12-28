@@ -147,6 +147,5 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
     }
     if (aliases.length) files.set(tree.host, aliases);
   }
-  maskExposedLinks({ files, sizes, ...(trees.git ? { objects: path.join(trees.git.common.host, "objects") } : {}),
-    anchors: [...mounted.keys(), ...granted] }, project, budget, events);
+  maskExposedLinks({ files, repository: git?.host, sizes, anchors: [...mounted.keys(), ...granted] }, project, protectedFiles, budget, events);
 }

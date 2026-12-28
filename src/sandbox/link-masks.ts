@@ -6,9 +6,11 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
 import { isGitFolder } from "./git-execution.js";
+import { linkInstaller, type LinkInstaller } from "./link-warnings.js";
 import type { MountBudget } from "./mount-budget.js";
 import { nativeFsSync as fs } from "./native-fs.js";
 import { fsPath, pathText } from "./path-bytes.js";
+import type { ProtectedFiles } from "./protected-files.js";
 import type { ScanEvent } from "./workspace-scan.js";
 
 /** Files with several hard links, by inode: how many links exist, and which of them lie in the walked tree. */
@@ -71,11 +73,17 @@ function smallText(target: string): string | undefined {
  * Mask the project's files with a hard link outside the project (or in a place the walk masks). Above the budget masks
  * are grouped: dependency folders together, and Git stores as a whole.
  */
-export function maskProjectLinks({ workspace, cwd, hardlinks, listings }: ProjectLinks, budget: MountBudget, events: ScanEvent[]) {
+export function maskProjectLinks({ workspace, cwd, hardlinks, listings }: ProjectLinks, protectedFiles: ProtectedFiles, budget: MountBudget,
+  events: ScanEvent[]) {
   const masks = new Map<string, boolean>();
-  for (const { links, paths } of hardlinks.values()) {
+  /** Other names of files with a protected name: it is no surprise that these are hidden. */
+  const aliases = new Set<string>();
+  for (const [key, { links, paths }] of hardlinks) {
     if (links === paths.length) continue;
-    for (const relative of paths) masks.set(relative, false);
+    for (const relative of paths) {
+      masks.set(relative, false);
+      if (protectedFiles.isNamed(key)) aliases.add(relative);
+    }
   }
   // Mixed fanouts (a local clone with new objects) cannot be folded by the all-children rule below.
   // Only the shared objects of this store count toward masking the entire directory.
@@ -94,6 +102,15 @@ export function maskProjectLinks({ workspace, cwd, hardlinks, listings }: Projec
     files.push(relative);
     masks.delete(relative);
   }
+  const unexplained = new Map<LinkInstaller | undefined, { files: number; example: string }>();
+  for (const relative of masks.keys()) {
+    if (aliases.has(relative)) continue;
+    const installer = linkInstaller(relative);
+    const group = unexplained.get(installer);
+    if (group) group.files++;
+    else unexplained.set(installer, { files: 1, example: relative });
+  }
+  for (const [installer, group] of unexplained) events.push({ kind: "project-links-warning", ...group, installer });
   if (masks.size > budget.singles(budget.projectViews, gitMasks.size)) {
     // Per-file mounts are costly in dependency stores full of external hard links.
     for (const [folder, names] of listings) {
@@ -136,10 +153,10 @@ export function maskProjectLinks({ workspace, cwd, hardlinks, listings }: Projec
 export interface ExposedLinks {
   /** Files to hide because of a hard link, by the tree they were found in. */
   files: ReadonlyMap<string, string[]>;
+  /** The Git folder of the repository a linked worktree belongs to: one of these trees. */
+  repository?: string;
   /** How many entries each walked folder has. */
   sizes: ReadonlyMap<string, number>;
-  /** The object folder of the repository a linked worktree belongs to; undefined for any other project. */
-  objects?: string;
   /** Mounted places that must not disappear below a folder's mask. */
   anchors: readonly string[];
 }
@@ -148,15 +165,22 @@ export interface ExposedLinks {
  * Mask files outside the project. Few are hidden one by one. Many are hidden with the folder they lie in: the linked
  * repository's object store as a whole, elsewhere first folders without any other entry, then those with the most links.
  */
-export function maskExposedLinks({ files, sizes, objects, anchors }: ExposedLinks, project: ProjectLinks, budget: MountBudget, events: ScanEvent[]) {
+export function maskExposedLinks({ files, repository, sizes, anchors }: ExposedLinks, project: ProjectLinks, protectedFiles: ProtectedFiles,
+  budget: MountBudget, events: ScanEvent[]) {
+  const objects = repository === undefined ? undefined : path.join(repository, "objects");
   const limit = budget.masks(budget.exposedViews);
   const masks = new Map<string, boolean>();
-  const trees: string[] = [];
+  const approved = { files: 0, folders: [] as string[] };
   for (const [tree, found] of files) {
     const shared = objects ? found.filter((host) => isInside(objects, host)) : [];
     const others = shared.length ? found.filter((host) => !isInside(objects!, host)) : found;
     for (const host of others) masks.set(host, false);
-    if (others.length) trees.push(tree);
+    if (tree === repository) {
+      if (others.length) events.push({ kind: "repository-links-warning", files: others.length, folder: tree });
+    } else {
+      approved.files += others.length;
+      approved.folders.push(tree);
+    }
     if (!shared.length) continue;
     const wholeStore = shared.length > limit;
     if (wholeStore) masks.set(objects!, true);
@@ -165,7 +189,7 @@ export function maskExposedLinks({ files, sizes, objects, anchors }: ExposedLink
     const current = currentCheckout(project.workspace, project.cwd, project.listings);
     if (current?.checkout === "") events.push({ kind: "git-history-warning", checkout: "", wholeStore });
   }
-  if (trees.length) events.push({ kind: "hidden-links-warning", trees, files: [...masks.keys()].filter((host) => !objects || !isInside(objects, host)).length });
+  if (approved.files) events.push({ kind: "approved-links-warning", ...approved, unsearched: protectedFiles.unsearched });
   const kept = new Set<string>();
   for (const anchor of anchors) for (let host = anchor; !kept.has(host); host = path.dirname(host)) kept.add(host);
   for (const complete of [true, false]) {

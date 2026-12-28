@@ -141,7 +141,7 @@ test("the worker is reused, but every scan sees the current files", { skip }, as
   const { scanner, started } = scannerWith();
   const masks = async () => {
     const found = [];
-    await scanner.scan(requestFor(workspace), undefined, (event) => { found.push(event.relative); });
+    await scanner.scan(requestFor(workspace), undefined, (event) => { if (event.kind === "mask") found.push(event.relative); });
     return found;
   };
   assert.deepEqual(await masks(), ["a/.env"]);

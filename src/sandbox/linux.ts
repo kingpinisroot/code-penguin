@@ -16,6 +16,7 @@ import type { ExposedTrees, MountedPath } from "./exposed-trees.js";
 import type { WalkedFolders } from "./launch-check.js";
 import { BWRAP, holdSandbox, mountsInHostFolders, type HeldSandbox, type LaunchRecord, type ToolChild } from "./launch.js";
 import type { HardlinkGroups } from "./link-masks.js";
+import { linkWarningText } from "./link-warnings.js";
 import { aliasesOfHidden, findLinkedGit, mountLinkedGit, readSmall, type BindRoot, type DenyCheck, type GitFolder, type Identity, type LinkedGit } from "./linked-git.js";
 import { MAX_LAUNCH_OPTIONS, type MountPlan } from "./mount-budget.js";
 import { isPrivateRuntime, MountViews, outermostMasks } from "./mount-views.js";
@@ -234,11 +235,6 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
       return;
     }
     if (event.kind === "hide") return hide(event.host, event.directory);
-    if (event.kind === "hidden-links-warning") {
-      options.onWarning?.(`Sandbox: ${event.files} files below ${event.trees.map((tree) => JSON.stringify(tree)).join(", ")} are hidden because they have hard links elsewhere. ` +
-        "Package managers such as pnpm, Bun and uv can install files this way. Install them as copies, or add the folder with the other links to sandbox.readPaths.", true);
-      return;
-    }
     if (event.kind === "mask") {
       const host = path.join(workspace, event.relative);
       if (inside(host, cwd)) {
@@ -248,11 +244,9 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
       hostMasks.set(host, event.directory);
       return;
     }
-    if (event.kind === "git-history-warning") {
-      const checkout = JSON.stringify(path.join(VISIBLE_WORKSPACE, event.checkout));
-      // Individually masked objects can be unreachable, leaving history and new writes unaffected.
-      options.onWarning?.(`Sandbox: Git history in ${checkout} may be unavailable because hard-linked Git objects are hidden. ` +
-        "Run git clone --no-hardlinks <source> <new-directory> outside the sandbox and open the new clone.", !event.wholeStore);
+    if (event.kind !== "git-folder" && event.kind !== "git-file") {
+      // Nothing hidden need matter to a command that succeeds, except that new Git objects cannot be written.
+      options.onWarning?.(linkWarningText(event), !(event.kind === "git-history-warning" && event.wholeStore));
       return;
     }
     const { relative, dev, ino } = event;

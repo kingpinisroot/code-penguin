@@ -285,16 +285,21 @@ export class SandboxManager {
     const runtime = this.mode === "off" ? undefined : await resolveRuntimeVisibility(
       this.policy.runtimeExecutables, this.policy, env, cwd,
     );
-    const warnings: string[] = [];
-    const failureWarnings: string[] = [];
-    const request: SandboxRequest = {
+    return this.launch({
       command, args: [...args], cwd, env: this.sanitizeEnv(env), stdin, signal, toolEnvironment,
-      onWarning: (warning, onlyOnFailure) => (onlyOnFailure ? failureWarnings : warnings).push(warning),
       runtimeMounts: runtime?.mounts, runtimeLinks: runtime?.links, runtimePathDirs: runtime?.pathDirs,
-    };
-    const child = await this.provider.execute(request, this.policy);
-    return { child, enforcement, completion: processCompletion(child, signal),
-      ...(warnings.length ? { warnings } : {}), ...(failureWarnings.length ? { failureWarnings } : {}) };
+    }, enforcement);
+  }
+
+  private async launch(request: SandboxRequest, enforcement: EnforcementReport): Promise<SandboxExecution> {
+    // A sandbox that had to be prepared again reports the same things once more.
+    const warnings = new Set<string>();
+    const failureWarnings = new Set<string>();
+    const child = await this.provider.execute({
+      ...request, onWarning: (warning, onlyOnFailure) => { (onlyOnFailure ? failureWarnings : warnings).add(warning); },
+    }, this.policy);
+    return { child, enforcement, completion: processCompletion(child, request.signal),
+      ...(warnings.size ? { warnings: [...warnings] } : {}), ...(failureWarnings.size ? { failureWarnings: [...failureWarnings] } : {}) };
   }
 
   async executeMcp(command: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv,
@@ -311,12 +316,11 @@ export class SandboxManager {
       const relative = path.isAbsolute(value) ? relativeInside(this.workspaceRoot, value) : undefined;
       return relative === undefined ? value : path.join("/workspace", relative);
     };
-    const child = await this.provider.execute({
+    return this.launch({
       command: projectPath(runtime.command ?? command), args: args.map(projectPath), cwd: workingDirectory,
       env: this.sanitizeEnv(env), stdin: "pipe", signal, toolEnvironment,
       runtimeMounts: runtime.mounts, runtimeLinks: runtime.links, runtimePathDirs: runtime.pathDirs,
-    }, this.policy);
-    return { child, enforcement, completion: processCompletion(child, signal) };
+    }, enforcement);
   }
 
   async spawn(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, stdin: "ignore" | "pipe", signal?: AbortSignal,

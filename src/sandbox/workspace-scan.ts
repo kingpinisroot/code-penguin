@@ -10,6 +10,7 @@ import { scanExposedTrees, type ExposedTrees } from "./exposed-trees.js";
 import { isGitFolder } from "./git-execution.js";
 import { FolderRecord, type WalkedFolders } from "./launch-check.js";
 import { maskProjectLinks, type HardlinkGroups } from "./link-masks.js";
+import type { LinkWarning } from "./link-warnings.js";
 import { MountBudget, type MountPlan } from "./mount-budget.js";
 import { nativeFsSync as fs } from "./native-fs.js";
 import { fsPath } from "./path-bytes.js";
@@ -48,9 +49,7 @@ export type ScanEvent =
   | { kind: "mask"; relative: string; directory: boolean; gitObjects?: boolean }
   /** Something outside the project to hide, by its absolute host path. */
   | { kind: "hide"; host: string; directory: boolean }
-  | { kind: "git-history-warning"; checkout: string; wholeStore: boolean }
-  /** Files below these folders next to the project were hidden only because of a hard link. */
-  | { kind: "hidden-links-warning"; trees: string[]; files: number }
+  | LinkWarning
   | { kind: "git-folder"; relative: string; names: string[]; dev: bigint; ino: bigint }
   /** A `.git` file that names the real Git folder. */
   | { kind: "git-file"; relative: string; dev: bigint; ino: bigint }
@@ -140,7 +139,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
       close: ({ relative, names }) => { listings.set(relative, names); } });
     const project = { workspace, cwd, hardlinks, listings };
     budget.spendGitFolders(gitFolders.size + (request.exposed?.git ? 2 : 0));
-    maskProjectLinks(project, budget, events);
+    maskProjectLinks(project, protectedFiles, budget, events);
     if (request.exposed) scanExposedTrees(request, request.exposed, project, protectedFiles, budget, events, walked);
     if (walked) events.push({ kind: "walked", folders: walked.result(protectedFiles) });
     return { events, hardlinks };
