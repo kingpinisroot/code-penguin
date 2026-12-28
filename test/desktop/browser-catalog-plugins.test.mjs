@@ -1483,7 +1483,7 @@ test("Catalog tabs, search, installed state, theme install, model setup and MCP 
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-catalog-host=model] .catalog-item")].map(node => node.dataset.catalogEntry)'),
     ["model.claude-sonnet-5-6", "model.claude-haiku-5-5", "model.deepseek-chat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=models] > [data-subsection]")].map(node => node.dataset.subsection)'),
-    ["default", "usage", "providers", "quick-setup", "fallbacks", "runtimes", "models-danger"]);
+    ["default", "usage", "providers", "quick-setup", "fallbacks", "utility", "runtimes", "models-danger"]);
 
   assert.equal(await evaluate(`q('[data-catalog-entry="model.deepseek-chat"] .catalog-monogram use').getAttribute("href")`), "#i-brand-deepseek");
   await evaluate('q("#settings-usage").click()');
