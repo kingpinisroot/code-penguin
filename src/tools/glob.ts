@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { compileGlob } from "../util/glob.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { displayToolPath, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { displayToolPath, readTextEntries, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 
 export interface GlobArgs {
   pattern: string;
@@ -63,7 +63,7 @@ function fallbackGlob(
     if (out.length >= cap) return;
     let dirents;
     try {
-      dirents = await fsp.readdir(abs, { withFileTypes: true });
+      dirents = await readTextEntries(abs);
     } catch {
       return;
     }
@@ -96,6 +96,8 @@ async function nodeGlob(
   if (typeof g !== "function") return null;
   try {
     const out: string[] = [];
+    /** Node reads every name that is not valid UTF-8 like this. Only a file that really has the name counts, and once. */
+    const replaced = new Set<string>();
     const excludeFn = (fileName: string): boolean => {
       if (hasIgnoredSegment(fileName)) return true;
       if (!isPathDenied) return false;
@@ -110,6 +112,10 @@ async function nodeGlob(
       const rel = match.split(path.sep).join("/");
       if (hasIgnoredSegment(rel)) continue;
       if (isPathDenied?.(path.resolve(rootAbs, rel))) continue;
+      if (rel.includes("\ufffd")) {
+        if (replaced.has(rel) || !await fsp.lstat(path.resolve(rootAbs, rel)).catch(() => undefined)) continue;
+        replaced.add(rel);
+      }
       out.push(rel);
       if (out.length >= cap) break;
     }

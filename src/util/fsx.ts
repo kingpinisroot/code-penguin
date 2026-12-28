@@ -1,7 +1,8 @@
 // PENGUIN: small filesystem helpers built on node:fs/promises.
-import { access, mkdir, open, readlink, realpath, stat } from "node:fs/promises";
+import { access, mkdir, open, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { constants } from "node:fs";
+import { readLink } from "../sandbox/path-bytes.js";
 
 export async function fileExists(p: string): Promise<boolean> {
   try {
@@ -90,10 +91,10 @@ export async function readTextFile(p: string, options: BoundedReadOptions = {}):
   return (await readBoundedFile(p, options)).data.toString("utf8");
 }
 
-/** Real path of an open descriptor where the platform exposes one (Linux /proc). */
+/** Real path of an open descriptor where the platform exposes one (Linux /proc), encoded as in `pathText`. */
 export async function descriptorPath(fd: number): Promise<string | undefined> {
   if (process.platform !== "linux") return undefined;
-  const target = await readlink(`/proc/self/fd/${fd}`);
+  const target = await readLink(`/proc/self/fd/${fd}`);
   // Unlinked files and anonymous descriptors are not paths.
   if (!target.startsWith("/") || target.endsWith(" (deleted)")) {
     throw new UnsafeFileError("Cannot verify the opened file.", "denied");

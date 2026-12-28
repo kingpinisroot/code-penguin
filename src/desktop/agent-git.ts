@@ -17,6 +17,7 @@ import path from "node:path";
 import type { HostToolContext } from "../core/tool-runner.js";
 import { hookScriptsFolder, readGitExecution, realOf } from "../sandbox/git-execution.js";
 import type { SandboxManager } from "../sandbox/manager.js";
+import { fsPath } from "../sandbox/path-bytes.js";
 import { bash } from "../tools/bash.js";
 import { isInside } from "../util/pathContainment.js";
 import type { AgentGit } from "./agent-tools.js";
@@ -42,11 +43,14 @@ function activeHooks(repo: GitRepository, commonDir: string, events: readonly st
   if (!hooks) return undefined;
   const scripts = hookScriptsFolder(hooks.path, repo.toplevel);
   const names = events.filter((name) => {
-    try { accessSync(path.join(hooks.path, name), constants.X_OK); } catch { return false; }
+    try { accessSync(fsPath(path.join(hooks.path, name)), constants.X_OK); } catch { return false; }
     // Husky installs a wrapper for every event; only those with a script do something.
-    return scripts === hooks.path || existsSync(path.join(scripts, name));
+    return scripts === hooks.path || existsSync(fsPath(path.join(scripts, name)));
   });
   if (!names.length) return undefined;
+  if (!hooks.path.isWellFormed()) {
+    throw new WorkbenchError(409, "git_failed", "This project's Git hooks are in a folder whose name is not valid UTF-8. Rename it, or use Git in a terminal.");
+  }
   const ownScope = hooks.scope === undefined || hooks.scope === "local" || hooks.scope === "worktree";
   const inProject = [hooks.path, realOf(hooks.path)].some((folder) =>
     [repo.toplevel, repo.root, repo.gitDir, commonDir].some((place) => isInside(place, folder)));

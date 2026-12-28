@@ -3,6 +3,8 @@ import fs from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import type { AgentSource } from "../sources.js";
+import { realPath } from "../sandbox/path-bytes.js";
+import { readTextEntries } from "./fsutil.js";
 import { readBoundedFile } from "../util/fsx.js";
 import { isInside } from "../util/pathContainment.js";
 
@@ -50,13 +52,14 @@ function sourceById(sourceId: string, sources: AgentSource[] | undefined): Agent
 
 async function sourcePath(source: AgentSource, input = "."): Promise<string> {
   if (typeof input !== "string" || path.isAbsolute(input)) throw new Error("Source paths must be relative.");
+  if (!input.isWellFormed()) throw new Error("Source paths must be valid UTF-8.");
   const root = path.resolve(source.path);
   if (source.kind === "file" && input !== "." && input !== "") throw new Error("A file source has no child paths.");
   const rootStat = await fs.lstat(root);
   if (rootStat.isSymbolicLink() || (source.kind === "file" ? !rootStat.isFile() : !rootStat.isDirectory())) {
     throw new Error(`Source is no longer available: ${source.name}`);
   }
-  if (await fs.realpath(root) !== root) throw new Error("Symlink paths are not available in sources.");
+  if (await realPath(root) !== root) throw new Error("Symlink paths are not available in sources.");
   const relative = source.kind === "file" && (input === "." || input === "")
     ? ""
     : input;
@@ -81,7 +84,7 @@ export async function sourceList(args: SourceListArgs, sources: AgentSource[] = 
   const cap = Math.max(1, Math.min(500, Math.floor(args.maxEntries ?? 200)));
   const entries: string[] = [];
   const walk = async (directory: string, prefix: string): Promise<boolean> => {
-    const items = await fs.readdir(directory, { withFileTypes: true });
+    const items = await readTextEntries(directory);
     items.sort((a, b) => a.name.localeCompare(b.name));
     for (const item of items) {
       if (entries.length >= cap) return true;

@@ -8,9 +8,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
 import { nativeFs, nativeFsSync } from "./native-fs.js";
-import { fsPath, pathText } from "./path-bytes.js";
+import { fsPath, pathText, realPathSync } from "./path-bytes.js";
 
-const { lstatSync, realpathSync } = nativeFsSync;
+const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = nativeFsSync.constants;
 
 export interface GitHooksFolder {
   /** Absolute path of the folder Git takes hooks from. It may not exist. */
@@ -65,13 +65,27 @@ const TOP = ["rev-parse", "--show-toplevel"];
 const CONFIG = ["config", "--null", "--show-scope", "--show-origin", "--list"];
 const GIT_OPTIONS = { encoding: "buffer", timeout: 3000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, windowsHide: true } as const;
 
-/** Ask the host's Git. Undefined when it is missing; an unanswered question must not pass for "no hooks". */
-function askGit(directory: string, args: string[]): Buffer | undefined {
-  const result = spawnSync("git", args, { ...GIT_OPTIONS, cwd: directory, env: gitEnvironment(), stdio: ["ignore", "pipe", "ignore"] });
-  const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === "ENOENT") return undefined;
-  if (result.error || result.signal) throw new Error("Git did not say which hooks this project uses.");
-  return result.status === 0 ? result.stdout : Buffer.alloc(0);
+const BYTE_PATH_ERROR = "Cannot inspect Git protections in a non-UTF-8 directory.";
+
+/**
+ * Ask the host's Git. Undefined when it is missing; an unanswered question must not pass for "no hooks".
+ * Node converts a spawn cwd to UTF-8 even for a Buffer, so the child enters any other directory through procfs.
+ */
+function askGit(directory: string, args: string[]): string | undefined {
+  const target = fsPath(directory);
+  const fd = typeof target === "string" ? undefined : nativeFsSync.openSync(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  try {
+    const cwd = fd === undefined ? directory : `/proc/${process.pid}/fd/${fd}`;
+    const result = spawnSync("git", args, { ...GIT_OPTIONS, cwd, env: gitEnvironment(), stdio: ["ignore", "pipe", "ignore"] });
+    const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+    // ENOENT could mean that the child could not enter the procfs directory.
+    if (code === "ENOENT" && fd !== undefined) throw new Error(BYTE_PATH_ERROR);
+    if (code === "ENOENT") return undefined;
+    if (result.error || result.signal) throw new Error("Git did not say which hooks this project uses.");
+    return result.status === 0 ? pathText(result.stdout) : "";
+  } finally {
+    if (fd !== undefined) nativeFsSync.closeSync(fd);
+  }
 }
 
 const expandHome = (value: string) => value === "~" || value.startsWith("~/") ? path.join(homedir(), value.slice(1)) : value;
@@ -96,17 +110,13 @@ export function hookScriptsFolder(hooks: string, top: string): string {
 /** The same without the cache, for a caller that is about to run Git with the answer. */
 export function readGitExecution(directory: string): GitExecution {
   const output = askGit(directory, HOOKS);
-  if (!output) return { includes: [] };
-  return parseGitExecution(directory, output.toString(), askGit(directory, TOP)?.toString(), askGit(directory, CONFIG)?.toString());
+  if (output === undefined) return { includes: [] };
+  return parseGitExecution(directory, output, askGit(directory, TOP), askGit(directory, CONFIG));
 }
 
-/**
- * A mount plan needs fresh Git paths, including those from user configuration and includes. Node converts a
- * spawn cwd to UTF-8 even for a Buffer. Let the child enter the pinned directory via procfs in that case.
- */
+/** A mount plan needs fresh Git paths, including those from user configuration and includes. */
 export async function sandboxGitExecution(directory: string, signal?: AbortSignal): Promise<GitExecution> {
   const target = fsPath(directory);
-  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = nativeFsSync.constants;
   const handle = typeof target === "string" ? undefined : await nativeFs.open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   try {
     const cwd = handle ? `/proc/${process.pid}/fd/${handle.fd}` : directory;
@@ -117,8 +127,7 @@ export async function sandboxGitExecution(directory: string, signal?: AbortSigna
         if (signal?.aborted) return reject(signal.reason);
         if (!error) return resolve(pathText(stdout));
         if (error.code === "ENOENT") {
-          // ENOENT could mean that the child could not enter the procfs directory.
-          if (handle) return reject(new Error("Cannot inspect Git protections in a non-UTF-8 directory."));
+          if (handle) return reject(new Error(BYTE_PATH_ERROR));
           return resolve(undefined);
         }
         // Git exits nonzero outside a checkout, or for --show-toplevel in a bare repo.
@@ -188,7 +197,8 @@ const GIT_DATA_FOLDERS: ReadonlySet<string> = new Set(["objects", "refs", "logs"
 /**
  * Places inside `workspace` that Git takes hooks or configuration from, besides its own metadata folders: for a runtime
  * whose sandbox protects .git itself but does not read `core.hooksPath` or includes. A turn keeps the answer it started with
- * for much longer than the cache does.
+ * for much longer than the cache does. The runtime takes text, so a name that is not valid UTF-8 is protected with the
+ * folder around it.
  */
 export function gitExecutionPaths(workspace: string): readonly string[] {
   const root = realOf(workspace);
@@ -205,7 +215,7 @@ function readGitExecutionPaths(root: string): string[] {
     const folder = pending.pop()!;
     let entries;
     try {
-      entries = nativeFsSync.readdirSync(folder, { withFileTypes: true });
+      entries = nativeFsSync.readdirSync(fsPath(folder), { withFileTypes: true, encoding: "buffer" });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (folder !== root && (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM")) continue;
@@ -213,15 +223,15 @@ function readGitExecutionPaths(root: string): string[] {
     }
     entriesScanned += entries.length;
     if (entriesScanned > MAX_EXECUTION_SCAN_ENTRIES) throw new Error("Workspace exceeds the sandbox inspection limit.");
-    const names = entries.map(({ name }) => name);
+    const names = entries.map(({ name }) => pathText(name));
     if (names.includes(".git")) repositories.add(folder);
     const relative = path.relative(root, folder);
     const gitFolder = isGitFolder(relative, names);
     if (gitFolder) repositories.add(path.basename(folder) === ".git" ? path.dirname(folder) : folder);
     // Only below .git: elsewhere an agent could complete such a layout around a folder of real repositories to hide them.
     const holdsGitData = gitFolder && relative.split(path.sep).includes(".git");
-    for (const entry of entries) {
-      if (entry.isDirectory() && !(holdsGitData && GIT_DATA_FOLDERS.has(entry.name))) pending.push(path.join(folder, entry.name));
+    for (const [index, name] of names.entries()) {
+      if (entries[index]!.isDirectory() && !(holdsGitData && GIT_DATA_FOLDERS.has(name))) pending.push(path.join(folder, name));
     }
   }
   if (repositories.size > 257) throw new Error("Too many Git checkouts to protect.");
@@ -232,12 +242,21 @@ function readGitExecutionPaths(root: string): string[] {
     const hookTarget = scripts ? (isInside(scripts, root) ? root : scripts) : undefined;
     return [...(hookTarget ? [hookTarget] : []), ...includes.filter(exists).map(realOf)];
   });
-  return [...new Set(paths)].filter((file) => isInside(root, file) &&
-    path.relative(root, file).split(path.sep)[0] !== ".git");
+  return [...new Set(paths.filter((file) => isInside(root, file) && path.relative(root, file).split(path.sep)[0] !== ".git")
+    .map((file) => textFolder(root, file)))];
+}
+
+/** `file`, or the closest folder around it whose path is text. */
+function textFolder(root: string, file: string): string {
+  let folder = file;
+  while (!folder.isWellFormed()) folder = path.dirname(folder);
+  if (folder === file || folder !== root && isInside(root, folder)) return folder;
+  throw new Error("Git takes hooks or configuration for this project from a path that is not valid UTF-8, and this runtime " +
+    `can only protect it by making the whole project read-only: ${JSON.stringify(file)}. Rename it and try again.`);
 }
 
 const exists = (target: string) => {
-  try { lstatSync(target); return true; } catch { return false; }
+  try { nativeFsSync.lstatSync(fsPath(target)); return true; } catch { return false; }
 };
 
 /**
@@ -256,7 +275,7 @@ function isRepositoryFolder(folder: string, adding: string | undefined): boolean
 
 /** The real path, or the path itself when it does not exist. */
 export const realOf = (target: string) => {
-  try { return realpathSync.native(target); } catch { return target; }
+  try { return realPathSync(target); } catch { return target; }
 };
 
 /**

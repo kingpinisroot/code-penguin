@@ -1,10 +1,9 @@
 import { readBoundedFile } from "../util/fsx.js";
 import { relativeInside } from "../util/pathContainment.js";
 import path from "node:path";
-import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { displayToolPath, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, isReadOnly, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { displayToolPath, readTextEntries, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, isReadOnly, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 import { SandboxManager } from "../sandbox/manager.js";
 import { SandboxFailure } from "../sandbox/contract.js";
 
@@ -192,7 +191,7 @@ async function fallbackSearch(
     if (matches.length >= cap) return;
     let dirents;
     try {
-      dirents = await fsp.readdir(abs, { withFileTypes: true });
+      dirents = await readTextEntries(abs);
     } catch (error) {
       // The search target itself can be a file.
       if (abs === rootAbs && (error as NodeJS.ErrnoException).code === "ENOTDIR") await searchFile(abs);
