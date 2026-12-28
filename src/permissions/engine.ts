@@ -292,6 +292,17 @@ export class PermissionEngine {
     return undefined;
   }
 
+  /**
+   * Whether some call of this tool could need approval. False only when an unconditional allow or deny certainly answers every
+   * call. A pattern can fail while it matches, and a rule without a known decision answers nothing: both can end in a question.
+   */
+  mayAsk(tool: string, allowByDefault = false): boolean {
+    if (tool === "bash") return true;
+    const rule = this.rules.find((item) => item.tool === "*" || item.tool === tool);
+    const answer = rule ? !rule.pattern && rule.decision : allowByDefault && this.fallback === "ask" ? "allow" : this.fallback;
+    return answer !== "allow" && answer !== "deny";
+  }
+
   checkTool(tool: string, context?: unknown, allowByDefault = false): PermissionDecision {
     const fallback = allowByDefault && this.fallback === "ask" ? "allow" : this.fallback;
     if (tool !== "bash") return this.ruleDecision(tool, context) ?? fallback;

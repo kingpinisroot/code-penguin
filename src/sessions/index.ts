@@ -133,6 +133,8 @@ export interface SessionEvent {
   tool_call_id?: string;
   name?: string;
   timestamp: string;
+  /** On `tool` events of calls that ran beside others: when the call ended. Its result may have waited for an earlier call's. */
+  completedAt?: string;
   [key: string]: unknown;
 }
 

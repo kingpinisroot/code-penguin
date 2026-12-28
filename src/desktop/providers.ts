@@ -1,4 +1,5 @@
 import { defaultModelFor, MAX_OUTPUT_TOKENS_LIMIT, type EnvLike } from "../llm/provider.js";
+import { takesConcurrentRequests } from "../llm/endpoint.js";
 import { ConfigError, PROVIDER_ALIASES, createConfiguredProvider, endpointAdapter, endpointProvider, legacyProviderBaseUrl, normalizeProviderEndpoint } from "../llm/registry.js";
 import { desktopModelName, modelPreference as catalogPreference, type ModelCatalog } from "../llm/model-names.js";
 import { MODEL_CAPABILITIES, type ModelCapabilities, type ModelReasoningOptions } from "../llm/models.js";
@@ -604,6 +605,7 @@ export function desktopTarget(profile: ProviderProfile, model = profile.models[0
   const adapter = profileAdapter(profile);
   return {
     id: adapter, name: profile.label, profileId: profile.id, model,
+    concurrentRequests: takesConcurrentRequests(profile.legacyProvider ?? adapter, profile.baseUrl),
     async resolve() {
       const baseUrl = normalizeProviderEndpoint(profile.baseUrl);
       let apiKey: string | undefined;

@@ -529,3 +529,14 @@ test("a thinking switch beside graded effort sends thinking.type only for off", 
   await provider.chat({ messages, reasoning: "default" });
   assert.deepEqual(observed.at(-1).thinking, { type: "disabled" });
 });
+
+test("a saved provider says whether its endpoint takes several requests at once, before its key is read", () => {
+  const locked = () => assert.fail("must not read the key");
+  const target = (fields) => desktopTarget({ id: "p", label: "P", models: ["m"], hasKey: true, ...fields }, "m", locked).concurrentRequests;
+  assert.equal(target({ baseUrl: "https://gateway.example.com/v1" }), true);
+  assert.equal(target({ baseUrl: "https://api.anthropic.com/v1/messages" }), true);
+  assert.equal(target({ baseUrl: "http://127.0.0.1:1234/v1" }), false);
+  assert.equal(target({ baseUrl: "https://192.168.1.20/v1" }), false);
+  assert.equal(target({ baseUrl: "https://ollama.example.com/v1", adapter: "ollama" }), false);
+  assert.equal(target({ baseUrl: "" }), false);
+});

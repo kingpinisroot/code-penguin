@@ -398,3 +398,32 @@ test("ambiguous or malformed wrapper invocations are never classified as safe", 
   const words = Array.from({ length: 200 }, (_, index) => `--opt${index}`).join(" ");
   assert.equal(engine.classifyBashCommand(`nice --mystery ${words} rm -rf /`), "deny");
 });
+
+test("mayAsk is true whenever checkTool could ask for some arguments", () => {
+  const engine = (rules, fallback) => new PermissionEngine(rules, fallback);
+  const readRule = (decision, pattern) => ({ tool: "readFile", decision, ...(pattern ? { pattern } : {}) });
+  assert.equal(engine([]).mayAsk("readFile", true), false);
+  assert.equal(engine([]).mayAsk("readFile"), true);
+  assert.equal(engine([], "deny").mayAsk("readFile"), false);
+  assert.equal(engine([], "allow").mayAsk("readFile"), false);
+  assert.equal(engine([], "allow").mayAsk("bash", true), true, "a shell command can always need approval");
+  assert.equal(engine([readRule("ask", "secret")]).mayAsk("readFile", true), true);
+  assert.equal(engine([readRule("ask", "secret")]).mayAsk("grep", true), false);
+  assert.equal(engine([readRule("allow", "public"), { tool: "*", decision: "ask" }]).mayAsk("readFile", true), true);
+  assert.equal(engine([readRule("deny"), readRule("ask")]).mayAsk("readFile", true), false, "the first rule answers every call");
+  // A pattern can fail while it matches, which asks. A rule without a known decision is no answer.
+  assert.equal(engine([readRule("deny", "secret")]).mayAsk("readFile", true), true);
+  assert.equal(engine([readRule(undefined), readRule("ask", "secret")]).mayAsk("readFile", true), true);
+  assert.equal(engine([readRule("maybe")]).mayAsk("readFile", true), true);
+
+  // Against checkTool itself, over every list of up to two rules. It may be too careful, never too bold.
+  const rules = ["readFile", "grep", "*"].flatMap((tool) => ["allow", "deny", "ask", undefined, "maybe"].flatMap((decision) =>
+    [undefined, "a", "("].map((pattern) => ({ tool, decision, ...(pattern ? { pattern } : {}) }))));
+  for (const list of [[], ...rules.map((rule) => [rule]), ...rules.flatMap((first) => rules.map((second) => [first, second]))]) {
+    for (const fallback of ["allow", "deny", "ask"]) for (const allowByDefault of [true, false]) {
+      const checked = engine(list, fallback);
+      const asks = ["a.txt", "b.txt"].some((path) => !["allow", "deny"].includes(checked.checkTool("readFile", { path }, allowByDefault)));
+      if (asks) assert.equal(checked.mayAsk("readFile", allowByDefault), true, JSON.stringify({ list, fallback, allowByDefault }));
+    }
+  }
+});

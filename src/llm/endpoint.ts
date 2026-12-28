@@ -6,6 +6,7 @@
 // endpoint cannot bounce a key to another origin.
 import { ConfigError } from "./provider.js";
 import { isLoopbackHostname } from "../util/loopback.js";
+import { isPrivateHostname } from "../util/privateHost.js";
 
 export { isLoopbackHostname };
 
@@ -16,6 +17,19 @@ export function vendorKeyName(baseUrl: string): typeof VENDOR_KEYS[number][1] | 
   let host: string;
   try { host = new URL(baseUrl).hostname.replace(/\.$/, ""); } catch { return undefined; }
   return VENDOR_KEYS.find(([domain]) => host === domain)?.[1];
+}
+
+/**
+ * Whether an endpoint can be assumed to answer several requests at once, as cloud APIs do. A model server on this computer or in
+ * a private network (Tailscale names included) often has a single slot and keeps further requests without response headers until
+ * they time out. Ollama, also known by its default port 11434, is the user's own server wherever it runs.
+ */
+export function takesConcurrentRequests(provider: string, baseUrl: string | undefined): boolean {
+  if (provider === "ollama" || !baseUrl) return false;
+  let url: URL;
+  try { url = new URL(baseUrl); } catch { return false; }
+  if (url.port === "11434") return false;
+  return !isPrivateHostname(url.hostname) && !/\.ts\.net\.?$/i.test(url.hostname);
 }
 
 /** Throws a ConfigError unless `value` is an acceptable provider endpoint. */

@@ -48,6 +48,8 @@ function agentSources(project: SourceReference[], attachments: SourceReference[]
 function trackPhase(slot: RunSlot, type: string, data: unknown): void {
   const item = data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
   const name = typeof item.name === "string" ? item.name.slice(0, 120) : null;
+  // Read-only `task` helpers can work side by side: when one is done, the run still waits for the others.
+  if ((type === "tool_end" || type === "tool_error") && item.tool === "task" && slot.subagents.list().length) return;
   const next: [RunPhase, string | null] | undefined =
     type === "message_start" || type === "message_delta" || type === "delta" ? ["responding", null]
       : type === "message_reasoning" ? ["thinking", null]

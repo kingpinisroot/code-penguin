@@ -319,12 +319,14 @@ async function runAgent(ctx: Ctx, options: RunOptions, cleanup: Array<() => unkn
       };
       const onMessage = async (message: ChatMessage,
         response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string };
-          background?: import("../core/guidance.js").BackgroundMarker; interrupted?: true }) => {
+          background?: import("../core/guidance.js").BackgroundMarker; interrupted?: true; completedAt?: string }) => {
         if (!sessionCtx.session) return;
         const event = sessionEventFor(message);
         if (message.role === "tool" && response?.changes) {
           event.changes = await boundedChanges(sessionCtx.session.filePath, event, response.changes);
         }
+        // `timestamp` is when the event is saved, and events stay in that order.
+        if (message.role === "tool" && response?.completedAt) event.completedAt = response.completedAt;
         if (message.role === "assistant") {
           if (responseModel) event.responseModel = responseModel;
           if (response?.reasoning) event.reasoning = response.reasoning;

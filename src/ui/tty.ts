@@ -9,6 +9,8 @@ let spinIndex = 0;
 export class TTYUI implements Ui {
   private lastEvent?: string;
   private lastSpinTime = 0;
+  /** Helper calls seen so far, by helper name. */
+  private helpers = new Map<string, string[]>();
   constructor(
     private out: NodeJS.WritableStream = stdout,
     private err: NodeJS.WritableStream = stderr,
@@ -16,7 +18,8 @@ export class TTYUI implements Ui {
 
   async onEvent(ev: UiEvent): Promise<void> {
     const now = Date.now();
-    const ts = new Date(now).toISOString();
+    // Lines of helpers that work side by side are interleaved, so each names its helper.
+    const ts = new Date(now).toISOString() + (ev.agent ? ` [${this.helperLabel(ev.agent)}]` : "");
     // Status and tool output belong on stderr. stdout is reserved for the one
     // final answer so `penguin run ... | jq` and normal shell pipelines remain
     // usable even when a TTY is present. Event text comes from the model,
@@ -97,6 +100,14 @@ export class TTYUI implements Ui {
         out(`${ts} ${JSON.stringify(ev)}\n`);
     }
     this.lastEvent = ev.type;
+  }
+
+  /** The helper's name, with a number from the second call of that name on. */
+  private helperLabel({ id, name }: NonNullable<UiEvent["agent"]>): string {
+    const calls = this.helpers.get(name) ?? [];
+    if (!calls.includes(id)) this.helpers.set(name, calls.concat(id));
+    const number = calls.concat(id).indexOf(id) + 1;
+    return name.replace(/\s+/g, " ") + (number > 1 ? ` ${number}` : "");
   }
 
   async renderDiff(before: string, after: string, path?: string): Promise<string> {

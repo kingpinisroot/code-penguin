@@ -172,6 +172,11 @@ export class HookManager {
     return this.hooks.has(event);
   }
 
+  /** Whether any hook is configured, for whichever event. */
+  hasAny(): boolean {
+    return this.hooks.size > 0;
+  }
+
   async run(event: HookEvent, data: unknown, signal?: AbortSignal): Promise<HookResult> {
     if (signal?.aborted) return { ...ABORTED_HOOK };
     const eventHooks = this.hooks.get(event) ?? [];

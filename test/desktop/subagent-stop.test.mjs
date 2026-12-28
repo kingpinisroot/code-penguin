@@ -80,7 +80,18 @@ async function provider(t) {
   return { script, requests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` };
 }
 
-async function desktop(t) {
+/**
+ * A public name for the fake provider. Only such a server gets the requests of several helpers at once. The name exists in this
+ * process alone: nothing is looked up or sent anywhere else.
+ */
+function publicName(t, baseUrl) {
+  const name = "https://models.example/v1";
+  const send = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url, init) => send(typeof url === "string" ? url.replace(name, baseUrl) : url, init));
+  return name;
+}
+
+async function desktop(t, { remote = false, permissions } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-subagent-stop-")));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   const home = join(root, "home");
@@ -91,7 +102,7 @@ async function desktop(t) {
   process.env.PENGUIN_HOME = home;
   t.after(() => { if (previous === undefined) delete process.env.PENGUIN_HOME; else process.env.PENGUIN_HOME = previous; });
   const fake = await provider(t);
-  await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, model: { provider: "openai-compatible", name: "fixture", baseUrl: fake.baseUrl } }));
+  await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, permissions, model: { provider: "openai-compatible", name: "fixture", baseUrl: remote ? publicName(t, fake.baseUrl) : fake.baseUrl } }));
   const { url, server } = await startDesktop({ cwd: project });
   t.after(() => { server.closeAllConnections(); server.close(); });
   const { origin, hash } = new URL(url);
@@ -189,4 +200,84 @@ test("a helper that waits for an approval can be stopped, which denies the reque
   assert.deepEqual(run.events.filter(({ type, data }) => /^agent_(status|finished)$/.test(type) && data.status).map(({ data }) => data.status),
     ["waiting_approval", "stopping", "stopped"]);
   assert.equal(run.events.at(-1).data.stopped, false);
+});
+
+test("read-only helpers work side by side: all are listed, one can be stopped alone, and the run waits for the last", { timeout: 60_000 }, async (t) => {
+  const app = await desktop(t, { remote: true });
+  const ids = ["helper-1", "helper-2"];
+  app.script.push({ toolCalls: ids.map((id) => [id, "task", { agent: "explore", prompt: `Look around for ${id}` }]) }, { hold: true }, { hold: true },
+    { content: "Carried on alone." });
+  const run = await app.run({ prompt: "Delegate this" });
+  for (const id of ids) await run.until(({ type, data }) => type === "agent_status" && data.id === id && data.activity === "waiting for the model");
+  const id = (await run.until(({ type }) => type === "started")).data.id;
+  const live = async () => {
+    const { body: { runs: [summary] } } = await app.call("/api/runs");
+    return [summary.phase, summary.subagents.map((agent) => agent.id)];
+  };
+  assert.deepEqual(await live(), ["delegating", ids]);
+
+  await app.call("/api/subagent/stop", "POST", { id, subagentId: "helper-1" });
+  await run.until(({ type, data }) => type === "tool_end" && data.id === "helper-1");
+  assert.deepEqual(await live(), ["delegating", ["helper-2"]]);
+  assert.equal(app.requests.length, 3, "the lead waits for both results");
+  // The first result is safe while the second helper still works.
+  await run.until(({ type, data }) => type === "message" && data.toolCallId === "helper-1");
+  const sessionId = run.events.find(({ type }) => type === "session").data;
+  const { body: early } = await app.call(`/api/sessions/${sessionId}`);
+  assert.deepEqual(early.activity.subagents.map((agent) => agent.id), ["helper-1"]);
+  await app.call("/api/subagent/stop", "POST", { id, subagentId: "helper-2" });
+  await run.done;
+
+  assert.deepEqual(app.requests[3].messages.filter(({ role }) => role === "tool").map((message) => message.tool_call_id), ids);
+  const lifecycle = run.events.filter(({ type }) => /^agent_(started|finished)$/.test(type)).map(({ type, data }) => [type, data.id]);
+  assert.deepEqual(lifecycle, [["agent_started", "helper-1"], ["agent_started", "helper-2"], ["agent_finished", "helper-1"], ["agent_finished", "helper-2"]]);
+  for (const helper of ids) {
+    const { body: { subagent } } = await app.call(`/api/sessions/${sessionId}/subagents/${helper}`);
+    assert.deepEqual([subagent.status, subagent.task], ["stopped", `Look around for ${helper}`]);
+  }
+  const { body: session } = await app.call(`/api/sessions/${sessionId}`);
+  assert.deepEqual(session.activity.subagents.map((agent) => [agent.id, agent.status]), ids.map((helper) => [helper, "stopped"]));
+});
+
+test("with a model on this computer the next read-only helper starts after the one before it", { timeout: 60_000 }, async (t) => {
+  const app = await desktop(t);
+  app.script.push({ toolCalls: ["helper-1", "helper-2"].map((id) => [id, "task", { agent: "explore", prompt: "Look around" }]) });
+  const run = await app.run({ prompt: "Delegate this" });
+  await run.done;
+  const lifecycle = run.events.filter(({ type }) => /^agent_(started|finished)$/.test(type)).map(({ type, data }) => [type, data.id]);
+  assert.deepEqual(lifecycle, [["agent_started", "helper-1"], ["agent_finished", "helper-1"], ["agent_started", "helper-2"], ["agent_finished", "helper-2"]]);
+});
+
+test("the second helper's result waits for the first, and keeps the time it ended", { timeout: 60_000 }, async (t) => {
+  const app = await desktop(t, { remote: true });
+  const ids = ["helper-1", "helper-2"];
+  app.script.push({ toolCalls: ids.map((id) => [id, "task", { agent: "explore", prompt: `Look around for ${id}` }]) }, { hold: true }, { hold: true });
+  const run = await app.run({ prompt: "Delegate this" });
+  for (const id of ids) await run.until(({ type, data }) => type === "agent_status" && data.id === id && data.activity === "waiting for the model");
+  const id = (await run.until(({ type }) => type === "started")).data.id;
+  await app.call("/api/subagent/stop", "POST", { id, subagentId: "helper-2" });
+  const { data: live } = await run.until(({ type, data }) => type === "agent_finished" && data.id === "helper-2");
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await app.call("/api/subagent/stop", "POST", { id, subagentId: "helper-1" });
+  await run.done;
+  const { body: session } = await app.call(`/api/sessions/${run.events.find(({ type }) => type === "session").data}`);
+  assert.deepEqual(session.activity.subagents.map((agent) => agent.id), ids);
+  const difference = Date.parse(session.activity.subagents[1].finishedAt) - Date.parse(live.finishedAt);
+  assert.ok(Math.abs(difference) < 200, `${difference} ms`);
+});
+
+test("steering at the question of one helper skips the next one, also with a rule that has no decision", { timeout: 60_000 }, async (t) => {
+  const rules = [{ tool: "readFile", action: "allow" }, { tool: "readFile", decision: "ask", pattern: "note" }];
+  const app = await desktop(t, { remote: true, permissions: { rules } });
+  app.script.push({ toolCalls: ["helper-1", "helper-2"].map((id) => [id, "task", { agent: "explore", prompt: "Look around" }]) },
+    { toolCalls: [["inner", "readFile", { path: "note.txt" }]] }, { content: "I may not read it." }, { content: "Finished." });
+  const run = await app.run({ prompt: "Delegate this" });
+  const { data: approval } = await run.until(({ type }) => type === "approval");
+  const { body } = await app.call("/api/approval", "POST", { id: approval.id, allow: false, instruction: "Stop delegating and report." });
+  assert.equal(body.instruction.status, "queued");
+  await run.done;
+  assert.deepEqual(run.events.filter(({ type }) => type === "approval" || type === "agent_started").map(({ type, data }) => [type, data.subagentId ?? data.id]),
+    [["agent_started", "helper-1"], ["approval", "helper-1"]]);
+  const second = app.requests.at(-1).messages.find((message) => message.tool_call_id === "helper-2");
+  assert.equal(JSON.parse(second.content).reason, "steered");
 });

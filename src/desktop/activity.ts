@@ -50,6 +50,8 @@ interface TimelineItem {
   id: string;
   role: string;
   timestamp: string;
+  /** When the call ended, if its result was saved later. */
+  completedAt?: string;
   toolCallId?: string;
   turnId?: string;
   assistantEventIndex?: number;
@@ -86,15 +88,19 @@ export function conversationActivity(timeline: readonly TimelineItem[], events: 
       return;
     }
     if (subagents.length >= ACTIVITY_LIMITS.subagents) { truncated.subagents = true; return; }
-    const finished = Date.parse(item.timestamp);
+    // Damaged data may hold a time no start can be derived from. The next best one is used then.
+    const startOf = (end: string) => {
+      const start = new Date(Date.parse(end) - (agent.durationMs ?? 0));
+      return Number.isNaN(start.getTime()) ? undefined : start.toISOString();
+    };
+    const finishedAt = item.completedAt && startOf(item.completedAt) ? item.completedAt : item.timestamp;
     const delegated = item.assistantEventIndex !== undefined ? events[item.assistantEventIndex]?.timestamp : undefined;
-    const startedAt = agent.durationMs !== undefined && Number.isFinite(finished)
-      ? new Date(finished - agent.durationMs).toISOString() : delegated;
+    const startedAt = agent.durationMs !== undefined ? startOf(finishedAt) ?? delegated : delegated;
     const { id: _id, ...details } = agent;
     seen.set(id, subagents.length);
     subagents.push({ ...details, status: agent.status === "running" ? "stopped" : agent.status, id,
       messageId: item.id, ...(item.turnId ? { turnId: item.turnId } : {}),
-      ...(startedAt ? { startedAt } : {}), finishedAt: item.timestamp, hasTranscript: hasTranscript(id) });
+      ...(startedAt ? { startedAt } : {}), finishedAt, hasTranscript: hasTranscript(id) });
   };
   for (const item of timeline) {
     if (item.role !== "tool") continue;

@@ -133,6 +133,7 @@ export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: 
       toolCalls: event.tool_calls?.map((call, index) => ({ ...call, id: call.id || `history-${eventIndex}-${index}` })),
     } : {}),
     ...(event.type === "tool" ? { toolCallId: event.tool_call_id,
+      ...(typeof event.completedAt === "string" && Number.isFinite(Date.parse(event.completedAt)) ? { completedAt: event.completedAt } : {}),
       ...(isChangeArtifact(event.changes) ? { changes: event.changes } : {}),
       // External-runtime activity rows (Codex), saved since activity contract revision 2.
       ...(Array.isArray(event.activities) ? { activities: storedActivities(event.activities) } : {}) } : {}),

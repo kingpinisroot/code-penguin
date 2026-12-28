@@ -6,6 +6,7 @@ import { runStartOutcome, type RunStartResult, type TuiResponse } from "./protoc
 import { SessionSelection } from "./sessionSelection";
 import { useCommandControls, type ModelSelection } from "./useCommandControls";
 import { editPrompt } from "./editPrompt";
+import { RunActivity } from "./runActivity";
 
 type Project = { id: string; name: string; workspace: string | null };
 type SessionMeta = { id: string; title?: string; model: string; updatedAt: string; messageCount: number };
@@ -40,6 +41,7 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
   const [runError, setRunError] = useState("");
   const [runNotice, setRunNotice] = useState<{ sessionId: string; text: string }>();
   const undoneDraft = useRef("");
+  const [runActivity] = useState(() => new RunActivity());
   const [selection] = useState(() => new SessionSelection());
   const runSessionRef = useRef("");
   const runSelectionRef = useRef(selection.current);
@@ -121,14 +123,8 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
       }
       if (message.event === "ui") {
         const event = message.data as { value?: { type?: string; data?: unknown } };
-        const kind = event.value?.type;
-        if (kind?.startsWith("agent_")) setActivity(kind.replace("agent_", "Subagent: "));
-        if (kind === "agent_finished") setActivity("");
-        if (kind === "tool_start") {
-          const tool = event.value?.data as { name?: string } | undefined;
-          setActivity("Running " + (tool?.name ?? "tool") + "…");
-        }
-        if (kind === "tool_end" || kind === "tool_error") setActivity("");
+        const line = runActivity.update(event.value?.type, event.value?.data);
+        if (line !== undefined) setActivity(line);
       }
       if (message.event === "notice") {
         const event = message.data as { value?: string };
@@ -136,6 +132,8 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
       }
       if (message.event === "runFinished") {
         setRunning(false);
+        runActivity.clear();
+        setActivity("");
         setStreaming("");
         setReasoning("");
         setApproval(undefined);
@@ -160,7 +158,7 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
       setStatus(value.projects.length ? "Ready" : "No projects are configured");
     }).catch((error) => setStatus(messageOf(error)));
     return () => { active = false; unsubscribe(); };
-  }, [bridge, loadSelected, refreshSessions, selectProject, selection]);
+  }, [bridge, loadSelected, refreshSessions, runActivity, selectProject, selection]);
 
   useEffect(() => {
     void refreshSessions(projectId);

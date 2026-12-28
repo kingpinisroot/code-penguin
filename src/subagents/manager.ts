@@ -1,6 +1,7 @@
 // PENGUIN: isolated helper agents running the same verified agent loop.
 // Subagents return structured results and never share mutable chat state.
 import { runAgentLoop, type AgentLoopOptions } from "../core/loop.js";
+import { KNOWN_CLASSES } from "../core/parallel-calls.js";
 import { subagentPolicy, type SubagentDef } from "./index.js";
 import { DEFAULT_PROJECT_CONTEXT } from "../runtime/settings.js";
 import { transcriptEntries, type CollectedMessage, type SubagentTranscriptEntry } from "./transcript.js";
@@ -145,6 +146,9 @@ export class SubagentManager {
     return results;
   }
 }
+
+// It starts helpers with exactly the policy and tools it is given, so read-only ones may overlap.
+KNOWN_CLASSES.add(SubagentManager.prototype);
 
 export const subagentRegistry = new Map<string, SubagentDef>();
 

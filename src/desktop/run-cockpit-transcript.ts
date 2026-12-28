@@ -374,7 +374,8 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
         if (!tool.finished || data.display) deps.finishTool(tool, data.content, data.changes, data.display);
         else deps.workbench.artifact(tool.row, data.changes);
       }
-      status.textContent = "Waiting for the model…";
+      // Calls that ran side by side are saved one by one: the model's turn comes after the last of them.
+      if (info.session === "vendor" || [...toolCalls.values()].every((tool) => tool.finished)) status.textContent = "Waiting for the model…";
     } else {
       const entry = pending.get(data.responseId!) ?? pending.get("delta");
       const turn = entry?.turn ?? turns.resolve(data.turnId);

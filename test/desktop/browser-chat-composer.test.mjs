@@ -2405,6 +2405,18 @@ test("tool cards track lifecycle, elapsed time and separate stdout from stderr",
   const stop = await state("stop");
   assert.equal(stop.state, "stopped");
   assert.equal(stop.text, "Stopped · exit 130");
+  // Calls that ran side by side are saved one by one: the model's turn comes after the last of them.
+  await evaluate(`emit("message", { turnId: "s:0", role: "assistant", responseId: "r2", content: "", toolCalls:
+      ["a", "b"].map(id => ({ id, name: "task", args: { prompt: "Look at " + id } })) });
+    for (const id of ["a", "b"]) emit("tool_start", { turnId: "s:0", id, name: "task", args: { prompt: "Look at " + id } });
+    emit("tool_end", { turnId: "s:0", id: "a", tool: "task", result: { result: "Found a" } });
+    emit("message", { turnId: "s:0", role: "tool", toolCallId: "a", name: "task", content: "Found a" })`);
+  await until('q(\'[data-call-id="a"]\').dataset.lifecycle === "success"');
+  assert.equal(await evaluate('q(\'[data-call-id="b"]\').dataset.lifecycle'), "running");
+  assert.notEqual(await evaluate('q("#run-status").textContent'), "Waiting for the model…");
+  await evaluate(`emit("tool_end", { turnId: "s:0", id: "b", tool: "task", result: { result: "Found b" } });
+    emit("message", { turnId: "s:0", role: "tool", toolCallId: "b", name: "task", content: "Found b" })`);
+  await until('q("#run-status").textContent === "Waiting for the model…"');
   await evaluate("finish()");
 });
 

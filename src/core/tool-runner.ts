@@ -20,8 +20,9 @@ import { captureAfter, captureBefore, CHANGE_TOOLS, type ChangeArtifact, type Ch
 import type { InstructionRule } from "../context/rules.js";
 import type { AgentLoopOptions } from "./loop.js";
 
-const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "conversationSearch", "sourceList", "sourceRead",
-  "loadSkill", "loadRule"]);
+/** Built-in tools that change nothing and run no command of the caller's choice. */
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead",
+  "conversationSearch", "sourceList", "sourceRead", "loadSkill", "loadRule"]);
 export const EDIT_TOOLS = new Set(["writeFile", "editFile", "applyPatch", "memoryWrite", "git_commit", "git_push", "git_pull_request"]);
 /**
  * Host tools that ask the user themselves, through HostToolContext.confirm, with what they will really do (files, branch,
@@ -118,6 +119,8 @@ export interface ToolRunContext {
   changes?: ChangeBudget;
   /** Loaded rules served by loadRule. */
   rules?: InstructionRule[];
+  /** Other calls run beside this one. */
+  overlapping?: boolean;
 }
 
 export async function prepareTools(opts: AgentLoopOptions, sandbox: SandboxManager): Promise<PreparedTool[]> {
@@ -320,7 +323,8 @@ export async function runOneTool(
     // Run tool_end hook
     await ctx.hooks.run("tool_end", { toolName: call.name, args: effective, result, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
     if (signal?.aborted) return toolError(call, "Run stopped");
-    const encoded = typeof result === "string" ? result : JSON.stringify(result);
+    // A host tool may return nothing, which has no JSON. Readers of a saved result look up fields in it.
+    const encoded = typeof result === "string" ? result : JSON.stringify(result) ?? "{}";
     const durationMs = Date.now() - started;
     await emit(ctx.opts.ui, {
       type: "tool_end",
@@ -383,26 +387,27 @@ async function runSubagentTask(
   const handle = ctx.opts.subagentControls?.register(id);
   const signal = handle && ctx.opts.signal ? AbortSignal.any([ctx.opts.signal, handle.signal]) : handle?.signal ?? ctx.opts.signal;
   const stoppedAlone = () => handle?.signal.aborted === true && !ctx.opts.signal?.aborted;
-  const pulse = activityPulse((activity) => {
-    void emit(ctx.opts.ui, { type: "agent_status", data: { id, activity } });
-  });
-  // Exactly one agent_finished follows agent_started, including when the run stops or the helper throws.
+  // Nothing waits for these events, so nothing could handle their failure either.
+  const report = (event: UiEvent) => { emit(ctx.opts.ui, event).catch(() => undefined); };
+  const pulse = activityPulse((activity) => report({ type: "agent_status", data: { id, activity } }));
+  // Exactly one agent_finished follows agent_started, including when the run stops, the helper throws or a renderer fails.
+  // A renderer that fails here costs neither the helper's result nor the reason why it ended.
   let finished = false;
   const finish = async (data: Record<string, unknown>) => {
     if (!ctx.opts.trackAgents || finished) return;
     finished = true;
     const finishedAt = Date.now();
     await emit(ctx.opts.ui, { type: "agent_finished", data: { id, name: def.name, startedAt,
-      finishedAt: new Date(finishedAt).toISOString(), durationMs: finishedAt - started, ...data } });
+      finishedAt: new Date(finishedAt).toISOString(), durationMs: finishedAt - started, ...data } }).catch(() => undefined);
   };
-  if (ctx.opts.trackAgents) {
-    const prompt = redactSecretsInString(args.prompt);
-    const task = prompt.slice(0, SUBAGENT_EVENT_LIMITS.task);
-    await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: task, task,
-      ...(task.length < prompt.length ? { taskTruncated: true } : {}), status: "running", startedAt,
-      ...(handle ? { canStop: true } : {}) } });
-  }
   try {
+    if (ctx.opts.trackAgents) {
+      const prompt = redactSecretsInString(args.prompt);
+      const task = prompt.slice(0, SUBAGENT_EVENT_LIMITS.task);
+      await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: task, task,
+        ...(task.length < prompt.length ? { taskTruncated: true } : {}), status: "running", startedAt,
+        ...(handle ? { canStop: true } : {}) } });
+    }
     const result = await manager.spawn(def, args.prompt, {
       workspace: ctx.workspace,
       provider: ctx.provider,
@@ -424,14 +429,14 @@ async function runSubagentTask(
       hookManager: ctx.hooks,
       memoryManager: ctx.memory,
       approveTool: ctx.opts.approveTool ? (request) => ctx.opts.approveTool!({ ...request, scope: `subagent:${id}` }) : undefined,
-      ui: ctx.opts.trackAgents ? {
-        onEvent: (event) => emit(ctx.opts.ui, { type: "agent_event", data: { id, event: helperEvent(event) } }),
-      } : ctx.opts.ui,
+      ui: { onEvent: (event) => emit(ctx.opts.ui, ctx.opts.trackAgents ? { type: "agent_event", data: { id, event: helperEvent(event) } }
+        : { ...event, agent: event.agent ?? { id, name: def.name } }) },
       onDelta: ctx.opts.trackAgents ? (text) => {
-        void emit(ctx.opts.ui, { type: "agent_delta", data: { id, text } });
+        report({ type: "agent_delta", data: { id, text } });
       } : undefined,
       ...(ctx.opts.trackAgents ? { onReasoningDelta: () => pulse("thinking"), onStatus: (status) => pulse(providerActivity(status)) } : {}),
-      mcpManager: ctx.opts.mcpManager,
+      // Servers are asked for their tools again on every turn. A helper beside others keeps to the built-in tools it was admitted with.
+      mcpManager: ctx.overlapping ? undefined : ctx.opts.mcpManager,
       env: ctx.opts.env,
       signal,
       // A helper marked canDelegate may hand work to these helpers, one level down.

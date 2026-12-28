@@ -154,7 +154,29 @@ A run captures its configuration, enabled capabilities, plugins and permission p
 
 ### Delegates of a run
 
-`agent.maxConcurrentDelegates` (whole number 1 to 4, default 4; `GET` and `PATCH /api/runtime/settings`) limits how many `delegate_task` calls of one run work at once, Penguin and external targets together. Further calls wait first come, first served, at most 16 per run; the next one is an error. A waiting call reports `agent_started` with `status: "queued"`, then `agent_status` with `status: "running"` when it starts. It can be stopped while it waits. Stopping the run, or disconnecting the MCP client that made the call, removes it from the queue. A Penguin lead runs adjacent `delegate_task` calls of one response together up to the same limit; all its other tools run one by one.
+`agent.maxConcurrentDelegates` (whole number 1 to 4, default 4; `GET` and `PATCH /api/runtime/settings`) limits how many `delegate_task` calls of one run work at once, Penguin and external targets together. Further calls wait first come, first served, at most 16 per run; the next one is an error. A waiting call reports `agent_started` with `status: "queued"`, then `agent_status` with `status: "running"` when it starts. It can be stopped while it waits. Stopping the run, or disconnecting the MCP client that made the call, removes it from the queue. A Penguin lead runs adjacent `delegate_task` calls of one response together up to the same limit. The same goes for adjacent `task` calls whose helpers can only read; all its other tools run one by one. `task` helpers do not take a slot of `delegate_task`.
+
+### Read-only helpers side by side
+
+A `task` call overlaps with its neighbours only if its helper is strictly read-only (`src/core/parallel-calls.ts`). That follows from the policy the helper runs with, not from its name or prompt:
+
+- Every tool it can use is a built-in read or search tool. Plan mode or its tool list ensures that. An MCP tool, `bash`, an edit tool or `task` for a helper that may delegate rules it out. While it overlaps it gets no MCP servers at all, so a server that changes its tools later cannot change what the helper can do.
+- The helper manager, the hook manager and the permission engine are the app's own classes, unchanged. A subclass, a wrapper or a replaced method keeps the calls apart.
+- None of these tools can ask, and neither can the call itself. Only an unconditional allow or deny counts as an answer (`PermissionEngine.mayAsk`): a rule with a `pattern` or without a known decision keeps the calls apart. Full Access needs no answer, but a tool that always asks still rules the helper out.
+- No hook is configured. Hooks are commands, and one can turn a call into another helper's.
+
+The run's model must also take several requests at once (`LlmProvider.concurrentRequests`). A server with a single slot keeps the requests of the other helpers without response headers until they time out, and a fallback would then answer them. `takesConcurrentRequests()` (`src/llm/endpoint.ts`) says no for Ollama (also by its default port 11434) and for hosts on this computer or in a private network. A route with fallbacks counts only if every target does, and a provider that does not say counts as no. A public name that leads to a private server is not recognized.
+
+Any other call runs alone, as does a call that itself needs approval, so a denial with guidance or a pause still skips the calls after it. Calls that already started always finish. Stopping the run stops them all, and one helper can be stopped alone. Expect several `agent_started` before the first `agent_finished`, and match all helper events by `id`. The cockpit phase stays `delegating` until the last one ends.
+
+### Results of calls that ran together
+
+This applies to `task` and to waited `delegate_task` calls alike (`runCalls` in `src/core/loop-tools.ts`).
+
+- Results are saved in call order. Each one is saved as soon as every call before it has one, so a crash only costs results that had to wait for an earlier call. The saved event's `timestamp` is the time of saving. `completedAt` is the time the call ended, and `activity.subagents[].finishedAt` uses it.
+- Every proposed call has exactly one result, whatever ends the run. If an error breaks a started call, or the recording of its result, the result in its place says that it was interrupted and may already have run. Calls that never started say that they were not run. The others keep their results, and the run then fails with the original error.
+- If saving fails, nothing after that is saved, so no later result takes the place of the missing one. Reopening the chat marks the missing ones as interrupted.
+- An answer that arrives late from the provider in use before a failover does not switch the run back.
 
 ### Background delegates
 

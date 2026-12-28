@@ -240,6 +240,20 @@ export function transcriptFileName(id: string): string {
   return createHash("sha256").update(id).digest("hex").slice(0, 40) + ".json";
 }
 
+/** The latest save of each conversation folder. */
+const saves = new Map<string, Promise<unknown>>();
+
+/**
+ * Run the saves of one conversation one after another, whichever store they come from: counting the files and adding one must not
+ * overlap, or helpers that end together exceed the limit. Other processes need no care, because one run holds the conversation.
+ */
+async function inTurn<T>(directory: string, save: () => Promise<T>): Promise<T> {
+  const turn = Promise.resolve(saves.get(directory)).then(save, save);
+  saves.set(directory, turn);
+  try { return await turn; }
+  finally { if (saves.get(directory) === turn) saves.delete(directory); }
+}
+
 /**
  * One folder per conversation under `$PENGUIN_HOME/subagent-transcripts/`,
  * one file per helper. Folders are 0700, files 0600 and written atomically;
@@ -260,27 +274,31 @@ export class SubagentTranscriptStore {
       const record = sanitizeTranscript(transcript);
       if (!record) return false;
       const directory = this.directory(sessionId);
-      await mkdir(this.root, { recursive: true, mode: 0o700 });
-      const rootInfo = await lstat(this.root);
-      if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return false;
-      await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
-      const info = await lstat(directory);
-      if (!info.isDirectory() || info.isSymbolicLink()) return false;
-      const file = path.join(directory, transcriptFileName(record.id));
-      const existing = await lstat(file).catch(() => undefined);
-      if (existing && !existing.isFile()) return false;
-      if (!existing && (await readdir(directory)).filter((name) => name.endsWith(".json")).length >= SUBAGENT_TRANSCRIPT_LIMITS.perConversation) {
-        return false;
-      }
-      const stored: StoredTranscript = { version: SUBAGENT_TRANSCRIPT_VERSION, sessionId, ...record };
-      const temp = `${file}.${randomUUID()}.tmp`;
-      await writeFile(temp, JSON.stringify(stored), { mode: 0o600, flag: "wx" });
-      try { await rename(temp, file); }
-      finally { await rm(temp, { force: true }); }
-      return true;
+      return await inTurn(directory, () => this.write(directory, sessionId, record));
     } catch {
       return false;
     }
+  }
+
+  private async write(directory: string, sessionId: string, record: SubagentTranscript): Promise<boolean> {
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    const rootInfo = await lstat(this.root);
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return false;
+    await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink()) return false;
+    const file = path.join(directory, transcriptFileName(record.id));
+    const existing = await lstat(file).catch(() => undefined);
+    if (existing && !existing.isFile()) return false;
+    if (!existing && (await readdir(directory)).filter((name) => name.endsWith(".json")).length >= SUBAGENT_TRANSCRIPT_LIMITS.perConversation) {
+      return false;
+    }
+    const stored: StoredTranscript = { version: SUBAGENT_TRANSCRIPT_VERSION, sessionId, ...record };
+    const temp = `${file}.${randomUUID()}.tmp`;
+    await writeFile(temp, JSON.stringify(stored), { mode: 0o600, flag: "wx" });
+    try { await rename(temp, file); }
+    finally { await rm(temp, { force: true }); }
+    return true;
   }
 
   /** The saved transcript, revalidated and redacted; undefined when absent or invalid. */

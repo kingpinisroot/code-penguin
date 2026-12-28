@@ -3,8 +3,7 @@
 // read from structured result fields; nothing is inferred from prose or from
 // the model's own text. Contract: src/desktop/ACTIVITY_CONTRACT.md.
 import { createHash } from "node:crypto";
-import { isIP } from "node:net";
-import { isLoopbackHostname } from "../util/loopback.js";
+import { isPrivateHostname } from "../util/privateHost.js";
 import { redactSecretsInString } from "../sessions/index.js";
 
 export const TOOL_SOURCE_LIMITS = Object.freeze({
@@ -35,35 +34,10 @@ export interface ToolSource {
 
 // Query parameters that commonly carry credentials or one-time codes.
 const SENSITIVE_PARAM = /token|secret|passw|pwd|signature|credential|session|auth|api[-_]?key|^key$|^sig$|^code$|^sid$|^jwt$/i;
-const PRIVATE_SUFFIX = /(^|\.)(localhost|local|internal|intranet|lan|home|corp|home\.arpa)$/i;
 // Control, zero-width and bidirectional formatting characters.
 const UNSAFE_CHARS = "\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028\\u2029\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u2069\\ufeff";
 const UNSAFE_TEXT = new RegExp(`[${UNSAFE_CHARS}]`, "g");
 const HAS_UNSAFE = new RegExp(`[${UNSAFE_CHARS}\\s]`);
-
-function privateIpv4(host: string) {
-  const parts = host.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  const [a, b] = parts;
-  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
-}
-
-function privateHost(hostname: string) {
-  const host = hostname.toLowerCase().replace(/\.$/, "");
-  if (!host || isLoopbackHostname(host)) return true;
-  const bare = host.startsWith("[") ? host.slice(1, -1) : host;
-  const ip = isIP(bare);
-  if (ip === 4) return privateIpv4(bare);
-  if (ip === 6) {
-    // Loopback, unspecified, unique-local, link-local and IPv4-mapped addresses.
-    if (bare === "::" || bare === "::1" || /^f[cd]/i.test(bare) || /^fe[89ab]/i.test(bare)) return true;
-    const mapped = /^::ffff:(.+)$/i.exec(bare);
-    return Boolean(mapped);
-  }
-  // Single-label names (intranet hosts) and private suffixes.
-  return !host.includes(".") || PRIVATE_SUFFIX.test(host);
-}
 
 /**
  * A public http(s) URL with credentials and sensitive query parameters
@@ -77,7 +51,7 @@ export function safeSourceUrl(value: unknown): string | undefined {
   try { url = new URL(text); } catch { return undefined; }
   if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
   if (url.username || url.password) return undefined;
-  if (privateHost(url.hostname)) return undefined;
+  if (isPrivateHostname(url.hostname)) return undefined;
   for (const name of [...url.searchParams.keys()]) {
     if (SENSITIVE_PARAM.test(name)) url.searchParams.delete(name);
   }

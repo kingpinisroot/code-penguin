@@ -62,6 +62,21 @@ export const TURN_STEERED_SKIPPED_RESULT = JSON.stringify({
   guidance: "This call had no effect. Follow the user's new instruction.",
 });
 
+/** Tool result recorded for calls left unstarted when an error ended the run. */
+export const RUN_FAILED_SKIPPED_RESULT = JSON.stringify({
+  error: "not run: the run ended with an error before this call started",
+  notRun: true,
+  reason: "failed",
+  guidance: "This call had no effect. Issue it again if it is still needed.",
+});
+
+/** Tool result of a started call whose own result is missing: the run broke or closed before it was saved. */
+export const INTERRUPTED_RESULT = JSON.stringify({
+  error: "interrupted before the result was saved; the tool may already have run",
+  interrupted: true,
+  guidance: "Verify the workspace before repeating this call. Do not assume it had no effect.",
+});
+
 /** Guidance the model receives after a truncated response when recovery continues the run. */
 export const TRUNCATION_RECOVERY_GUIDANCE =
   "[Recovery] Your previous response was cut off by the output token limit, so any tool calls in it were not run. " +

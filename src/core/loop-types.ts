@@ -130,7 +130,9 @@ export interface AgentLoopOptions {
    * `captureChanges` is set; it never enters the provider history.
    */
   onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string };
-    background?: BackgroundMarker; interrupted?: true }) =>
+    background?: BackgroundMarker; interrupted?: true;
+    /** When a call that ran beside others ended (ISO time). Its result may be saved later: results keep the order of the calls. */
+    completedAt?: string }) =>
     void | PersistedMessage | Promise<void | PersistedMessage>;
   /** Record bounded change artifacts for built-in file-writing tools. */
   captureChanges?: boolean;

@@ -76,7 +76,7 @@
                     <label>Parallel subagents<select name="maxConcurrentDelegates" aria-describedby="delegate-limit-hint">
                       <option value="1">1 · One at a time</option><option value="2">2</option><option value="3">3</option><option value="4" selected>4 · Default</option>
                     </select></label>
-                    <p id="delegate-limit-hint" class="muted">Limit simultaneous subagents per run. Extra tasks wait for a free slot.</p>
+                    <p id="delegate-limit-hint" class="muted">Limits how many delegated tasks and, separately, how many read-only helpers work at once in a run. Extra ones wait. With a model on your own server, read-only helpers work one at a time.</p>
                   </div>
                   <div class="runtime-checks">
                     <h3>Planning and confirmation</h3>
