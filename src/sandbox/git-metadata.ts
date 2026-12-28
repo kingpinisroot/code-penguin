@@ -8,6 +8,7 @@
 // commits and hook execution behave as in a terminal.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { pathText } from "./path-bytes.js";
 
 /** Git LFS installs these locally; they are kept with their standard values only. */
 export const LFS_FILTER: Readonly<Record<string, string>> = Object.freeze({
@@ -93,14 +94,14 @@ function parseSanitized(content: Buffer, signal?: AbortSignal): Promise<Sanitize
     GIT_CONFIG_GLOBAL: "/dev/null", HOME: "/nonexistent" };
   return new Promise((resolve, reject) => {
     const child = execFile("git", ["config", "--file", "-", "--no-includes", "--null", "--list"],
-      { env, timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, ...(signal ? { signal } : {}) },
+      { env, encoding: "buffer", timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, ...(signal ? { signal } : {}) },
       (error, stdout) => {
         // An empty or unreadable file yields an empty config: Git inside the sandbox then sees no settings.
         if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
           reject(new Error("Git is needed to prepare the sandbox for this repository."));
           return;
         }
-        const entries = error ? [] : parseConfigList(String(stdout));
+        const entries = error ? [] : parseConfigList(pathText(stdout));
         const kept: Array<[string, string]> = [];
         let hooksPath: string | undefined;
         for (const [key, value] of entries) {

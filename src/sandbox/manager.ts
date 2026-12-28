@@ -7,8 +7,9 @@ import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { SandboxConfig } from "../config/index.js";
 import { dedicatedWorkspace, LinuxBubblewrapProvider, LINUX_ISOLATION } from "./linux.js";
 import { nativeFsSync } from "./native-fs.js";
+import { fsPath, pathText, realPathSync } from "./path-bytes.js";
 
-const { lstatSync, readlinkSync, realpathSync } = nativeFsSync;
+const { lstatSync, readlinkSync } = nativeFsSync;
 import type { EnforcementReport, ProcessCompletion, SandboxExecution, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { inPluginRoot, isDenied, type DenyRules } from "./deny-rules.js";
@@ -150,7 +151,7 @@ export class SandboxManager {
     if (this.isPathDenied(real)) return true;
     if (this.mode === "off") return false;
     try {
-      const info = lstatSync(real);
+      const info = lstatSync(fsPath(real));
       return info.isFile() ? info.nlink > 1 : !info.isDirectory();
     } catch (error) {
       return (error as NodeJS.ErrnoException).code !== "ENOENT";
@@ -371,7 +372,7 @@ function verifiedPluginRoots(roots: readonly string[], stateDirectory: string): 
   const stateReal = realPathOrUndefined(stateDirectory) ?? stateDirectory;
   const pluginsReal = path.join(stateReal, "plugins");
   try {
-    const info = lstatSync(pluginsReal);
+    const info = lstatSync(fsPath(pluginsReal));
     if (!info.isDirectory() || info.isSymbolicLink()) return [];
   } catch { return []; }
   const verified = new Set<string>();
@@ -381,7 +382,7 @@ function verifiedPluginRoots(roots: readonly string[], stateDirectory: string): 
     const id = path.basename(resolved);
     if (!PLUGIN_ID.test(id)) continue;
     let info;
-    try { info = lstatSync(resolved); } catch { continue; }
+    try { info = lstatSync(fsPath(resolved)); } catch { continue; }
     if (!info.isDirectory() || info.isSymbolicLink()) continue;
     const real = realPathOrUndefined(resolved);
     if (!real || path.dirname(real) !== pluginsReal || path.basename(real) !== id) continue;
@@ -393,7 +394,7 @@ function verifiedPluginRoots(roots: readonly string[], stateDirectory: string): 
 
 function realPathOrUndefined(target: string): string | undefined {
   try {
-    return realpathSync.native(target);
+    return realPathSync(target);
   } catch {
     return undefined;
   }
@@ -409,19 +410,20 @@ const MAX_SYMLINK_HOPS = 40;
 export function resolveRealPath(target: string, hops = 0): string {
   if (hops > MAX_SYMLINK_HOPS) throw new Error("too many levels of symbolic links");
   try {
-    return realpathSync.native(target);
+    return realPathSync(target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
   }
   let info;
   try {
-    info = lstatSync(target);
+    info = lstatSync(fsPath(target));
   } catch {
     info = undefined;
   }
   if (info?.isSymbolicLink()) {
-    return resolveRealPath(path.resolve(path.dirname(target), readlinkSync(target)), hops + 1);
+    const link = pathText(readlinkSync(fsPath(target), { encoding: "buffer" }));
+    return resolveRealPath(path.resolve(path.dirname(target), link), hops + 1);
   }
   const parent = path.dirname(target);
   if (parent === target) return target;

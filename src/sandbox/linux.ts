@@ -10,9 +10,10 @@ import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { nativeFs as fs } from "./native-fs.js";
+import { fsPath, listNames, pathText, readLink, realPath, realPathSync } from "./path-bytes.js";
 import { isInside as inside } from "../util/pathContainment.js";
 import { isDenied, type DenyRules } from "./deny-rules.js";
-import { gitExecution, hookScriptsFolder, isGitFolder, realOf } from "./git-execution.js";
+import { hookScriptsFolder, isGitFolder, sandboxGitExecution } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
 import { workspaceScanner, type WorkspaceScanner } from "./workspace-scanner.js";
 
@@ -98,8 +99,8 @@ export function mountsPluginRoot(root: string, workspace: string): boolean {
 }
 
 export async function dedicatedWorkspace(directory: string): Promise<string> {
-  const workspace = await fs.realpath(directory);
-  const userHome = await fs.realpath(homedir());
+  const workspace = await realPath(directory);
+  const userHome = await realPath(homedir());
   if (workspace.split("/").filter(Boolean).length < 2 || inside(workspace, userHome) ||
       ["/usr", "/etc", "/proc", "/sys", "/dev", "/run", "/bin", "/lib", "/lib64"].some((root) => inside(root, workspace))) {
     throw new Error("Choose a dedicated project directory outside system paths and the account home root.");
@@ -117,12 +118,12 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     throw new Error("Linux amd64 is required for the Bubblewrap sandbox.");
   }
   const workspace = await dedicatedWorkspace(options.workspace);
-  const workspaceInfo = await fs.stat(workspace, { bigint: true });
+  const workspaceInfo = await fs.stat(fsPath(workspace), { bigint: true });
   if (!workspaceInfo.isDirectory()) throw new Error("The project must be a directory.");
-  const cwd = await fs.realpath(options.cwd);
+  const cwd = await realPath(options.cwd);
   const deniedPath: DenyCheck = (absolute, relative) => isDenied(options.denyRules, absolute) || isDenied(options.denyRules, relative);
   if (!inside(workspace, cwd) || deniedPath(workspace, ".")) throw new Error("The project or command working directory is protected.");
-  const mounts = (await fs.readFile("/proc/self/mountinfo", "utf8")).split("\n");
+  const mounts = pathText(await fs.readFile("/proc/self/mountinfo")).split("\n");
   if (mounts.some((line) => {
     const target = decodeMountPath(line.split(" ")[4] ?? "");
     return path.isAbsolute(target) && target !== workspace && inside(workspace, target);
@@ -144,7 +145,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     const info = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
-    if (info?.isSymbolicLink()) args.push("--symlink", await fs.readlink(directory), directory);
+    if (info?.isSymbolicLink()) args.push("--symlink", await readLink(directory), directory);
     else if (info?.isDirectory()) args.push("--ro-bind", directory, directory);
   }
   for (const directory of ["/usr/local", "/usr/lib/wsl"]) {
@@ -164,18 +165,18 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   // The actual launcher passes its fd table. Keep each root pinned until
   // Bubblewrap takes over, including during the potentially long tree scan.
   async function bindRoot(source: string, destination: string, expected: Identity, writable = false) {
-    if ((!expected.isDirectory() && !expected.isFile()) || await fs.realpath(source) !== source) {
+    if ((!expected.isDirectory() && !expected.isFile()) || await realPath(source) !== source) {
       throw new Error(`Unsafe sandbox mount source: ${source}`);
     }
     if (!handles) {
       args.push(writable ? "--bind" : "--ro-bind", source, destination);
       return;
     }
-    const handle = await fs.open(source, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const handle = await fs.open(fsPath(source), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     const fd = 6 + handles.length;
     handles.push(handle);
     const info = await handle.stat({ bigint: true });
-    if (info.dev !== expected.dev || info.ino !== expected.ino || await fs.readlink(`/proc/self/fd/${handle.fd}`) !== source) {
+    if (info.dev !== expected.dev || info.ino !== expected.ino || await readLink(`/proc/self/fd/${handle.fd}`) !== source) {
       throw new Error("Sandbox mount changed during setup.");
     }
     args.push(writable ? "--bind-fd" : "--ro-bind-fd", String(fd), destination);
@@ -187,7 +188,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
       throw new Error(`sandbox.readPaths cannot contain ${root}: choose another directory so the sandbox's private runtime stays intact.`);
     }
     if (inside(workspace, root) || deniedPath(root, ".")) continue;
-    const info = await fs.lstat(root, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    const info = await fs.lstat(fsPath(root), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
     if (!info) continue;
@@ -199,11 +200,11 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     if (!path.isAbsolute(denied) || inside(workspace, denied)) continue;
     const exposed = readRoots.some((root) => path.isAbsolute(root) && root !== "/" && inside(root, denied));
     if (!exposed) continue;
-    const info = await fs.lstat(denied).catch((error: NodeJS.ErrnoException) => {
+    const info = await fs.lstat(fsPath(denied)).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
     if (!info) continue;
-    if (info.isSymbolicLink() || await fs.realpath(denied) !== denied || (!info.isFile() && !info.isDirectory())) {
+    if (info.isSymbolicLink() || await realPath(denied) !== denied || (!info.isFile() && !info.isDirectory())) {
       throw new Error("Protected read-root path is unsafe or a symlink.");
     }
     if (info.isDirectory()) {
@@ -224,7 +225,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   // directory under a broad read root cannot hide them.
   for (const root of options.pluginReadRoots ?? []) {
     if (!mountsPluginRoot(root, workspace) || deniedPath(root, ".")) continue;
-    const info = await fs.lstat(root, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    const info = await fs.lstat(fsPath(root), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
     if (!info?.isDirectory() || info.isSymbolicLink()) continue;
@@ -238,12 +239,23 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   const gitFolders: Array<{ relative: string; names: string[] }> = [];
   const writableGit = options.mode === "workspace-write";
   const masked = new Map<string, boolean>();
-  function mask(relative: string, directory: boolean) {
-    if (inside(path.join(workspace, relative), cwd)) throw new Error("The command working directory is protected.");
-    masked.set(relative, directory);
+  const byteWorkspace = !workspace.isWellFormed();
+  const byteMasks = new Map<string, boolean>();
+  function applyMask(relative: string, directory: boolean) {
     const mount = path.join(VISIBLE_WORKSPACE, relative);
     if (directory) args.push("--tmpfs", mount, "--remount-ro", mount);
     else args.push("--ro-bind", "/dev/null", mount);
+  }
+  function mask(relative: string, directory: boolean) {
+    if (inside(path.join(workspace, relative), cwd)) throw new Error("The command working directory is protected.");
+    // Preserve the established mount order for text paths. Emit new byte masks once, after all binds:
+    // a later bind of an ancestor (e.g. Git objects or refs) would otherwise expose the host entry again.
+    if (byteWorkspace || !relative.isWellFormed()) {
+      byteMasks.set(relative, directory);
+      return;
+    }
+    masked.set(relative, directory);
+    applyMask(relative, directory);
   }
   const hardlinks = await scanner.scan({
     workspace, dev: workspaceInfo.dev, ino: workspaceInfo.ino, cwd, rules: options.denyRules, home: homedir(),
@@ -275,7 +287,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   if (protectedGit.length || writableGit) {
     await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, options.mode === "workspace-write", bindProtected, args, data, handles, options.signal);
   }
-  const currentWorkspace = await fs.lstat(workspace, { bigint: true });
+  const currentWorkspace = await fs.lstat(fsPath(workspace), { bigint: true });
   if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
     throw new Error("The project directory was replaced during sandbox setup. Reopen the project and retry.");
   }
@@ -304,6 +316,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     args.push("--ro-bind-fd", String(6 + index), mount.destination);
   }
   for (const link of options.runtimeLinks ?? []) args.push("--symlink", link.target, link.destination);
+  for (const [relative, directory] of byteMasks) applyMask(relative, directory);
   args.push("--remount-ro", "/", "--chdir", path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd)), "--");
   return args;
 }
@@ -315,7 +328,7 @@ const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
 
 /** Config text read without following links; undefined when the file does not exist. */
 async function readGitConfig(file: string, relative: string, writable = false): Promise<Buffer | undefined> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
+  const handle = await fs.open(fsPath(file), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
     if (error.code === "ELOOP") throw new Error(`Git configuration in the project is a link: ${relative}`);
     throw error;
@@ -340,12 +353,14 @@ async function readGitConfig(file: string, relative: string, writable = false): 
 const SMALL_GIT_FILE = 4096;
 
 async function readSmall(file: string): Promise<string | undefined> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
+  const handle = await fs.open(fsPath(file), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
   if (!handle) return undefined;
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.size > SMALL_GIT_FILE) return undefined;
-    return (await handle.readFile("utf8")).trim();
+    const text = pathText(await handle.readFile());
+    // Keep the existing text parser. For byte paths strip only Git's trailing line endings.
+    return text.isWellFormed() ? text.trim() : text.replace(/[\r\n]+$/, "");
   } finally {
     await handle.close();
   }
@@ -360,20 +375,20 @@ async function readSmall(file: string): Promise<string | undefined> {
 async function mountLinkedGit(workspace: string, mode: LinuxSandboxOptions["mode"], denied: DenyCheck, readRoots: readonly string[],
   bindRoot: BindRoot, args: string[]): Promise<GitFolder[]> {
   const pointer = await readSmall(path.join(workspace, ".git"));
-  const match = pointer?.match(/^gitdir: (.+)$/);
+  const match = pointer?.match(pointer.isWellFormed() ? /^gitdir: (.+)$/ : /^gitdir: (.+)$/s);
   if (!match) return [];
-  const gitDir = await fs.realpath(path.resolve(workspace, match[1]!)).catch(() => undefined);
+  const gitDir = await realPath(path.resolve(workspace, match[1]!)).catch(() => undefined);
   if (!gitDir || inside(workspace, gitDir)) return [];
   const common = await readSmall(path.join(gitDir, "commondir"));
   const back = await readSmall(path.join(gitDir, "gitdir"));
   if (!common || !back) return [];
-  const commonDir = await fs.realpath(path.resolve(gitDir, common)).catch(() => undefined);
-  const backTarget = await fs.realpath(path.resolve(gitDir, back)).catch(() => undefined);
+  const commonDir = await realPath(path.resolve(gitDir, common)).catch(() => undefined);
+  const backTarget = await realPath(path.resolve(gitDir, back)).catch(() => undefined);
   if (!commonDir || path.dirname(gitDir) !== path.join(commonDir, "worktrees") || inside(workspace, commonDir) ||
       backTarget !== path.join(workspace, ".git")) return [];
   if (denied(commonDir, ".") || isPrivateRuntime(commonDir)) return [];
-  const [commonInfo, gitInfo] = await Promise.all([fs.lstat(commonDir, { bigint: true }), fs.lstat(gitDir, { bigint: true })]);
-  const commonNames = await fs.readdir(commonDir);
+  const [commonInfo, gitInfo] = await Promise.all([fs.lstat(fsPath(commonDir), { bigint: true }), fs.lstat(fsPath(gitDir), { bigint: true })]);
+  const commonNames = await listNames(commonDir);
   if (!commonInfo.isDirectory() || !gitInfo.isDirectory() || !isGitFolder(".git", commonNames)) return [];
   const writable = mode === "workspace-write";
   // Parent folders the sandbox does not have yet; a read root already holds its own.
@@ -390,7 +405,7 @@ async function mountLinkedGit(workspace: string, mode: LinuxSandboxOptions["mode
   args.push("--remount-ro", path.join(commonDir, "worktrees"));
   return [
     { host: commonDir, label: "the repository's Git folder", names: commonNames, top: workspace, otherCheckout: true },
-    { host: gitDir, label: "the worktree's Git folder", names: await fs.readdir(gitDir), top: workspace },
+    { host: gitDir, label: "the worktree's Git folder", names: await listNames(gitDir), top: workspace },
   ];
 }
 
@@ -411,13 +426,13 @@ interface GitFolder {
 async function refuseGitLinks(folder: string, label: string) {
   for (const sub of ["", "objects", "objects/pack", "objects/info"]) {
     const directory = path.join(folder, sub);
-    const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    const entries = await fs.readdir(fsPath(directory), { withFileTypes: true, encoding: "buffer" }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return [];
       if (error.code === "ENOTDIR") throw new Error(`Git metadata in the project has an unexpected type: ${path.join(label, sub)}`);
       throw error;
     });
     for (const entry of entries) {
-      if (entry.isSymbolicLink()) throw new Error(`Git metadata in the project is a link and cannot be protected: ${path.join(label, sub, entry.name)}`);
+      if (entry.isSymbolicLink()) throw new Error(`Git metadata in the project is a link and cannot be protected: ${path.join(label, sub, pathText(entry.name))}`);
     }
   }
 }
@@ -429,7 +444,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
   const covered: string[] = [];
   const visibleOf = (host: string) => inside(workspace, host) ? path.join(VISIBLE_WORKSPACE, path.relative(workspace, host)) : host;
   const protect = async (host: string, directory: boolean) => {
-    const info = await fs.lstat(host, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    const info = await fs.lstat(fsPath(host), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
     const visible = visibleOf(host);
@@ -456,7 +471,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
       // Mount points: objects and refs cannot be renamed and replaced.
       for (const name of ["objects", "refs"]) {
         const target = path.join(folder, name);
-        const info = await fs.lstat(target, { bigint: true }).catch(() => undefined);
+        const info = await fs.lstat(fsPath(target), { bigint: true }).catch(() => undefined);
         if (info?.isDirectory()) await bindRoot(target, visibleOf(target), info, true);
       }
     }
@@ -505,9 +520,9 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     // repository that contains the project, and included configuration files.
     for (const { top, host } of folders) checkouts.add(top ?? host);
     if (checkouts.size > 2 * MAX_GIT_FOLDERS + 1) throw new Error("Too many Git checkouts to protect.");
-    const executions = [...checkouts].map(gitExecution);
+    const executions = [...checkouts].map(sandboxGitExecution);
     const includes = executions.flatMap((entry) => entry.includes);
-    const { sharedHooksPath } = gitExecution(workspace);
+    const { sharedHooksPath } = executions[0]!; // checkouts starts with the workspace.
     const more = [...executions.flatMap(({ hooks }) => hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
       ...(sharedHooksPath ? folders.map(({ top, host }) => hookScriptsFolder(path.resolve(top ?? host, sharedHooksPath), top ?? host)) : [])];
     for (const folder of more) {
@@ -519,13 +534,15 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     }
     for (const file of new Set(includes)) {
       const present = inside(workspace, file) && !covered.some((done) => inside(done, file)) &&
-        await fs.lstat(file).then(() => true, () => false);
+        await fs.lstat(fsPath(file)).then(() => true, () => false);
       if (present) await protect(file, false);
     }
     if (covered.length && hardlinks.size) {
       // A read-only mount protects a name, not another link to its inode. Refuse multiply-linked files
       // under any protected hooks or info folder (including configured core.hooksPath and nested repos).
-      const coveredReal = covered.map((folder) => realOf(folder));
+      const coveredReal = covered.map((folder) => {
+        try { return realPathSync(folder); } catch { return folder; }
+      });
       for (const { paths } of hardlinks.values()) {
         if (paths.some((relative) => {
           const host = path.join(workspace, relative);
@@ -561,7 +578,7 @@ async function maskPluginTree(
   let entries = 0;
   const visit = async (entryPath: string, logicalPath: string, expected: BigIntStats, depth: number): Promise<void> => {
     if (depth > 32) throw new Error("Plugin directory nesting exceeds the sandbox limit.");
-    const handle = await fs.open(entryPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
+    const handle = await fs.open(fsPath(entryPath), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
       if (depth > 0 && error.code === "ENOENT") return;
       throw error;
     });
@@ -572,14 +589,14 @@ async function maskPluginTree(
         throw new Error("A plugin directory was replaced during sandbox setup.");
       }
       const opened = `/proc/self/fd/${handle.fd}`;
-      const names = await fs.readdir(opened);
+      const names = await listNames(opened);
       for (let offset = 0; offset < names.length; offset += STAT_BATCH) {
         const batch = names.slice(offset, offset + STAT_BATCH);
         for (const name of batch) {
           signal?.throwIfAborted();
           if (++entries > MAX_PLUGIN_ENTRIES) throw new Error("Plugin directory exceeds the sandbox inspection limit.");
         }
-        const stats = await Promise.all(batch.map((name) => fs.lstat(`${opened}/${name}`, { bigint: true })
+        const stats = await Promise.all(batch.map((name) => fs.lstat(fsPath(`${opened}/${name}`), { bigint: true })
           .catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT") throw error;
           })));
@@ -614,7 +631,7 @@ export async function spawnIsolated(
   let child: ToolChild | undefined;
   try {
     for (const mount of options.runtimeMounts ?? []) {
-      const handle = await fs.open(mount.source,
+      const handle = await fs.open(fsPath(mount.source),
         constants.O_RDONLY | constants.O_NOFOLLOW | (mount.directory ? constants.O_DIRECTORY : 0));
       const info = await handle.stat({ bigint: true });
       if (info.dev.toString() !== mount.dev || info.ino.toString() !== mount.ino ||
@@ -639,6 +656,15 @@ export async function spawnIsolated(
         throw new Error("Invalid sandbox runtime PATH directory.");
       }
     }
+    // Node would replace escaped bytes in argv or a string written to the pipe. Encode everything before
+    // spawning: an invalid mount must never result in a partial argument stream or fewer protections.
+    if (!command.isWellFormed() || argv.some((argument) => !argument.isWellFormed())) {
+      throw new Error("Cannot pass a non-UTF-8 command or argument through the sandbox launcher.");
+    }
+    const optionsList = [...args.slice(0, -1), ...variables];
+    if (optionsList.some((argument) => argument.includes("\0"))) throw new Error("Invalid NUL in sandbox options.");
+    const configuration = fsPath(optionsList.join("\0") + "\0");
+    const mountedData = data.map(fsPath);
     child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
       stdio: [stdin, "pipe", "pipe", "pipe", "pipe", "pipe", ...runtimeHandles.map(({ fd }) => fd), ...data.map(() => "pipe" as const)],
       env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
@@ -650,13 +676,13 @@ export async function spawnIsolated(
     filter.end(seccompFilter());
     const config = child.stdio[4] as Writable;
     config.on("error", () => {});
-    config.end([...args.slice(0, -1), ...variables].join("\0") + "\0");
+    config.end(configuration);
     // Node types only the first five descriptors; the others follow in the order given above.
     const stdio: ReadonlyArray<Writable | Readable | null | undefined> = child.stdio;
     const emptyFile = stdio[5] as Writable;
     emptyFile.on("error", () => {});
     emptyFile.end();
-    for (const [index, content] of data.entries()) {
+    for (const [index, content] of mountedData.entries()) {
       const pipe = stdio[6 + runtimeHandles.length + index] as Writable;
       pipe.on("error", () => {});
       pipe.end(content);

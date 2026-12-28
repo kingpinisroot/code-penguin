@@ -8,6 +8,7 @@ import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
 import { entryRules, type DenyRules, type EntryRule } from "./deny-rules.js";
 import { isGitFolder } from "./git-execution.js";
+import { entryName, fsPath } from "./path-bytes.js";
 import { nativeFsSync as fs } from "./native-fs.js";
 
 /** Entries counted against the limit and inspected together before any of them is acted on. */
@@ -33,7 +34,7 @@ export interface ScanRequest {
   maxGitFolders: number;
 }
 
-/** What the caller has to do, in the order the walk met it. Paths are relative to the workspace. */
+/** What the caller has to do, in the order the walk met it. Paths are relative to the workspace, encoded as in pathText. */
 export type ScanEvent =
   | { kind: "mask"; relative: string; directory: boolean }
   | { kind: "git-folder"; relative: string; names: string[]; dev: bigint; ino: bigint }
@@ -82,7 +83,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
   function enter(target: string, relative: string, dev: bigint, ino: bigint) {
     let fd: number;
     try {
-      fd = fs.openSync(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      fd = fs.openSync(fsPath(target), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     } catch (error) {
       if (relative && (error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
@@ -95,7 +96,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
     if (current.dev !== dev || current.ino !== ino) {
       throw new Error("A project directory was replaced during sandbox setup. Retry when the directory is stable.");
     }
-    folder.names = fs.readdirSync(folder.opened);
+    folder.names = fs.readdirSync(folder.opened, { encoding: "latin1" }).map(entryName);
     // A Git folder (.git, a bare or separate repository, a submodule's or a worktree's admin folder).
     // Its own mount point cannot be renamed or replaced; its config and hooks are protected after the walk.
     if (protectGit && isGitFolder(relative, folder.names)) {
@@ -121,7 +122,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
     folder.infos = [];
     for (let index = folder.start; index < folder.end; index++) {
       // Editors and build tools may replace ordinary entries between readdir and lstat.
-      folder.infos.push(fs.lstatSync(`${folder.opened}/${folder.names[index]}`, { bigint: true, throwIfNoEntry: false }));
+      folder.infos.push(fs.lstatSync(fsPath(`${folder.opened}/${folder.names[index]}`), { bigint: true, throwIfNoEntry: false }));
     }
   }
 
@@ -152,7 +153,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
 
   /** Without a descriptor the caller still compares the file it mounts and refuses another one. */
   function holdFile(target: string) {
-    try { held.push(fs.openSync(target, O_PATH | constants.O_NOFOLLOW)); } catch { /* it vanished */ }
+    try { held.push(fs.openSync(fsPath(target), O_PATH | constants.O_NOFOLLOW)); } catch { /* it vanished */ }
   }
 
   try {

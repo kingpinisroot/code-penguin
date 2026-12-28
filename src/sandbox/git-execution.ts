@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
 import { nativeFsSync } from "./native-fs.js";
+import { fsPath, pathText } from "./path-bytes.js";
 
 const { lstatSync, realpathSync } = nativeFsSync;
 
@@ -60,13 +61,13 @@ function gitEnvironment(): NodeJS.ProcessEnv {
 }
 
 /** Ask the host's Git. Undefined when it is missing; an unanswered question must not pass for "no hooks". */
-function askGit(directory: string, args: string[]): string | undefined {
-  const result = spawnSync("git", args, { cwd: directory, env: gitEnvironment(), encoding: "utf8", timeout: 3000, killSignal: "SIGKILL",
+function askGit(directory: string, args: string[]): Buffer | undefined {
+  const result = spawnSync("git", args, { cwd: directory, env: gitEnvironment(), encoding: "buffer", timeout: 3000, killSignal: "SIGKILL",
     maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
   const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ENOENT") return undefined;
   if (result.error || result.signal) throw new Error("Git did not say which hooks this project uses.");
-  return result.status === 0 ? result.stdout : "";
+  return result.status === 0 ? result.stdout : Buffer.alloc(0);
 }
 
 const expandHome = (value: string) => value === "~" || value.startsWith("~/") ? path.join(homedir(), value.slice(1)) : value;
@@ -90,15 +91,49 @@ export function hookScriptsFolder(hooks: string, top: string): string {
 
 /** The same without the cache, for a caller that is about to run Git with the answer. */
 export function readGitExecution(directory: string): GitExecution {
+  return queryGitExecution(directory, directory, false);
+}
+
+/**
+ * A mount plan needs fresh Git paths, including those from user configuration and includes. Node converts a
+ * spawn cwd to UTF-8 even for a Buffer. Let the child enter the pinned directory via procfs in that case.
+ */
+export function sandboxGitExecution(directory: string): GitExecution {
+  const target = fsPath(directory);
+  if (typeof target === "string") return queryGitExecution(directory, directory, true);
+  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = nativeFsSync.constants;
+  const fd = nativeFsSync.openSync(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  try {
+    return queryGitExecution(directory, `/proc/${process.pid}/fd/${fd}`, true);
+  } finally {
+    nativeFsSync.closeSync(fd);
+  }
+}
+
+function queryGitExecution(directory: string, cwd: string, bytePaths: boolean): GitExecution {
+  const ask = (args: string[]) => {
+    const bytes = askGit(cwd, args);
+    if (!bytes) {
+      // ENOENT could mean that the child could not enter the procfs directory.
+      if (cwd !== directory) throw new Error("Cannot inspect Git protections in a non-UTF-8 directory.");
+      return undefined;
+    }
+    return bytePaths ? pathText(bytes) : bytes.toString();
+  };
   // Git before 2.31 does not know --path-format, repeats it as a line of output and answers relative to the directory.
-  const location = askGit(directory, ["rev-parse", "--path-format=absolute", "--git-path", "hooks"])?.trimEnd().split("\n").at(-1);
-  if (location === undefined) return { includes: [] };
-  const top = askGit(directory, ["rev-parse", "--show-toplevel"])?.trimEnd() || directory;
+  const output = ask(["rev-parse", "--path-format=absolute", "--git-path", "hooks"]);
+  if (output === undefined) return { includes: [] };
+  // Preserve the text parser. For byte paths remove only Git's delimiter, never part of the name.
+  const location = output.isWellFormed()
+    ? output.trimEnd().split("\n").at(-1)
+    : output.replace(/^--path-format=absolute\n/, "").replace(/\n$/, "");
+  const root = ask(["rev-parse", "--show-toplevel"]);
+  const top = (root?.isWellFormed() ? root.trimEnd() : root?.replace(/\n$/, "")) || directory;
   const hooks: GitHooksFolder | undefined = location ? { path: path.resolve(directory, location), top } : undefined;
   let sharedHooksPath: string | undefined;
   const includes: string[] = [];
   // Three fields per entry: scope, origin ("file:<path>") and "key\nvalue".
-  const fields = (askGit(directory, ["config", "--null", "--show-scope", "--show-origin", "--list"]) ?? "").split("\0");
+  const fields = (ask(["config", "--null", "--show-scope", "--show-origin", "--list"]) ?? "").split("\0");
   for (let index = 0; index + 2 < fields.length; index += 3) {
     const [scope, origin, entry] = fields.slice(index, index + 3) as [string, string, string];
     const split = entry.indexOf("\n");
