@@ -1,6 +1,7 @@
 // PENGUIN: where the sandbox shows a host path. A read root can contain the project, a runtime package can be mounted
 // under several names, and a later mount can cover an earlier one: a mask is needed at every place that really shows it.
 import path from "node:path";
+import { isInside } from "../util/pathContainment.js";
 
 export class MountViews {
   /** In mount order. Without a source the mount is an empty folder. */
@@ -43,6 +44,15 @@ export class MountViews {
     const { destination, source } = this.mounts[this.topmost(visible)] ?? {};
     return destination === undefined || source === undefined ? undefined : path.join(source, path.relative(destination, visible));
   }
+}
+
+/**
+ * /tmp is a private writable tmpfs; /proc, /dev, /sys and /run are kernel or
+ * host interfaces that must not be exposed to an isolated shell.
+ */
+export function isPrivateRuntime(root: string): boolean {
+  return root === "/tmp" || root === "/" ||
+    ["/proc", "/dev", "/sys", "/run"].some((guard) => root === guard || isInside(root, guard) || isInside(guard, root));
 }
 
 /** Masks without those below another masked folder: nothing can be mounted on an empty read-only folder, nor needs to be. */

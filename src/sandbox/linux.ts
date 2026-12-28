@@ -16,8 +16,9 @@ import type { ExposedTrees, MountedPath } from "./exposed-trees.js";
 import type { WalkedFolders } from "./launch-check.js";
 import { BWRAP, holdSandbox, mountsInHostFolders, type HeldSandbox, type LaunchRecord, type ToolChild } from "./launch.js";
 import type { HardlinkGroups } from "./link-masks.js";
+import { aliasesOfHidden, findLinkedGit, mountLinkedGit, readSmall, type BindRoot, type DenyCheck, type GitFolder, type Identity, type LinkedGit } from "./linked-git.js";
 import { MAX_LAUNCH_OPTIONS, type MountPlan } from "./mount-budget.js";
-import { MountViews, outermostMasks } from "./mount-views.js";
+import { isPrivateRuntime, MountViews, outermostMasks } from "./mount-views.js";
 import { workspaceScanner, type WorkspaceScanner } from "./workspace-scanner.js";
 
 const VISIBLE_WORKSPACE = "/workspace";
@@ -60,19 +61,6 @@ interface LinuxSandboxOptions {
    */
   pluginReadRoots?: readonly string[];
   denyRules: DenyRules;
-}
-
-type DenyCheck = (absolute: string, relative: string) => boolean;
-/** What a mount source was inspected as; `bindRoot` refuses anything else. */
-type Identity = Pick<BigIntStats, "dev" | "ino" | "isDirectory" | "isFile">;
-
-/**
- * /tmp is a private writable tmpfs; /proc, /dev, /sys and /run are kernel or
- * host interfaces that must not be exposed to an isolated shell.
- */
-function isPrivateRuntime(root: string): boolean {
-  return root === "/tmp" || root === "/" ||
-    ["/proc", "/dev", "/sys", "/run"].some((guard) => root === guard || inside(root, guard) || inside(guard, root));
 }
 
 /** Whether the sandbox mounts `root` (a real `.../plugins/<id>` path) read-only next to the real `workspace` path. */
@@ -211,9 +199,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   await bindRoot(workspace, VISIBLE_WORKSPACE, workspaceInfo, options.mode === "workspace-write");
   views.add(VISIBLE_WORKSPACE, workspace);
   const linked = await findLinkedGit(workspace, deniedPath);
-  // Its other worktrees and submodules stay hidden, unless another mount shows the Git folder under a second name.
-  const covered = linked && !(options.runtimeMounts ?? []).some(({ source, destination }) => source !== destination &&
-    (inside(source, linked.common.host) || inside(linked.common.host, source))) ? linked.covered : [];
+  // Its other worktrees and submodules stay hidden.
+  const covered = linked?.covered ?? [];
   /** Hide a host path, wherever the sandbox shows it. A folder that holds an approved plugin becomes empty before the plugin is mounted. */
   const aroundPlugins = new Set<string>();
   const hide = (host: string, directory: boolean) => {
@@ -306,6 +293,10 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
       throw new Error("Sandbox runtime is inside a protected directory.");
     }
   }
+  if (linked) {
+    const runtimes = (options.runtimeMounts ?? []).filter(({ source, destination }) => source !== destination).map(({ source }) => source);
+    for (const [visible, directory] of aliasesOfHidden(linked, views, runtimes)) everywhere.set(visible, directory);
+  }
   const masked = outermostMasks(everywhere);
   if (protectedGit.length || writableGit) {
     await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, writableGit, masked, bindRoot, args, data, handles, options.signal);
@@ -376,7 +367,6 @@ function exposedTrees(folders: readonly MountedPath[], files: MountedPath[], lin
     ...(linked ? { git: { common: linked.common, admin: linked.admin } } : {}) };
 }
 
-type BindRoot = (source: string, destination: string, expected: Identity, writable?: boolean, mounts?: string[]) => Promise<void>;
 /** Git folders the sandbox protects; a project with more cannot run shell commands. */
 const MAX_GIT_FOLDERS = 128;
 // Each exec still spends time on the main thread starting the child.
@@ -410,101 +400,6 @@ async function readGitConfig(file: string, relative: string, writable = false): 
 }
 
 /**
- * An agent may change Git data but not what Git runs or where it connects (see git-metadata.ts): each config
- * file becomes a sanitized read-only copy, and hooks, info, a worktree's back link and a hooksPath
- * folder inside the project become read-only. Mounted over the writable project, so writes fail with EBUSY/EROFS.
- */
-const SMALL_GIT_FILE = 4096;
-
-async function readSmall(file: string): Promise<string | undefined> {
-  const handle = await fs.open(fsPath(file), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
-  if (!handle) return undefined;
-  try {
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > SMALL_GIT_FILE) return undefined;
-    const text = pathText(await handle.readFile());
-    // Keep the existing text parser. For byte paths strip only Git's trailing line endings.
-    return text.isWellFormed() ? text.trim() : text.replace(/[\r\n]+$/, "");
-  } finally {
-    await handle.close();
-  }
-}
-
-/** The repository a linked worktree belongs to, as inspected before the scan. */
-interface LinkedGit {
-  common: MountedPath;
-  admin: MountedPath;
-  names: string[];
-  /** Folders of the repository the sandbox replaces with empty ones. */
-  covered: string[];
-}
-
-/**
- * When the project is a linked worktree, find its admin folder and the repository's common Git folder. Only a worktree
- * Git itself linked is accepted: the project's `.git` file, the admin folder's back link and its `commondir` must all agree.
- */
-async function findLinkedGit(workspace: string, denied: DenyCheck): Promise<LinkedGit | undefined> {
-  const pointer = await readSmall(path.join(workspace, ".git"));
-  const match = pointer?.match(pointer.isWellFormed() ? /^gitdir: (.+)$/ : /^gitdir: (.+)$/s);
-  if (!match) return;
-  const gitDir = await realPath(path.resolve(workspace, match[1]!)).catch(() => undefined);
-  if (!gitDir || inside(workspace, gitDir)) return;
-  const common = await readSmall(path.join(gitDir, "commondir"));
-  const back = await readSmall(path.join(gitDir, "gitdir"));
-  if (!common || !back) return;
-  const commonDir = await realPath(path.resolve(gitDir, common)).catch(() => undefined);
-  const backTarget = await realPath(path.resolve(gitDir, back)).catch(() => undefined);
-  if (!commonDir || path.dirname(gitDir) !== path.join(commonDir, "worktrees") || inside(workspace, commonDir) ||
-      backTarget !== path.join(workspace, ".git")) return;
-  if (denied(commonDir, ".") || isPrivateRuntime(commonDir)) return;
-  const [commonInfo, gitInfo] = await Promise.all([fs.lstat(fsPath(commonDir), { bigint: true }), fs.lstat(fsPath(gitDir), { bigint: true })]);
-  const names = await listNames(commonDir);
-  if (!commonInfo.isDirectory() || !gitInfo.isDirectory() || !isGitFolder(".git", names)) return;
-  return { common: { host: commonDir, dev: commonInfo.dev, ino: commonInfo.ino }, admin: { host: gitDir, dev: gitInfo.dev, ino: gitInfo.ino }, names,
-    // Other chats' worktrees and submodule repositories are not this project's business.
-    covered: ["worktrees", ...(names.includes("modules") ? ["modules"] : [])].map((name) => path.join(commonDir, name)) };
-}
-
-/**
- * Mount the Git folders of a linked worktree at their own paths (writable in workspace-write, as for a Git folder inside
- * the project). Sibling worktrees and submodule folders of the repository stay hidden. Returns the folders to protect.
- */
-async function mountLinkedGit(workspace: string, { common, admin, names, covered }: LinkedGit, writable: boolean, readRoots: readonly string[],
-  bindRoot: BindRoot, args: string[], views: MountViews): Promise<GitFolder[]> {
-  const folder = { isDirectory: () => true, isFile: () => false };
-  // Parent folders the sandbox does not have yet; a read root already holds its own.
-  const parents: string[] = [];
-  for (let current = path.dirname(common.host); current !== "/" && !readRoots.some((root) => inside(root, current)); current = path.dirname(current)) {
-    parents.unshift(current);
-  }
-  for (const parent of parents) args.push("--dir", parent);
-  await bindRoot(common.host, common.host, { ...common, ...folder }, writable);
-  views.add(common.host, common.host);
-  for (const hidden of covered) {
-    args.push("--tmpfs", hidden);
-    views.add(hidden);
-  }
-  args.push("--dir", admin.host);
-  await bindRoot(admin.host, admin.host, { ...admin, ...folder }, writable);
-  views.add(admin.host, admin.host);
-  for (const hidden of covered) args.push("--remount-ro", hidden);
-  return [
-    { host: common.host, label: "the repository's Git folder", names, top: workspace, otherCheckout: true },
-    { host: admin.host, label: "the worktree's Git folder", names: await listNames(admin.host), top: workspace },
-  ];
-}
-
-/**
- * One Git folder to protect. Inside the project it is seen below /workspace; the common folder of a linked worktree
- * outside the project keeps its own path. `top` is the working tree a relative core.hooksPath starts from.
- */
-interface GitFolder {
-  host: string; label: string; names: string[]; top?: string;
-  /** The common folder of a linked worktree: its own checkout's HEAD and index belong to another working tree. */
-  otherCheckout?: boolean;
-}
-
-/**
  * Refuse links in the places host Git writes through: an agent could plant one there, and the user's next Git
  * command on the host would write outside the sandbox. A real repository has none.
  */
@@ -522,6 +417,11 @@ async function refuseGitLinks(folder: string, label: string) {
   }
 }
 
+/**
+ * An agent may change Git data but not what Git runs or where it connects (see git-metadata.ts): each config
+ * file becomes a sanitized read-only copy, and hooks, info, a worktree's back link and a hooksPath
+ * folder inside the project become read-only. Mounted over the writable project, so writes fail with EBUSY/EROFS.
+ */
 async function protectGitMetadata(workspace: string, checkouts: Set<string>,
   hardlinks: HardlinkGroups, folders: ReadonlyArray<GitFolder>, writable: boolean,
   masked: ReadonlyMap<string, boolean>, bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {

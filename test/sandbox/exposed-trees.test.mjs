@@ -160,6 +160,39 @@ test("a runtime package around the repository does not show again what the Git m
   assert.deepEqual(result.stdout.split("\n").filter((line) => ["granted", "chat", "other", "next"].includes(line)), ["granted", "chat", "next"]);
 });
 
+test("a dependency link to the repository's Git folder shows nothing its own mount hides", { skip }, async (t) => {
+  const { temp, workspace: main } = await setup(t);
+  host(main, "init", "-q", "-b", "main");
+  host(main, "remote", "add", "origin", `https://someone:${HIDDEN.replace(" ", "-")}@example.invalid/o/r.git`);
+  commit(main);
+  const workspace = path.join(temp, "chat"), common = path.join(main, ".git"), alias = path.join(main, "node_modules/dep");
+  host(main, "worktree", "add", "-q", "-b", "chat", workspace);
+  host(main, "worktree", "add", "-q", "-b", "other", path.join(temp, "other"));
+  write(common, { "worktrees/other/note": HIDDEN, "modules/library/note": HIDDEN, "note": SHOWN });
+  write(main, { "tools/pack/package.json": '{"dependencies":{"dep":"1"}}', "tools/pack/tool": "#!/bin/sh\necho granted\n", "node_modules/plain": SHOWN });
+  fs.chmodSync(path.join(main, "tools/pack/tool"), 0o755);
+  fs.symlinkSync("../.git", alias);
+  const hidden = ["worktrees/other/note", "worktrees/other/HEAD", "worktrees/chat/HEAD", "modules/library/note", "logs/HEAD", "config"];
+  for (const mode of ["workspace-write", "read-only"]) {
+    const sandbox = sandboxFor(workspace, { mode, runtimes: [path.join(main, "tools/pack/tool")] });
+    assert.deepEqual(await readable(sandbox, workspace, [...hidden, "note", "HEAD"].map((name) => path.join(alias, name))),
+      ["note", "HEAD"].map((name) => path.join(alias, name)), mode);
+    assert.deepEqual(await readable(sandbox, workspace, ["worktrees/other/note", "worktrees/chat/HEAD", "modules/library/note", "note"].map((name) => path.join(common, name))),
+      ["worktrees/chat/HEAD", "note"].map((name) => path.join(common, name)), mode);
+    const used = await bash({ command: "tool && git log -1 --format=%s" }, { workspace, sandbox });
+    assert.equal(used.stdout, "granted\nbase\n", used.stderr);
+  }
+  // A link to another worktree's own folder has nothing left to show.
+  fs.rmSync(alias);
+  for (const [target, expected] of [["../.git/worktrees", ""], ["../.git/worktrees/other", undefined]]) {
+    fs.symlinkSync(target, alias);
+    const attempt = bash({ command: `cat '${alias}'/note '${alias}'/other/note 2>/dev/null; true` }, { workspace, sandbox: sandboxFor(workspace, { runtimes: [path.join(main, "tools/pack/tool")] }) });
+    if (expected === undefined) await assert.rejects(attempt, /runtime is inside a protected directory/);
+    else assert.equal((await attempt).stdout, expected);
+    fs.rmSync(alias);
+  }
+});
+
 test("a protected symlink or an unreadable folder next to the project is refused or hidden", { skip }, async (t) => {
   const { temp, workspace } = await setup(t);
   const shared = path.join(temp, "shared");
