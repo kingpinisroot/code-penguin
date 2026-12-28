@@ -1,5 +1,7 @@
 import type { ToolDisplayStatus } from "../core/tool-display.js";
-import type { StreamingRedactorUpdate } from "../sessions/streaming-redactor.js";
+import {
+  AnswerPreview, applyStreamUpdate, RENDER_INTERVAL_MS, rememberAnswerPosition, rememberSelection, renderPlainStream,
+} from "./chat-stream-preview.js";
 import type { ChatTurn } from "./chat-turns.js";
 import { dockOf } from "./run-cockpit-dock.js";
 import type { RunStatusUi } from "./run-cockpit-status.js";
@@ -10,41 +12,11 @@ import type {
 // The part of the conversation that a live run writes: the answer while it streams, its tool,
 // activity and subagent rows, and its approval cards.
 
-// Streaming Markdown is re-parsed from the accumulated text, so coalesce
-// updates instead of doing that work on every provider delta.
-const RENDER_INTERVAL_MS = 80;
 const PLAIN_REASONING_LIMIT = 12_000;
-const PLAIN_ANSWER_LIMIT = 40_000;
 
 const hasActivities = (item: MessageEvent): item is ActivitiesEvent => Boolean(item.activities?.length);
 
-// Keep the text node across paints. A snapshot invalidates the entire
-// prefix even when more deltas arrive before the next paint, while a
-// bounded tail trim only replaces from `dirtyFrom` to the end.
-export function applyStreamUpdate(current: string, data: StreamingRedactorUpdate) {
-  if (typeof data.text === "string") return { value: data.text, replaced: true, dirtyFrom: undefined };
-  const delta = typeof data.delta === "string" ? data.delta : "";
-  const trim = Number.isInteger(data.trim) && data.trim! > 0 ? data.trim! : 0;
-  if (!trim) return { value: current + delta, replaced: false, dirtyFrom: undefined };
-  const cut = Math.max(0, current.length - trim);
-  return { value: current.slice(0, cut) + delta, replaced: false, dirtyFrom: cut };
-}
-
-function renderPlainStream(container: Element, text: string, node: Text | null, renderedLen: number, replaced: boolean,
-  dirtyFrom: number | undefined) {
-  if (!replaced && node && dirtyFrom !== undefined && dirtyFrom <= renderedLen) {
-    const cut = Math.max(0, Math.min(dirtyFrom, node.length));
-    node.replaceData(cut, node.length - cut, text.slice(cut));
-    return node;
-  }
-  if (!replaced && node && text.length >= renderedLen) {
-    node.appendData(text.slice(renderedLen));
-    return node;
-  }
-  node = document.createTextNode(text);
-  container.replaceChildren(node);
-  return node;
-}
+export { applyStreamUpdate } from "./chat-stream-preview.js";
 
 export type LiveTranscript = ReturnType<typeof createLiveTranscript>;
 
@@ -93,7 +65,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
   }
   // The activity shows this label. The response itself stays hidden until it has text.
   function showThinking(entry: PendingResponse | undefined, label = "Thinking…", action = label) {
-    if (!entry || entry.text.trim()) return;
+    if (!entry || entry.preview.text.trim()) return;
     entry.node.classList.remove("answering");
     keepFollowing(() => liveActivity(openActivity(responseBlock(entry.turn), el, icon, entry.node), action));
     const current = entry.stage.querySelector(".thinking-label");
@@ -101,7 +73,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
     else if (current.textContent !== label) current.textContent = label;
   }
   function showAnswer(entry: PendingResponse) {
-    if (!entry.text.trim()) return;
+    if (!entry.preview.text.trim()) return;
     keepFollowing(() => {
       entry.node.classList.add("answering");
       settleActivity(liveGroup);
@@ -118,8 +90,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
       stage.append(thinkingLabel());
       article.append(stage);
       pending.set(id, entry = {
-        turn, node: article, stage, details: null,
-        text: "", textReplaced: false, textDirtyFrom: undefined, renderedTextLen: 0, textPlainNode: null,
+        turn, node: article, stage, details: null, preview: new AnswerPreview(),
         reasoning: "", reasoningReplaced: false, reasoningDirtyFrom: undefined, renderedReasoningLen: 0, reasoningPlainNode: null,
       });
       append(article, turn);
@@ -168,20 +139,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
       lastPaint = performance.now();
       const scroll = followed();
       for (const entry of pending.values()) {
-        if (entry.textReplaced || entry.textDirtyFrom !== undefined || entry.text.length !== entry.renderedTextLen) {
-          const plain = entry.text.length > PLAIN_ANSWER_LIMIT;
-          entry.stage.classList.toggle("chat-text", plain);
-          if (plain) {
-            entry.textPlainNode = renderPlainStream(entry.stage, entry.text, entry.textPlainNode,
-              entry.renderedTextLen, entry.textReplaced, entry.textDirtyFrom);
-          } else {
-            entry.textPlainNode = null;
-            if (entry.text) deps.renderChatContent(entry.stage, entry.text, true, true);
-          }
-          entry.renderedTextLen = entry.text.length;
-          entry.textReplaced = false;
-          entry.textDirtyFrom = undefined;
-        }
+        entry.preview.draw(entry.stage, deps.renderChatContent, scroll);
         if (entry.reasoningReplaced || entry.reasoningDirtyFrom !== undefined || entry.reasoning.length !== entry.renderedReasoningLen) {
           renderReasoning(entry);
           entry.renderedReasoningLen = entry.reasoning.length;
@@ -321,14 +279,9 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
     status.textContent = "Writing the answer…";
     const entry = pendingEntry(data.responseId);
     if (typeof data.text === "string" || typeof data.delta === "string") {
-      const next = applyStreamUpdate(entry.text, data);
-      entry.textReplaced ||= next.replaced;
-      if (next.dirtyFrom !== undefined) {
-        entry.textDirtyFrom = Math.min(entry.textDirtyFrom ?? Infinity, next.dirtyFrom);
-      }
-      entry.text = next.value;
+      entry.preview.update(data);
       // A later tool status may update or remove the label before the next paint.
-      if (entry.text.trim()) showAnswer(entry);
+      if (entry.preview.text.trim()) showAnswer(entry);
       else showThinking(entry);
       scheduleRender();
     }
@@ -338,7 +291,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
     // Legacy text stream: consume it only when no identified message stream is active.
     if (pending.size <= (pending.has("delta") ? 1 : 0)) {
       const entry = pendingEntry("delta");
-      entry.text += data;
+      entry.preview.update({ delta: data });
       showAnswer(entry);
       scheduleRender();
     }
@@ -385,13 +338,18 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
         const open = deps.reasoningState(entry.details);
         pending.delete(data.responseId!);
         pending.delete("delta");
-        keepFollowing(() => {
-          if (node) deps.restoreRawCards(node, deps.rawCardIndexes(entry.stage));
-          entry.details?.closest(".tool-group")?.classList.remove("pending");
-          const details = node?.querySelector<HTMLDetailsElement>(":scope > .reasoning");
-          deps.placeResponse(responseBlock(turn), node, entry);
-          deps.restoreReasoning(details, open);
-        });
+        const scroll = view.scroll ?? (visible() ? $("scroll") : null);
+        const follow = scroll && deps.followingChat(scroll);
+        const restorePosition = scroll && !follow ? rememberAnswerPosition(scroll, entry.stage) : null;
+        const restoreSelection = rememberSelection(entry.stage);
+        if (node) deps.restoreRawCards(node, deps.rawCardIndexes(entry.stage));
+        entry.details?.closest(".tool-group")?.classList.remove("pending");
+        const details = node?.querySelector<HTMLDetailsElement>(":scope > .reasoning");
+        deps.placeResponse(responseBlock(turn), node, entry);
+        deps.restoreReasoning(details, open);
+        if (node) restoreSelection?.(node);
+        if (scroll && follow) scroll.scrollTop = scroll.scrollHeight;
+        else restorePosition?.(node);
       } else keepFollowing(() => deps.placeResponse(responseBlock(turn), node));
       if (data.content?.trim()) keepFollowing(() => settleActivity(liveGroup));
       else if (liveGroup?.dataset.startedAt) startActivity(liveGroup, "Working…");
@@ -448,7 +406,7 @@ export function createLiveTranscript(deps: RunCockpitDeps, { renderRunNote, upda
     let partial = "";
     let partialReasoning = "";
     for (const entry of pending.values()) {
-      if (entry.text && !partial) partial = entry.text;
+      if (entry.preview.text && !partial) partial = entry.preview.text;
       if (entry.reasoning && !partialReasoning) partialReasoning = entry.reasoning;
     }
     clearPending();

@@ -2219,26 +2219,59 @@ test("reloaded run reconnects, streams uncommitted text and resumes after its la
   await evaluate(`emitRecovered("attached", { run: { id: "recovered-run", steering: "queued", pendingApprovals: 0,
     phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 5, to: 4, gap: false } })`);
   await until('q("#run-status").textContent === "Responding" && q("#run-status").dataset.state === "active"');
-  await evaluate('emitRecovered("message_delta", { delta: "Working" }, 5)');
+  await evaluate('q("#new").click()');
+  await until('q("#stop").hidden');
+  await evaluate(`const replace = Element.prototype.replaceChildren;
+    let restoredDraws = 0;
+    Element.prototype.replaceChildren = function (...children) {
+      if (this.matches(".restored-response")) restoredDraws++;
+      return replace.apply(this, children);
+    };
+    emitRecovered("message_delta", { delta: "Working" }, 5);
+    setTimeout(() => { window.afterPaint = true; }, 160)`);
+  await until('window.afterPaint');
+  assert.equal(await evaluate('restoredDraws'), 0);
+  await evaluate('Element.prototype.replaceChildren = replace; q(".session").click()');
   await until('q(".restored-response")?.textContent === "Working"');
-  await evaluate('emitRecovered("message_delta", { delta: " on it" }, 6)');
-  await until('q(".restored-response")?.textContent === "Working on it"');
-  await appendSessionEvent(saved, { type: "assistant", role: "assistant", content: "Committed while reloaded" });
-  await evaluate('emitRecovered("message", { role: "assistant", content: "Committed while reloaded" }, 7)');
+  // There was no message_start or cumulative snapshot. The first fence
+  // could be the end of code that started before the replay cursor.
+  await evaluate('emitRecovered("message_delta", { delta: " on it\\n```\\n\\nRead **more**" }, 6)');
+  await until('q(".restored-response")?.textContent === "Working on it\\n```\\n\\nRead **more**"');
+  assert.ok(await evaluate(`q(".restored-response").textContent.startsWith("Working on it")
+    && !q(".restored-response .code-block, .restored-response strong")`));
+  await evaluate('emitRecovered("message_delta", { text: " " }, 7)');
+  await until('!q(".restored-response")');
+  const content = "**Reading** [guide](https://example.test/hidden) ![alt](private.png)\n\n" +
+    Array.from({ length: 60 }, (_, i) => "**Line " + i + "**\n\n").join("") + "Committed while reloaded";
+  await evaluate(`const recoveredAnswer = ${JSON.stringify(content)};
+    emitRecovered("message_delta", { text: recoveredAnswer }, 8)`);
+  await until('q(".restored-response strong")?.textContent === "Reading"');
+  assert.ok(await evaluate(`q(".restored-response a")?.rel.includes("noopener") &&
+    !/hidden|private/.test(q(".restored-response").textContent) && !q(".restored-response img")`));
+  await evaluate(`const line = q(".restored-response").querySelectorAll("strong")[25];
+    line.scrollIntoView({block:"center"});
+    const readingTop = line.getBoundingClientRect().top;
+    getSelection().setBaseAndExtent(line.firstChild, 0, line.firstChild, 7)`);
+  await appendSessionEvent(saved, { type: "assistant", role: "assistant", content });
+  await evaluate('emitRecovered("message", { role: "assistant", content: recoveredAnswer }, 9)');
   await until('!q(".restored-response") && q("#messages").innerText.includes("Committed while reloaded") && !q("#stop").hidden');
+  const keptPosition = `Math.abs(q(".assistant-response").querySelectorAll("strong")[25].getBoundingClientRect().top - readingTop) <= 1
+    && getSelection().toString() === "Line 24"`;
+  assert.ok(await evaluate(keptPosition));
   // A lost stream reconnects from the last cursor instead of submitting the prompt again.
   await evaluate("closeRecovered()");
   await until('eventPaths.length === 2 && q("#run-status").textContent === "Reconnecting…"');
-  assert.equal(await evaluate("eventPaths[1]"), "/api/runs/recovered-run/events?after=7");
+  assert.equal(await evaluate("eventPaths[1]"), "/api/runs/recovered-run/events?after=9");
   assert.equal(await evaluate("Boolean(window.reloadedRunPost)"), false);
   await evaluate(`emitRecovered("attached", { run: { id: "recovered-run", steering: "queued", pendingApprovals: 0,
-    phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 8, to: 7, gap: false } })`);
+    phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 10, to: 9, gap: false } })`);
   await until('q("#run-status").textContent === "Responding"');
   await evaluate(`window.active = false;
-    emitRecovered("finished", { code: 0, stopped: false }, 8);
+    emitRecovered("finished", { code: 0, stopped: false }, 10);
     closeRecovered();`);
   await until('!q(".session-row.running") && q("#stop").hidden');
   assert.equal(await evaluate("Boolean(window.reloadedRunPost)"), false);
+  assert.ok(await evaluate(keptPosition));
 });
 
 test("the response menu skips agent artifacts and saves only the chosen Markdown block", threadBrowser, async t => {

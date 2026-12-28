@@ -1,3 +1,4 @@
+import { rememberTranscriptPosition } from "./chat-stream-preview.js";
 import { createRunEvents } from "./run-cockpit-events.js";
 import { createLiveTranscript } from "./run-cockpit-transcript.js";
 import { describeRunEnd, terminalRunEnd, type RunEnd } from "../sessions/run-end.js";
@@ -387,11 +388,9 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
           }
           if (visible()) {
             const scroll = $("scroll");
-            const follow = !regenerating && deps.followingChat(scroll);
-            const top = scroll.scrollTop;
+            const restore = regenerating ? null : rememberTranscriptPosition(scroll, view.messages, deps.followingChat(scroll));
             deps.renderMessages(regenerating ? regenerateAt : undefined, run.variantCommitted ? previewReasoning : undefined, run.stopped);
-            if (follow) scroll.scrollTop = scroll.scrollHeight;
-            else if (!regenerating) scroll.scrollTop = top;
+            restore?.();
           }
         }
         if (visible() && run.finished && !deletingRun) await deps.threads.shown();

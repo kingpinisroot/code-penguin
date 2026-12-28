@@ -11,6 +11,7 @@ import type { RunEnd } from "../sessions/run-end.js";
 import type { StreamingRedactorUpdate } from "../sessions/streaming-redactor.js";
 import type { PanelActivity } from "./activity-panel.js";
 import type { HelperAgent } from "./chat-activity.js";
+import type { AnswerPreview, RenderAnswer } from "./chat-stream-preview.js";
 import type { GuidanceQueue } from "./chat-guidance.js";
 import type { ChatTurn, ConversationTurns } from "./chat-turns.js";
 import type {
@@ -130,7 +131,7 @@ export interface CockpitView extends RunView {
   phase?: string;
   helpers?: HelperAgent[];
   outcome?: RunOutcome | null;
-  preview?: HTMLElement | null;
+  drawPreview?: () => void;
   transcriptTimer?: Timer | null;
 }
 
@@ -315,11 +316,7 @@ export interface PendingResponse {
   node: HTMLElement;
   stage: HTMLElement;
   details: HTMLDetailsElement | null;
-  text: string;
-  textReplaced: boolean;
-  textDirtyFrom: number | undefined;
-  renderedTextLen: number;
-  textPlainNode: Text | null;
+  preview: AnswerPreview;
   reasoning: string;
   reasoningReplaced: boolean;
   reasoningDirtyFrom: number | undefined;
@@ -529,7 +526,7 @@ export interface RunCockpitDeps extends SharedDeps {
 
   // Transcript (chat-renderer.ts, chat-markdown.ts)
   readonly markdown: (text: string) => Node;
-  readonly renderChatContent: (container: HTMLElement, text: string, assistant: boolean, streaming?: boolean) => void;
+  readonly renderChatContent: RenderAnswer;
   readonly restoreRawCards: (root: HTMLElement, indexes: number[] | undefined) => void;
   readonly rawCardIndexes: (root: HTMLElement) => number[];
   readonly toolActivity: (call: Partial<ToolCallRef> & { display?: ToolDisplay }, activity: ActivityModel) => ToolRow;

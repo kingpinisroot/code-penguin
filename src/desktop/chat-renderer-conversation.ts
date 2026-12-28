@@ -522,7 +522,7 @@ export function mountConversationRenderer(deps: ChatRendererDeps, { rawCardIndex
       if (failure.key === composerKey()) $("messages").append(failure.node);
     }
     if (optimistic) deps.currentView.messages.append(optimistic);
-    if (deps.currentView.preview?.textContent) deps.currentView.messages.append(deps.currentView.preview);
+    deps.currentView.drawPreview?.();
     const reattached = deps.currentView.restored && deps.currentView.running && !deps.currentView.finished;
     for (const tool of openTools.values()) {
       tool.set(reattached ? "Running" : stopped ? "Stopped" : "Interrupted");

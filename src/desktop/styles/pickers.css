@@ -58,6 +58,8 @@
 
 /* Pending assistant responses */
 .pending-stage { min-height: 24px; display: flex; align-items: center; }
+.pending-stage.stream-text { display: block; }
+.pending .pending-stage.chat-text { color: var(--muted); }
 .pending .pending-stage > :is(.chat-text, .markdown) { min-width: 0; width: 100%; color: var(--muted); }
 .thinking { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; }
 .thinking i {

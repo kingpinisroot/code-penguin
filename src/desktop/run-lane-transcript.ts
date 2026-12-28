@@ -93,7 +93,7 @@ function replaySlice(
   }
   const running = view.running && !view.finished;
   for (const tool of openTools.values()) tool.set(running ? "Running" : "Interrupted");
-  if (view.preview?.textContent) view.messages.append(view.preview);
+  view.drawPreview?.();
 }
 
 /**
