@@ -11,7 +11,8 @@ import { readFile } from "../../src/tools/readFile.ts";
 import { glob } from "../../src/tools/glob.ts";
 import { grep } from "../../src/tools/grep.ts";
 import { listFiles } from "../../src/tools/listFiles.ts";
-import { sourceList } from "../../src/tools/sources.ts";
+import { normalizeSources } from "../../src/desktop/projects-api-projects.ts";
+import { sourceList, sourceRead } from "../../src/tools/sources.ts";
 import { ensureParentDir, resolveToolPath } from "../../src/tools/fsutil.ts";
 import { descriptorPath } from "../../src/util/fsx.ts";
 
@@ -131,6 +132,26 @@ test("reading through a link never opens a file with a similar name", { skip }, 
     await assert.rejects(readFile({ path: input }, workspace), /not valid UTF-8/);
     await assert.rejects(resolveToolPath(workspace, input), /not valid UTF-8/);
   }
+});
+
+test("a source is never taken from a folder with a similar name", { skip }, async (t) => {
+  const workspace = project(t);
+  for (const [name, text] of [[bytes("folder", 0xff), "chosen"], [`folder${TWIN}`, "another"]]) {
+    fs.mkdirSync(bytes(workspace, "/", name));
+    fs.writeFileSync(bytes(workspace, "/", name, "/file"), text);
+  }
+  const chosen = pathText(bytes(workspace, "/folder", 0xff));
+  for (const [kind, target] of [["folder", chosen], ["file", `${chosen}/file`]]) {
+    const sources = [{ id: "s", name: "s", kind, path: target }];
+    await assert.rejects(sourceList({ sourceId: "s" }, sources), /not valid UTF-8/, kind);
+    await assert.rejects(sourceRead({ sourceId: "s", ...(kind === "folder" ? { path: "file" } : {}) }, sources), /not valid UTF-8/, kind);
+    await assert.rejects(normalizeSources([{ path: target }]), /valid UTF-8/, kind);
+  }
+  // Attaching follows a link to the folder it names.
+  fs.symlinkSync(bytes("folder", 0xff), join(workspace, "link"));
+  await assert.rejects(normalizeSources([{ path: join(workspace, "link") }]), /valid UTF-8/);
+  const [source] = await normalizeSources([{ path: join(workspace, `folder${TWIN}`) }]);
+  assert.equal((await sourceRead({ sourceId: source.id, path: "file" }, [source])).content, "another");
 });
 
 test("a folder swapped for a link to a similar name is noticed", { skip }, async (t) => {

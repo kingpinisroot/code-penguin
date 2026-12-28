@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import { realPath } from "../sandbox/path-bytes.js";
 import { listSessions } from "../sessions/index.js";
 import type { SourceReference } from "../sources.js";
 import { slug } from "./extensions-api.js";
@@ -29,8 +30,10 @@ export async function normalizeSources(value: unknown, limit = 64, pathLimit = 4
       throw new RequestError(400, "Each source needs an absolute file or folder path.");
     }
     let resolved: string;
-    try { resolved = await realpath(item.path); }
+    // Resolved with its exact bytes: Node would take a folder with a similar name for one that is not valid UTF-8.
+    try { resolved = item.path.isWellFormed() ? await realPath(item.path) : item.path; }
     catch { throw new RequestError(400, "A selected source no longer exists."); }
+    if (!resolved.isWellFormed()) throw new RequestError(400, "Source paths must be valid UTF-8.");
     const info = await stat(resolved);
     const kind = info.isDirectory() ? "folder" : info.isFile() ? "file" : undefined;
     if (!kind || (item.kind !== undefined && item.kind !== kind)) throw new RequestError(400, "Sources must be regular files or folders.");

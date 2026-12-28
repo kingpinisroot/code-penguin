@@ -41,7 +41,7 @@ export class PathSafetyError extends Error {
 }
 
 /** Node would open the name with U+FFFD instead, which can be another file. */
-function assertTextPath(target: string, input: string): void {
+export function assertTextPath(target: string, input: string): void {
   if (!target.isWellFormed()) {
     throw new PathSafetyError(`File tools cannot use a path that is not valid UTF-8: ${JSON.stringify(input)}`);
   }
@@ -57,6 +57,7 @@ export interface TextEntry { name: string; isFile(): boolean; isDirectory(): boo
 
 /** The entries of a folder without those whose name is not valid UTF-8: a tool could neither show nor open them. */
 export async function readTextEntries(directory: string): Promise<TextEntry[]> {
+  assertTextPath(directory, directory);
   const entries = await fs.readdir(directory, { withFileTypes: true, encoding: "buffer" });
   return entries.filter(({ name }) => isUtf8(name)).map((entry) => ({ name: entry.name.toString(),
     isFile: () => entry.isFile(), isDirectory: () => entry.isDirectory(), isSymbolicLink: () => entry.isSymbolicLink() }));

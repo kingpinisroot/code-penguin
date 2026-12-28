@@ -4,7 +4,7 @@ import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import type { AgentSource } from "../sources.js";
 import { realPath } from "../sandbox/path-bytes.js";
-import { readTextEntries } from "./fsutil.js";
+import { assertTextPath, readTextEntries } from "./fsutil.js";
 import { readBoundedFile } from "../util/fsx.js";
 import { isInside } from "../util/pathContainment.js";
 
@@ -47,6 +47,7 @@ function sourceById(sourceId: string, sources: AgentSource[] | undefined): Agent
   if (typeof sourceId !== "string") throw new Error("sourceId must be a string");
   const source = sources?.find((item) => item.id === sourceId);
   if (!source) throw new Error(`Unknown source: ${sourceId}`);
+  assertTextPath(source.path, source.path);
   return source;
 }
 
