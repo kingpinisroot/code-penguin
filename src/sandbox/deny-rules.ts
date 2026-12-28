@@ -69,3 +69,16 @@ export function entryRules(rules: DenyRules, workspace: string, home: string): (
       (isDenied(rules, `${workspace}/${relative}`, home) || isDenied(rules, relative, home));
   };
 }
+
+/** `isDenied` for the entries of a walk outside the project, by their absolute path only. */
+export function treeRules(rules: DenyRules, home: string): (folder: string) => (name: string) => boolean {
+  const byFolder = new Map<string, Set<string>>();
+  for (const denied of rules.paths) {
+    const names = byFolder.get(path.dirname(denied)) ?? new Set<string>();
+    byFolder.set(path.dirname(denied), names.add(path.basename(denied)));
+  }
+  return (folder) => {
+    const paths = byFolder.get(folder);
+    return (name) => (deniedName(rules, name) || !!paths?.has(name)) && isDenied(rules, path.join(folder, name), home);
+  };
+}

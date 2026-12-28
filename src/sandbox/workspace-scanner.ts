@@ -3,7 +3,8 @@
 // Fails closed: a scan counts only when the worker reported a complete one. A worker that cannot start, throws, exits or
 // answers with anything else makes `scan` reject, and the command does not run.
 import { Worker } from "node:worker_threads";
-import type { HardlinkGroups, ScanEvent, ScanFailure, ScanReport, ScanRequest } from "./workspace-scan.js";
+import type { HardlinkGroups } from "./link-masks.js";
+import type { ScanEvent, ScanFailure, ScanReport, ScanRequest } from "./workspace-scan.js";
 import { scanWorkerSource } from "./workspace-scan-worker-source.js";
 
 /** Scans at the same time; further ones wait. Each blocks one thread, as many as Node's own file system pool has. */
