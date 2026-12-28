@@ -376,7 +376,7 @@ function exposedTrees(folders: readonly MountedPath[], files: MountedPath[], lin
     ...(linked ? { git: { common: linked.common, admin: linked.admin } } : {}) };
 }
 
-type BindRoot = (source: string, destination: string, expected: Identity, writable?: boolean) => Promise<void>;
+type BindRoot = (source: string, destination: string, expected: Identity, writable?: boolean, mounts?: string[]) => Promise<void>;
 /** Git folders the sandbox protects; a project with more cannot run shell commands. */
 const MAX_GIT_FOLDERS = 128;
 // Each exec still spends time on the main thread starting the child.
@@ -642,10 +642,21 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
       await protect(folder, true);
       covered.push(folder);
     }
-    for (const file of new Set(includes)) {
-      const present = inside(workspace, file) && !covered.some((done) => inside(done, file)) &&
-        await fs.lstat(fsPath(file)).then(() => true, () => false);
-      if (present) await protect(file, false);
+    for (const file of [...new Set(includes)].sort((a, b) => a.length - b.length)) {
+      if (file === workspace || !inside(workspace, file) || covered.some((done) => inside(done, file))) continue;
+      const info = await fs.lstat(fsPath(file), { bigint: true }).catch(() => undefined);
+      if (!info?.isDirectory()) {
+        if (info) await protect(file, false);
+        continue;
+      }
+      // Git takes nothing from a folder, but it would from a file in its place: a mount point cannot be replaced.
+      // It goes above the last mount around the folder and below those inside. A hidden or read-only place needs none.
+      const visible = visibleOf(file);
+      const around = args.findLastIndex((arg) => inside(VISIBLE_WORKSPACE, arg) && inside(arg, visible));
+      if (masked.has(visible) || args[around] === visible || args[around - 1] === "--remount-ro") continue;
+      const mount: string[] = [];
+      await bindRoot(file, visible, info, true, mount);
+      args.splice(around + 1, 0, ...mount);
     }
     if (covered.length && hardlinks.size) {
       // A read-only mount protects a name, not another link to its inode. Refuse multiply-linked files

@@ -94,7 +94,8 @@ function parseSanitized(content: Buffer, signal?: AbortSignal): Promise<Sanitize
     GIT_CONFIG_GLOBAL: "/dev/null", HOME: "/nonexistent" };
   return new Promise((resolve, reject) => {
     const child = execFile("git", ["config", "--file", "-", "--no-includes", "--null", "--list"],
-      { env, encoding: "buffer", timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, ...(signal ? { signal } : {}) },
+      // Git reads the configuration around its working directory first and fails when that has a mistake.
+      { cwd: "/", env, encoding: "buffer", timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, ...(signal ? { signal } : {}) },
       (error, stdout) => {
         // An empty or unreadable file yields an empty config: Git inside the sandbox then sees no settings.
         if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
