@@ -9,6 +9,7 @@ import { isInside } from "../util/pathContainment.js";
 import { treeRules } from "./deny-rules.js";
 import type { FolderRecord } from "./launch-check.js";
 import { maskExposedLinks, type HardlinkGroups, type ProjectLinks } from "./link-masks.js";
+import type { MountBudget } from "./mount-budget.js";
 import { walkTree } from "./tree-walk.js";
 import type { ScanEvent, ScanRequest } from "./workspace-scan.js";
 
@@ -34,7 +35,7 @@ const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}:${ino}`
 
 /** `deniedLinks` holds the inodes the project's own walk hid by name although they have further names. */
 export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, project: ProjectLinks,
-  deniedLinks: Set<string>, events: ScanEvent[], walked?: FolderRecord) {
+  deniedLinks: Set<string>, budget: MountBudget, events: ScanEvent[], walked?: FolderRecord) {
   const { workspace, rules, home } = request;
   const rulesFor = treeRules(rules, home);
   const sizes = new Map<string, number>();
@@ -98,6 +99,7 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
 
   function hide(host: string, directory: boolean): false {
     events.push({ kind: "hide", host, directory });
+    budget.spendMask(directory, budget.exposedViews);
     return false;
   }
 
@@ -140,5 +142,5 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
     if (found.length) files.set(host, found);
   }
   maskExposedLinks({ files, sizes, ...(trees.git ? { objects: path.join(trees.git.common.host, "objects") } : {}),
-    anchors: [...mounted.keys(), ...granted] }, project, events);
+    anchors: [...mounted.keys(), ...granted] }, project, budget, events);
 }

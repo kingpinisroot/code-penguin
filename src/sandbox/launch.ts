@@ -11,6 +11,7 @@ import path from "node:path";
 import type { Duplex, Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { FolderCheck, MountCheck, WalkedFolders } from "./launch-check.js";
+import { MAX_LAUNCH_OPTIONS } from "./mount-budget.js";
 import type { MountViews } from "./mount-views.js";
 import { nativeFs as fs } from "./native-fs.js";
 import { fsPath } from "./path-bytes.js";
@@ -135,6 +136,12 @@ export async function holdSandbox({ command, argv, args, handles, data, variable
   if (args.at(-1) !== "--") throw new Error("Incomplete sandbox options.");
   const options = ["--info-fd", String(infoFd), ...args.slice(0, -1), ...variables,
     "--file", String(mountedFd), MOUNTED, "--perms", "0555", "--file", String(startFd), START];
+  const line = ["--args", "4", "--", START, command, ...argv];
+  if (options.length + line.length >= MAX_LAUNCH_OPTIONS) {
+    throw new Error(`This project needs more protection than one command can have: ${options.length + line.length} Bubblewrap options, and ${MAX_LAUNCH_OPTIONS} is the limit. ` +
+      "Many protected files, Git repositories or included Git configuration files cause this, and each counts again at every place that shows it. " +
+      "Open a smaller folder, or take folders around the project out of sandbox.readPaths.");
+  }
   if (options.some((argument) => argument.includes("\0"))) throw new Error("Invalid NUL in sandbox options.");
   const configuration = fsPath(options.join("\0") + "\0");
   const mountedData = data.map(fsPath);
@@ -143,7 +150,7 @@ export async function holdSandbox({ command, argv, args, handles, data, variable
   const mountFds = handles.map(({ fd }) => fd);
   const empty = await fs.open("/dev/null", constants.O_RDONLY);
   handles.push(empty);
-  const child = spawn(BWRAP, ["--args", "4", "--", START, command, ...argv], {
+  const child = spawn(BWRAP, line, {
     stdio: [stdin, "pipe", "pipe", "pipe", "pipe", empty.fd, ...mountFds, ...mountedData.map((content) => content === "" ? empty.fd : "pipe" as const),
       "pipe", "pipe", "pipe"],
     env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },

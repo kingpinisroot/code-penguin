@@ -10,6 +10,7 @@ import { scanExposedTrees, type ExposedTrees } from "./exposed-trees.js";
 import { isGitFolder } from "./git-execution.js";
 import { FolderRecord, type WalkedFolders } from "./launch-check.js";
 import { maskProjectLinks, type HardlinkGroups } from "./link-masks.js";
+import { MountBudget, type MountPlan } from "./mount-budget.js";
 import { nativeFsSync as fs } from "./native-fs.js";
 import { fsPath } from "./path-bytes.js";
 import { walkTree, type OpenFolder } from "./tree-walk.js";
@@ -35,6 +36,8 @@ export interface ScanRequest {
   exposed?: ExposedTrees;
   /** For all of them together. */
   maxExposedEntries?: number;
+  /** Decides how many files are hidden one by one; without it only their number counts. */
+  mounts?: MountPlan;
   /** Report every walked folder, for the check before the command starts (launch-check.ts). */
   record?: boolean;
 }
@@ -73,6 +76,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
   const rulesFor = entryRules(request.rules, workspace, request.home);
   const gitFolders = new Set<OpenFolder>();
   const walked = request.record ? new FolderRecord() : undefined;
+  const budget = new MountBudget(request.mounts);
   let entries = 0;
 
   function open(folder: OpenFolder) {
@@ -112,6 +116,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
     } else if (denied || !directory && !info.isFile()) {
       if (!directory && info.nlink > 1n) deniedLinks.add(`${info.dev}:${info.ino}`);
       events.push({ kind: "mask", relative, directory });
+      budget.spendMask(directory, budget.projectViews);
     } else if (directory) return true;
     else if (info.nlink > 1n) {
       const key = `${info.dev}:${info.ino}`;
@@ -133,8 +138,9 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
       hold: (folder) => gitFolders.has(folder),
       close: ({ relative, names }) => { listings.set(relative, names); } });
     const project = { workspace, cwd, hardlinks, listings };
-    maskProjectLinks(project, events);
-    if (request.exposed) scanExposedTrees(request, request.exposed, project, deniedLinks, events, walked);
+    budget.spendGitFolders(gitFolders.size + (request.exposed?.git ? 2 : 0));
+    maskProjectLinks(project, budget, events);
+    if (request.exposed) scanExposedTrees(request, request.exposed, project, deniedLinks, budget, events, walked);
     if (walked) events.push({ kind: "walked", folders: walked.result() });
     return { events, hardlinks };
   } catch (error) {

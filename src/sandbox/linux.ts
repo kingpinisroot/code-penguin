@@ -16,6 +16,7 @@ import type { ExposedTrees, MountedPath } from "./exposed-trees.js";
 import type { WalkedFolders } from "./launch-check.js";
 import { BWRAP, holdSandbox, mountsInHostFolders, type HeldSandbox, type LaunchRecord, type ToolChild } from "./launch.js";
 import type { HardlinkGroups } from "./link-masks.js";
+import { MAX_LAUNCH_OPTIONS, type MountPlan } from "./mount-budget.js";
 import { MountViews, outermostMasks } from "./mount-views.js";
 import { workspaceScanner, type WorkspaceScanner } from "./workspace-scanner.js";
 
@@ -23,6 +24,8 @@ const VISIBLE_WORKSPACE = "/workspace";
 const MAX_ENTRIES = 150_000;
 /** For all host folders next to the project together: toolchains and package caches are larger than projects. */
 const MAX_EXPOSED_ENTRIES = 500_000;
+/** Bubblewrap options besides mounts and masks: the command itself, parent folders, the start script. */
+const OTHER_OPTIONS = 300;
 
 export const LINUX_ISOLATION = {
   namespaces: ["user", "mount", "PID", "IPC", "UTS", "cgroup"],
@@ -218,6 +221,15 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     else hostMasks.set(host, directory);
   };
 
+  /** At how many places the sandbox shows a host path, once the linked repository is mounted at its own path as well. */
+  const viewsOf = (host: string) => new Set([...views.placesOf(host), ...(linked && inside(linked.common.host, host) ? [host] : [])]).size;
+  const others = [...folders, ...(linked ? [linked.common, linked.admin] : [])];
+  const mountPlan: MountPlan = {
+    options: MAX_LAUNCH_OPTIONS - OTHER_OPTIONS - args.length - pluginMounts.length - 3 * Object.keys(options.toolEnvironment ?? {}).length,
+    // A runtime inside the project shows a part of it once more.
+    projectViews: Math.max(...[workspace, ...(options.runtimeMounts ?? []).map(({ source }) => source).filter((source) => inside(workspace, source))].map(viewsOf)),
+    exposedViews: Math.max(1, ...others.map(({ host }) => viewsOf(host))),
+  };
   const checkouts = new Set([workspace]);
   const gitFolders: Array<{ relative: string; names: string[] }> = [];
   const writableGit = options.mode === "workspace-write";
@@ -228,7 +240,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     workspace, dev: workspaceInfo.dev, ino: workspaceInfo.ino, cwd, rules: options.denyRules, home: homedir(),
     protectGit: writableGit, maxEntries: MAX_ENTRIES, maxGitFolders: MAX_GIT_FOLDERS,
     exposed: exposedTrees(folders, files, linked, covered), maxExposedEntries: MAX_EXPOSED_ENTRIES,
-    ...(record ? { record: true } : {}),
+    mounts: mountPlan, ...(record ? { record: true } : {}),
   }, options.signal, async (event) => {
     if (event.kind === "walked") {
       walked = event.folders;

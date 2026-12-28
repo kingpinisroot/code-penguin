@@ -6,12 +6,10 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
 import { isGitFolder } from "./git-execution.js";
+import type { MountBudget } from "./mount-budget.js";
 import { nativeFsSync as fs } from "./native-fs.js";
 import { fsPath, pathText } from "./path-bytes.js";
 import type { ScanEvent } from "./workspace-scan.js";
-
-/** Above this many external hard links, group masks: dependency folders together, Git stores within one shared budget. */
-const MANY_LINK_MASKS = 1_000;
 
 /** Files with several hard links, by inode: how many links exist, and which of them lie in the walked tree. */
 export type HardlinkGroups = ReadonlyMap<string, { links: number; paths: string[] }>;
@@ -69,8 +67,11 @@ function smallText(target: string): string | undefined {
   }
 }
 
-/** Mask the project's files with a hard link outside the project (or in a place the walk masks). */
-export function maskProjectLinks({ workspace, cwd, hardlinks, listings }: ProjectLinks, events: ScanEvent[]) {
+/**
+ * Mask the project's files with a hard link outside the project (or in a place the walk masks). Above the budget masks
+ * are grouped: dependency folders together, and Git stores as a whole.
+ */
+export function maskProjectLinks({ workspace, cwd, hardlinks, listings }: ProjectLinks, budget: MountBudget, events: ScanEvent[]) {
   const masks = new Map<string, boolean>();
   for (const { links, paths } of hardlinks.values()) {
     if (links === paths.length) continue;
@@ -93,7 +94,7 @@ export function maskProjectLinks({ workspace, cwd, hardlinks, listings }: Projec
     files.push(relative);
     masks.delete(relative);
   }
-  if (masks.size > MANY_LINK_MASKS) {
+  if (masks.size > budget.singles(budget.projectViews, gitMasks.size)) {
     // Per-file mounts are costly in dependency stores full of external hard links.
     for (const [folder, names] of listings) {
       if (!folder || !names.length || isInside(path.join(workspace, folder), cwd) ||
@@ -102,16 +103,22 @@ export function maskProjectLinks({ workspace, cwd, hardlinks, listings }: Projec
       masks.set(folder, true);
     }
   }
-  for (const [relative, directory] of masks) events.push({ kind: "mask", relative, directory });
+  for (const [relative, directory] of masks) {
+    events.push({ kind: "mask", relative, directory });
+    budget.spendMask(directory, budget.projectViews);
+  }
   if (!gitMasks.size) return;
-  // Bubblewrap refuses more than 9,000 arguments, so all stores share one budget of single masks.
+  // All stores share one budget of single masks.
   // The smallest stores keep their other objects readable; the rest are hidden as a whole.
   const folded = new Set<string>();
+  const limit = budget.singles(budget.projectViews, gitMasks.size);
   let single = 0;
   for (const [git, files] of [...gitMasks].sort(([, a], [, b]) => a.length - b.length)) {
-    if (single + files.length > MANY_LINK_MASKS) folded.add(git);
+    if (single + files.length > limit) folded.add(git);
     else single += files.length;
   }
+  budget.spendMask(false, budget.projectViews, single);
+  budget.spendMask(true, budget.projectViews, folded.size);
   const current = currentCheckout(workspace, cwd, listings);
   // Keep enclosing store masks last, even if a repository is nested inside another object store.
   for (const [git, files] of [...gitMasks].sort(([a], [b]) => b.length - a.length)) {
@@ -141,7 +148,8 @@ export interface ExposedLinks {
  * Mask files outside the project. Few are hidden one by one. Many are hidden with the folder they lie in: the linked
  * repository's object store as a whole, elsewhere first folders without any other entry, then those with the most links.
  */
-export function maskExposedLinks({ files, sizes, objects, anchors }: ExposedLinks, project: ProjectLinks, events: ScanEvent[]) {
+export function maskExposedLinks({ files, sizes, objects, anchors }: ExposedLinks, project: ProjectLinks, budget: MountBudget, events: ScanEvent[]) {
+  const limit = budget.masks(budget.exposedViews);
   const masks = new Map<string, boolean>();
   const trees: string[] = [];
   for (const [tree, found] of files) {
@@ -150,7 +158,7 @@ export function maskExposedLinks({ files, sizes, objects, anchors }: ExposedLink
     for (const host of others) masks.set(host, false);
     if (others.length) trees.push(tree);
     if (!shared.length) continue;
-    const wholeStore = shared.length > MANY_LINK_MASKS;
+    const wholeStore = shared.length > limit;
     if (wholeStore) masks.set(objects!, true);
     else for (const host of shared) masks.set(host, false);
     // The project itself is the linked worktree, unless the command runs in another repository inside it.
@@ -161,7 +169,7 @@ export function maskExposedLinks({ files, sizes, objects, anchors }: ExposedLink
   const kept = new Set<string>();
   for (const anchor of anchors) for (let host = anchor; !kept.has(host); host = path.dirname(host)) kept.add(host);
   for (const complete of [true, false]) {
-    while (masks.size > MANY_LINK_MASKS) {
+    while (masks.size > limit) {
       const groups = new Map<string, string[]>();
       for (const host of masks.keys()) {
         const folder = path.dirname(host);
@@ -174,13 +182,13 @@ export function maskExposedLinks({ files, sizes, objects, anchors }: ExposedLink
         .sort(([, a], [, b]) => b.length - a.length);
       if (!foldable.length) break;
       for (const [folder, hosts] of foldable) {
-        if (masks.size <= MANY_LINK_MASKS) break;
+        if (masks.size <= limit) break;
         for (const host of hosts) masks.delete(host);
         masks.set(folder, true);
       }
     }
   }
-  if (masks.size > MANY_LINK_MASKS) {
+  if (masks.size > limit) {
     throw new Error(`The folders ${[...files.keys()].join(", ")} hold too many files with hard links elsewhere for the sandbox to hide. ` +
       "Remove them from sandbox.readPaths and sandbox.runtimeExecutables, or install their contents as copies.");
   }
