@@ -370,6 +370,13 @@ const MAX_GIT_FOLDERS = 128;
 // Each exec still spends time on the main thread starting the child.
 const GIT_QUERY_BATCH = 2;
 const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
+/**
+ * Where a worktree lies according to the repository, in a sandbox that may write. The worktree's `.git` file is a mount
+ * point: `git worktree remove` would delete the files and then fail with it. `git worktree prune` and `git gc` would
+ * delete the administrative files of every worktree they cannot see. Git refuses to touch a worktree whose `.git` is an
+ * (empty) folder, before it changes anything, and leaves its administrative files alone.
+ */
+const OTHER_WORKTREES = "/worktrees-are-managed-outside-the-sandbox";
 
 /** Config text read without following links; undefined when the file does not exist. */
 async function readGitConfig(file: string, relative: string, writable = false): Promise<Buffer | undefined> {
@@ -508,24 +515,28 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
   masked: ReadonlyMap<string, boolean>, bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
   const contents: Array<[string, string]> = [];
   const covered: string[] = [];
+  const stands = new Set<string>();
   const visibleOf = (host: string) => inside(workspace, host) ? path.join(VISIBLE_WORKSPACE, path.relative(workspace, host)) : host;
-  const protect = async (host: string, directory: boolean) => {
+  /** What is to be protected; undefined when it does not exist. Refuses links and files that have further names. */
+  const inspect = async (host: string, directory: boolean) => {
     const info = await fs.lstat(fsPath(host), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
-    const visible = visibleOf(host);
-    if (!info) {
-      // An empty read-only folder, so no hook can be added during the command. A read-only mount has no place for it and no need.
-      if (directory && writable) args.push("--tmpfs", visible, "--remount-ro", visible);
-      return;
-    }
+    if (!info) return undefined;
     if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) {
       throw new Error(`Git metadata in the project is a link or has an unexpected type: ${path.relative(workspace, host)}`);
     }
     if (writable && !directory && info.nlink > 1n) {
       throw new Error("Git metadata in the project has multiple hard links.");
     }
-    await bindRoot(host, visible, info);
+    return info;
+  };
+  const protect = async (host: string, directory: boolean) => {
+    const info = await inspect(host, directory);
+    const visible = visibleOf(host);
+    if (info) await bindRoot(host, visible, info);
+    // An empty read-only folder, so no hook can be added during the command. A read-only mount has no place for it and no need.
+    else if (directory && writable) args.push("--tmpfs", visible, "--remount-ro", visible);
   };
   for (const { host: folder, label: relative, names, top, otherCheckout } of folders) {
     signal?.throwIfAborted();
@@ -582,9 +593,19 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
       // info/attributes can switch on filters from the host configuration, so the whole folder is read-only.
       await protect(path.join(folder, "info"), true);
     }
-    for (const name of ["gitdir", "commondir"]) {
-      if (names.includes(name)) await protect(path.join(folder, name), false);
-    }
+    if (names.includes("commondir")) await protect(path.join(folder, "commondir"), false);
+    const backLink = path.join(folder, "gitdir");
+    if (names.includes("gitdir") && writable && names.includes("commondir") && !masked.has(visibleOf(backLink))) {
+      if (!await inspect(backLink, false)) continue;
+      // Git finds the worktree by the end of its path. Two with the same path would count as duplicates and be pruned.
+      const place = path.dirname(path.resolve(folder, await readSmall(backLink) ?? "gitdir"));
+      const root = [workspace, VISIBLE_WORKSPACE].find((base) => base !== place && inside(base, place));
+      let stand = path.join(OTHER_WORKTREES, root ? path.relative(root, place) : path.basename(folder), ".git");
+      if (stands.has(stand)) stand = path.join(path.dirname(stand), path.basename(folder), ".git");
+      stands.add(stand);
+      args.push("--dir", stand);
+      contents.push([`${stand}\n`, visibleOf(backLink)]);
+    } else if (names.includes("gitdir")) await protect(backLink, false);
   }
   if (writable) {
     // What the host's Git uses beyond these config files: a hooks folder from the user's own configuration, one of a

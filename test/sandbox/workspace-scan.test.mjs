@@ -83,8 +83,8 @@ const cases = [
   ["a FIFO and a socket", { "a/pipe": { hard: () => outsideFile("fifo") }, sock: { hard: () => outsideFile("socket") } }, {}, { mounts: "/workspace/a/pipe" }],
   ["a repository", { ...repository(".git"), file: "1" }, {}, { mounts: "/workspace/.git" }],
   ["a repository, read-only", repository(".git"), { mode: "read-only" }, { mounts: "/workspace" }],
-  ["nested, bare and worktree repositories", { ...repository(".git"), ...repository("a/b/.git"), ...repository("bare.git"), ...repository("hidden", { config: undefined }),
-    ".git/worktrees/w/HEAD": "x", ".git/worktrees/w/commondir": "../..\n", ".git/worktrees/w/gitdir": "/nowhere/.git\n" }, {}, { mounts: "/workspace/.git/worktrees/w" }],
+  ["nested and bare repositories", { ...repository(".git"), ...repository("a/b/.git"), ...repository("bare.git"), ...repository("hidden", { config: undefined }) }, {},
+    { mounts: "/workspace/bare.git" }],
   ["the project is a bare repository", { HEAD: "ref: refs/heads/main\n", objects: dir, refs: dir, config: "" }, {}, { mounts: "/workspace/config" }],
   ["a .git file", { "sub/.git": "gitdir: ../nowhere\n" }, {}, { mounts: "/workspace/sub/.git" }],
   // Git itself has to answer here: only it knows the hooks folder of a checkout whose Git folder lies elsewhere.

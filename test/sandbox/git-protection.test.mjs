@@ -435,6 +435,50 @@ test("the first command in a fresh linked worktree works in read-only mode and l
   }
 });
 
+test("worktrees are never removed or pruned halfway from inside the sandbox", async (t) => {
+  const main = await setup(t);
+  host(main.workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    "commit", "--allow-empty", "-qm", "base");
+  // One worktree a command made in the project, two the user made in there, and one that is a project itself.
+  const made = await run(main, "git worktree add -q -b inside nested/inside && cp -r .git/hooks /tmp/x");
+  assert.equal(made.exitCode, 0, made.stderr);
+  host(main.workspace, "worktree", "add", "-q", "-b", "absolute", join(main.workspace, "absolute"));
+  host(main.workspace, "worktree", "add", "-q", "-b", "relative", "--relative-paths", join(main.workspace, "relative"));
+  const chat = join(main.workspace, "../chat");
+  host(main.workspace, "worktree", "add", "-q", "-b", "chat", chat);
+  const worktrees = [["nested/inside", main], ["absolute", main], ["relative", main], [".", { workspace: chat, sandbox: new SandboxManager("workspace-write", [], chat) }]];
+  const admin = join(main.workspace, ".git/worktrees");
+  const state = () => ["inside", "absolute", "relative", "chat"].map((name) => ["HEAD", "commondir", "gitdir", "index"]
+    .map((file) => nativeFsSync.readFileSync(join(admin, name, file), "latin1")));
+  for (const [name, context] of worktrees) await writeFile(join(context.workspace, name, "work.txt"), "unsaved work\n");
+  const before = state();
+  for (const [name, context] of worktrees) {
+    const visible = join("/workspace", name);
+    for (const command of [`git worktree remove '${name}'`, `git worktree remove -f -f '${visible}'`, `git worktree move '${name}' elsewhere`,
+      `git worktree remove -f -f '${name.split("/").at(-1)}'`]) {
+      const result = await run(context, command);
+      assert.notEqual(result.exitCode, 0, command);
+      assert.doesNotMatch(result.stderr, /busy/, command);
+      assert.equal(await readFile(join(context.workspace, name, "work.txt"), "utf8"), "unsaved work\n", command);
+    }
+    const cleaned = await run(context, "git worktree prune --expire=now && git gc -q --prune=now");
+    assert.equal(cleaned.exitCode, 0, cleaned.stderr);
+    assert.deepEqual(state(), before, `${name}: no administrative file is lost`);
+    // Its .git file names a host path that the sandbox does not have.
+    if (name === "absolute") continue;
+    const used = await run(context, `cd '${visible}' && git status --porcelain && git add work.txt && git commit -qm 'in ${name}' && git switch -q -c 'new-${name.length}' && git log --format=%s -1`);
+    assert.equal(used.exitCode, 0, used.stderr);
+    assert.match(used.stdout, new RegExp(`\\?\\? work\\.txt\\n(?:.*\\n)*in ${name.replace(".", "\\.")}\\n$`));
+    before.splice(0, before.length, ...state());
+  }
+  const refused = await run(main, "git worktree remove nested/inside");
+  assert.match(refused.stderr, /\/worktrees-are-managed-outside-the-sandbox\/nested\/inside/);
+  // Outside, and for a worktree that was only made during the command, everything works as usual.
+  host(main.workspace, "worktree", "remove", "--force", join(main.workspace, "relative"));
+  const temporary = await run(main, "git worktree add -q --detach temporary && git worktree remove temporary && ! test -e temporary");
+  assert.equal(temporary.exitCode, 0, temporary.stderr);
+});
+
 test("linked Git mounts and a second view of a worktree preserve read-root deny masks", async (t) => {
   const main = await setup(t);
   host(main.workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
