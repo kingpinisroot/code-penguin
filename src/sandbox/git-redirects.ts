@@ -5,11 +5,14 @@
 //    names. A complete repository has none, so a stand-in keeps the place: `.` names the same folder again, with which
 //    Git works as before (`git rev-parse --git-common-dir` prints an absolute path). In a few repositories it would make
 //    a difference; there a file the command made is removed as soon as the command has ended.
-// 2. A Git folder that Git does not recognize any more. It then looks whether the folder around it is a repository
+// 2. A file that the configuration includes, or would include on another branch, and that does not exist. A stand-in
+//    without any settings keeps the place.
+// 3. A Git folder that Git does not recognize any more. It then looks whether the folder around it is a repository
 //    itself, and that is the project. The command has to be able to replace HEAD, for `git checkout`, so this is put
 //    right after the command as well.
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { isInside } from "../util/pathContainment.js";
 import { firstLine } from "./git-config-files.js";
 import type { RepositoryLayout } from "./git-metadata.js";
 import { nativeFsSync as fs } from "./native-fs.js";
@@ -40,6 +43,9 @@ interface Known {
 }
 
 const SAME_FOLDER = ".\n";
+const NO_SETTINGS = `# Placeholder of Code Penguin, only here while a command runs in the sandbox. Git includes this file in its
+# configuration, so the command must not create it. It disappears when the command ends.
+`;
 const OWNER = 0o700;
 /** Git looks at the first 255 bytes only, and these four characters are all it takes for space. */
 const VALID_HEAD = /^(?:ref:[ \t\r\n]*refs\/|[0-9a-f]{40}(?:[0-9a-f]{24})?(?:[ \t\r\n]|$))/;
@@ -100,12 +106,28 @@ function restoreMode(place: string, mode: number): boolean {
   }
 }
 
-/** Whether a file can be created here. If not, a command could still change permissions. */
+/** Whether nothing but a placeholder, perhaps another sandbox's, is at the place of an included file. */
+export const isPlaceholder = (file: string): boolean => isStandIn({ path: file, content: NO_SETTINGS });
+
+/** Lines for a gitignore file that hide these files in the checkouts around them. */
+export function ignoreLines(files: Iterable<string>, checkouts: readonly string[]): string {
+  const lines = new Set<string>();
+  for (const file of files) for (const checkout of checkouts) {
+    if (!isInside(checkout, file)) continue;
+    const relative = path.relative(checkout, file);
+    if (relative.split(path.sep)[0] !== ".git" && !relative.includes("\n")) lines.add(`/${relative.replace(/[\\*?[\]]|\s$/g, "\\$&")}\n`);
+  }
+  return [...lines].join("");
+}
+
+/** Whether a file can be created here, perhaps in folders that are still missing. If not, a command could still change permissions. */
 function isWritable(folder: string): boolean {
   try {
     fs.accessSync(fsPath(folder), fs.constants.W_OK | fs.constants.X_OK);
     return true;
-  } catch { return false; }
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" && isWritable(path.dirname(folder));
+  }
 }
 
 /** Remove what a command put at a place. The contents of a folder can resist, but not its name. */
@@ -120,6 +142,8 @@ function discard(file: string): void {
 export class GitRedirects {
   private readonly standIns = new StandIns();
   private readonly known = new Map<string, Known>();
+  /** Included files that did not exist before the command: what messages call them, and whether a stand-in keeps their place. */
+  private readonly included = new Map<string, { label: string; occupied: boolean }>();
 
   /** Where a file was put for this sandbox. */
   get paths(): string[] { return this.standIns.paths; }
@@ -140,6 +164,17 @@ export class GitRedirects {
       }
       if (occupied) wanted.push(standIn);
       this.remember(repository, occupied);
+    }
+    return this.standIns.claim(wanted);
+  }
+
+  /** The same for included files that do not exist. `missing` maps their host paths to what messages call them. */
+  async prepareIncluded(missing: ReadonlyMap<string, string>): Promise<Map<string, string>> {
+    const wanted = [];
+    for (const [file, label] of missing) {
+      const occupied = isWritable(path.dirname(file));
+      this.included.set(file, { label, occupied });
+      if (occupied) wanted.push({ path: file, content: NO_SETTINGS });
     }
     return this.standIns.claim(wanted);
   }
@@ -234,6 +269,14 @@ export class GitRedirects {
         discard(file);
         messages.push(`${path.join(label, "commondir")} would have led Git outside the sandbox to another configuration, so it was removed.`);
       });
+    }
+    for (const [file, { label, occupied }] of this.included) {
+      if (occupied ? !replaced.includes(file) : !infoOf(file) || isPlaceholder(file)) continue;
+      // It can also be the user's own, so its content is kept.
+      const aside = [".unchecked", `.unchecked-${randomUUID()}`].find((end) => !infoOf(file + end))!;
+      changeIn(path.dirname(file), () => fs.renameSync(fsPath(file), fsPath(file + aside)));
+      messages.push(`Git includes ${label} in its configuration, so commands must not create it. It appeared while the command ran, without Penguin's placeholder in its place. ` +
+        `It is now called ${label + aside}: check it, and rename it if it is yours.`);
     }
     return messages;
   }

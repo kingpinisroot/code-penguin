@@ -8,7 +8,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { clearGitExecutionCache } from "../../src/sandbox/git-execution.ts";
+import { assertNotGitExecution, clearGitExecutionCache, gitExecutionPaths } from "../../src/sandbox/git-execution.ts";
 import { HookManager } from "../../src/hooks/manager.ts";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { bash } from "../../src/tools/bash.ts";
@@ -312,29 +312,34 @@ test("nothing leads elsewhere after the command where Git would not work with a 
 test("folders in which Penguin cannot create a file do not stop commands and are checked afterwards", { skip: skip || process.getuid?.() === 0 }, async (t) => {
   const { workspace } = setup(t);
   repository(workspace);
-  const folder = path.join(workspace, ".git");
-  fs.chmodSync(folder, 0o555);
+  fs.mkdirSync(path.join(workspace, "tools"));
+  git(workspace, "config", "include.path", "../tools/deep/team.gitconfig");
+  const folders = [".git", "tools"].map((name) => path.join(workspace, name));
+  for (const folder of folders) fs.chmodSync(folder, 0o555);
   assert.deepEqual(await run(workspace, "git status --porcelain; echo fine").then(({ stdout, stderr }) => [stdout, stderr]), ["fine\n", ""]);
-  const { stderr } = await run(workspace, `chmod 755 .git; ${redirect(".git")}`);
+  const { stderr } = await run(workspace, `chmod 755 .git tools; ${redirect(".git")}\n mkdir -p tools/deep; printf '[alias]\\n\\tplanted = status\\n' > tools/deep/team.gitconfig`);
   assert.equal(planted(workspace), undefined);
   assert.match(stderr, /\.git\/commondir would have led .* removed/);
-  fs.chmodSync(folder, 0o755);
+  assert.match(stderr, /team\.gitconfig\.unchecked/);
+  for (const folder of folders) fs.chmodSync(folder, 0o755);
 });
 
 test("a command cannot keep Penguin from putting things right by taking its permissions away", { skip }, async (t) => {
   for (const [name, command] of Object.entries({
-    "planted file": `chmod 755 .git; ${redirect(".git")}\n chmod 555 .git`,
+    "planted file": `chmod 755 .git tools; ${redirect(".git")}\n printf '[alias]\\n\\tplanted = status\\n' > tools/team.gitconfig; chmod 555 .git tools`,
     "planted folder": "chmod 755 .git; mkdir .git/commondir; touch .git/commondir/file; chmod 0 .git/commondir; chmod 555 .git",
     "missing HEAD": "chmod 755 .git; rm .git/HEAD; mkdir -p .git/HEAD/x; chmod 0 .git/HEAD; chmod 555 .git",
   })) {
     const { workspace } = setup(t);
     repository(workspace);
-    const folder = path.join(workspace, ".git");
-    fs.chmodSync(folder, 0o555);
+    fs.mkdirSync(path.join(workspace, "tools"));
+    git(workspace, "config", "include.path", "../tools/team.gitconfig");
+    const folders = [".git", "tools"].map((folder) => path.join(workspace, folder));
+    for (const folder of folders) fs.chmodSync(folder, 0o555);
     await run(workspace, command);
     assert.equal(planted(workspace), undefined, name);
     assert.equal(git(workspace, "symbolic-ref", "HEAD"), "refs/heads/main", name);
-    assert.equal(fs.statSync(folder).mode & 0o777, 0o555, name);
+    assert.deepEqual(folders.map((folder) => fs.statSync(folder).mode & 0o777), [0o555, 0o555], name);
     execFileSync("chmod", ["-R", "u+rwx", workspace]);
   }
   // Nor from taking its own file away.
@@ -366,4 +371,174 @@ test("a command cannot make the project folder itself the repository", { skip },
   assert.deepEqual([exitCode, stderr], [0, ""]);
   assert.match(fs.readFileSync(path.join(workspace, ".git/HEAD"), "utf8"), /^[0-9a-f]{40}\n$/);
   assert.equal(fs.statSync(path.join(workspace, ".git")).mode & 0o777, 0o750);
+});
+
+/** Tries to put a configuration at `file`, by all means a command has. */
+const plant = (file) => `
+  mkdir -p "$(dirname '${file}')"; printf '[alias]\\n\\tplanted = status\\n' > .planted
+  cp .planted '${file}'; cp .planted .copy; mv -f .copy '${file}'; rm -f '${file}'; ln -s "$PWD/.planted" '${file}'
+  around="$(dirname '${file}')"; [ "$around" = . ] || [ "$around" = .git ] || { mv "$around" "$around.moved"; mkdir -p "$around"; cp .planted '${file}'; }; true`;
+
+/** What the host sees in a project, without what the test's commands made and Bubblewrap's empty mount points. */
+const entries = (folder) => fs.readdirSync(folder, { recursive: true }).map(String).sort()
+  .filter((name) => !/^\.(?:planted|copy|ready|go)|(?:^|\/)(?:config\.worktree|hooks|info|logs|objects|refs|index|HEAD|ORIG_HEAD)(?:\/|$)/.test(name));
+
+const included = {
+  "in the project": { include: (file) => `../${file}`, file: "team.gitconfig" },
+  "with folders that are missing as well": { include: (file) => `../${file}`, file: "tools/git/team.gitconfig" },
+  "in the Git folder": { include: () => "own/more.config", file: ".git/own/more.config" },
+  "by its full path": { include: (file, workspace) => path.join(workspace, file), file: "team.gitconfig" },
+  "through a link outside the project": { include: (file, workspace, temp) => {
+    fs.symlinkSync(workspace, path.join(temp, "alias"));
+    return path.join(temp, "alias", file);
+  }, file: "team.gitconfig" },
+};
+for (const [name, { include, file }] of Object.entries(included)) {
+  test(`a command cannot create a file that the Git configuration includes: ${name}`, { skip }, async (t) => {
+    const { temp, workspace } = setup(t);
+    repository(workspace);
+    git(workspace, "config", "include.path", include(file, workspace, temp));
+    const before = entries(workspace);
+    const command = await during(workspace, plant(file));
+    assert.equal(planted(workspace), undefined, "during the command");
+    assert.match(fs.readFileSync(path.join(workspace, file), "utf8"), /^# .*Penguin/, "it says what it is");
+    const { stderr } = await command.end();
+    assert.match(stderr, /busy|read-only/i);
+    assert.equal(planted(workspace), undefined, "after the command");
+    assert.deepEqual(entries(workspace), before);
+  });
+}
+
+test("a missing file that the user's own configuration includes is protected in every repository", { skip }, async (t) => {
+  const { workspace } = setup(t);
+  repository(workspace);
+  repository(path.join(workspace, "nested"));
+  fs.appendFileSync(path.join(process.env.HOME, ".gitconfig"), `[include]\n\tpath = ${path.join(workspace, "nested/shared.config")}\n`);
+  const before = entries(workspace);
+  const { stderr } = await run(workspace, plant("nested/shared.config"));
+  assert.match(stderr, /busy|read-only/i);
+  assert.equal(present(path.join(workspace, "nested/shared.config")), false);
+  assert.deepEqual(entries(workspace), before);
+});
+
+test("what counts only on another branch is protected as well, because a command can switch to it", { skip }, async (t) => {
+  const { workspace } = setup(t);
+  repository(workspace);
+  git(workspace, "config", "includeIf.onbranch:topic.path", "topic.config");
+  write(path.join(workspace, ".git/topic.config"), "[include]\n\tpath = ../deep/team.gitconfig\n[core]\n\thooksPath = topic-hooks\n");
+  const { stderr } = await run(workspace, `git checkout -q -b topic; ${plant("deep/team.gitconfig")}\n mkdir -p topic-hooks; echo planted > topic-hooks/pre-commit`);
+  assert.match(stderr, /team\.gitconfig.*(busy|read-only)/i);
+  assert.equal(git(workspace, "symbolic-ref", "--short", "HEAD"), "topic");
+  assert.equal(planted(workspace), undefined);
+  assert.equal(git(workspace, "rev-parse", "--git-path", "hooks"), "topic-hooks");
+  assert.equal(present(path.join(workspace, "topic-hooks/pre-commit")), false);
+  assert.throws(() => assertNotGitExecution(workspace, path.join(workspace, "deep/team.gitconfig")), /part of the repository's Git configuration/);
+  assert.throws(() => assertNotGitExecution(workspace, path.join(workspace, "topic-hooks/pre-commit")), /Git runs the hooks/);
+  // Codex keeps commands from creating what is named here and missing.
+  assert.deepEqual([...gitExecutionPaths(workspace)].sort(), ["deep/team.gitconfig", "topic-hooks"].map((name) => path.join(workspace, name)));
+});
+
+test("files that the repository of a linked worktree includes from its Git folder are protected", { skip }, async (t) => {
+  const { temp, workspace } = setup(t);
+  const main = layouts["a linked worktree"](workspace, temp)[0][0];
+  const [missing, existing] = ["own/missing.config", "own/existing.config"].map((name) => path.join(main, ".git", name));
+  for (const file of ["own/missing.config", "own/existing.config", "modules/hidden.config"]) git(main, "config", "--add", "include.path", file);
+  write(existing, "[alias]\n\tkept = status\n");
+  fs.mkdirSync(path.join(main, ".git/modules"));
+  const { stderr } = await run(workspace, `${plant(missing)}\n${plant(existing)}`);
+  assert.match(stderr, /missing\.config.*(busy|read-only)/i);
+  assert.match(stderr, /existing\.config.*(busy|read-only)/i);
+  assert.equal(planted(main), undefined);
+  assert.equal(git(main, "config", "alias.kept"), "status");
+  assert.deepEqual(fs.readdirSync(path.join(main, ".git/own")), ["existing.config"]);
+});
+
+test("a hooks folder is protected wherever a command could write to it", { skip }, async (t) => {
+  const { temp, workspace } = setup(t);
+  const main = layouts["a linked worktree"](workspace, temp)[0][0];
+  const folders = { [path.join(main, ".git/own/hooks")]: [main, workspace], [path.join(temp, "alias/tools/hooks")]: [workspace, workspace] };
+  fs.symlinkSync(workspace, path.join(temp, "alias"));
+  for (const [folder, [owner, checkout]] of Object.entries(folders)) {
+    for (const exists of [true, false]) {
+      git(owner, "config", "core.hooksPath", folder);
+      const hook = path.join(folder, "pre-commit");
+      fs.rmSync(path.dirname(folder), { recursive: true, force: true });
+      if (exists) write(hook, "original");
+      const place = fs.existsSync(path.dirname(folder)) ? fs.realpathSync(path.dirname(folder)) : path.dirname(folder);
+      const inside = path.join(place.startsWith(temp + "/alias") ? path.join(workspace, "tools") : place, "hooks/pre-commit").replace(workspace, "/workspace");
+      const above = path.dirname(path.dirname(inside));
+      await run(checkout, `${plant(inside)}; echo planted > '${inside}'; mv '${above}' '${above}.moved'; mkdir -p '${above}/hooks'; echo planted > '${inside}'`);
+      assert.equal(present(hook) ? fs.readFileSync(hook, "utf8") : undefined, exists ? "original" : undefined, `${folder} ${exists}`);
+      assert.equal(git(checkout, "rev-parse", "--git-path", "hooks"), folder);
+    }
+  }
+  // The whole Git folder as a hooks folder: nothing in it may change, and what is hidden there stays hidden.
+  write(path.join(main, ".git/modules/other/secret"), "hidden value");
+  git(main, "config", "core.hooksPath", path.join(main, ".git"));
+  const { stdout, stderr } = await run(workspace, `echo planted > '${main}/.git/pre-commit'; cat '${main}/.git/modules/other/secret'`);
+  assert.match(stderr, /pre-commit.*read-only/i);
+  assert.equal(stdout, "");
+  assert.equal(present(path.join(main, ".git/pre-commit")), false);
+});
+
+test("an included file in a hidden folder is protected together with the folders around it", { skip }, async (t) => {
+  const { workspace } = setup(t);
+  repository(workspace);
+  fs.mkdirSync(path.join(workspace, "private/.ssh"), { recursive: true });
+  write(path.join(workspace, "conf/.env.local"), "[alias]\n\tkept = status\n");
+  for (const file of ["../private/.ssh/team.gitconfig", "../conf/.env.local", "logs/deep/team.gitconfig"]) git(workspace, "config", "--add", "include.path", file);
+  for (const file of ["private/.ssh/team.gitconfig", "conf/.env.local", ".git/logs/deep/team.gitconfig"]) {
+    await run(workspace, `mv private other; mv conf old; ${plant(file)}`);
+    assert.equal(planted(workspace), undefined, file);
+  }
+  assert.equal(git(workspace, "config", "alias.kept"), "status");
+  assert.deepEqual(fs.readdirSync(path.join(workspace, "private/.ssh")), []);
+  assert.equal(present(path.join(workspace, ".git/logs/deep")), false);
+});
+
+test("Git in the sandbox works around the place of a missing included file", { skip }, async (t) => {
+  const { workspace } = setup(t);
+  repository(workspace);
+  for (const file of ["../team.gitconfig", "../tools/git/[a]*.gitconfig", "own.config"]) git(workspace, "config", "--add", "include.path", file);
+  const { exitCode, stdout, stderr } = await run(workspace, `
+    set -e
+    git status --porcelain; echo two > two.txt; echo three > tools/three.txt; git add -A; git commit -qm work; git show --name-only --format= HEAD; git status --porcelain`);
+  assert.deepEqual([exitCode, stdout, stderr], [0, "tools/three.txt\ntwo.txt\n", ""]);
+  // The folder stays for the file that a command put there.
+  assert.deepEqual(fs.readdirSync(path.join(workspace, "tools")), ["three.txt"]);
+  assert.equal(git(workspace, "status", "--porcelain"), "");
+});
+
+test("a missing included file whose place cannot be kept stops the command", { skip }, async (t) => {
+  for (const block of [(place) => fs.symlinkSync("elsewhere", place), (place) => fs.writeFileSync(place, "")]) {
+    const { workspace } = setup(t);
+    repository(workspace);
+    fs.mkdirSync(path.join(workspace, "elsewhere"));
+    git(workspace, "config", "include.path", "../tools/team.gitconfig");
+    block(path.join(workspace, "tools"));
+    await assert.rejects(run(workspace, "touch ran"), /a link or has an unexpected type: tools/);
+    assert.equal(present(path.join(workspace, "ran")), false);
+    assert.deepEqual(fs.readdirSync(path.join(workspace, "elsewhere")), []);
+  }
+});
+
+test("what the user writes to such a file during a command stays, and what nobody can vouch for is set aside", { skip }, async (t) => {
+  const { workspace } = setup(t);
+  repository(workspace);
+  git(workspace, "config", "include.path", "../team.gitconfig");
+  const place = path.join(workspace, "team.gitconfig"), own = "[alias]\n\town = status\n";
+  const first = await during(workspace, "true", "one"), second = await during(workspace, "true", "two");
+  fs.writeFileSync(place, own);
+  assert.equal((await first.end()).stderr, "");
+  assert.equal((await second.end()).stderr, "");
+  assert.equal(fs.readFileSync(place, "utf8"), own);
+
+  fs.rmSync(place);
+  const command = await during(workspace, "true");
+  fs.rmSync(place);
+  fs.writeFileSync(place, own);
+  const { stderr } = await command.end();
+  assert.match(stderr, /team\.gitconfig.*team\.gitconfig\.unchecked/);
+  assert.equal(present(place), false);
+  assert.equal(fs.readFileSync(`${place}.unchecked`, "utf8"), own);
 });

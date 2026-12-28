@@ -608,7 +608,7 @@ test("a project file the Git configuration includes is protected like the config
   for (const file of ["team.gitconfig", "later.gitconfig"]) {
     assert.throws(() => sandbox.validateWritePath(join(workspace, file)), /part of the repository's Git configuration/, file);
   }
-  assert.deepEqual(gitExecutionPaths(workspace), [join(workspace, "team.gitconfig")]);
+  assert.deepEqual(gitExecutionPaths(workspace), ["team.gitconfig", "later.gitconfig"].map((file) => join(workspace, file)), "existing or not");
   const edit = await run(context, "printf '[core]\\n\\thooksPath = evil\\n' >> team.gitconfig");
   assert.notEqual(edit.exitCode, 0);
   assert.equal(await readFile(join(workspace, "team.gitconfig"), "utf8"), "[pull]\n\trebase = true\n");

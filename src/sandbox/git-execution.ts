@@ -6,7 +6,7 @@
 import { execFile, spawnSync } from "node:child_process";
 import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
-import { configEntry, expandHome, firstLine, includedPath, readConfiguration, type ConfigEntry, type GitAnswer, type GitQuestion } from "./git-config-files.js";
+import { configEntry, expandHome, firstLine, includedPath, readConfiguration, readOnOtherBranches, type ConfigEntry, type GitAnswer, type GitQuestion } from "./git-config-files.js";
 import { nativeFs, nativeFsSync } from "./native-fs.js";
 import { fsPath, pathText, realPathSync } from "./path-bytes.js";
 
@@ -24,6 +24,8 @@ export interface GitHooksFolder {
 export interface GitExecution {
   /** Undefined outside a repository and when Git is not installed. */
   hooks?: GitHooksFolder;
+  /** Hooks folders that count on another branch. */
+  branchHooks?: GitHooksFolder[];
   /** A relative `core.hooksPath` from user or system configuration: every repository then has its own such folder. */
   sharedHooksPath?: string;
   /** What the repository or user configuration includes, by path. It may not exist, or be a folder by mistake. */
@@ -59,6 +61,9 @@ function gitEnvironment(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_")) env[key] = value;
   return { ...env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
 }
+
+/** As many as Linux follows in one path. */
+const MAX_LINKS = 40;
 
 const HOOKS = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
 const TOP = ["rev-parse", "--show-toplevel"];
@@ -171,7 +176,30 @@ function* inspectGitExecution(directory: string): Generator<GitQuestion, GitExec
     const [scope, origin, entry] = fields.slice(index, index + 3) as [string, string, string];
     entries.push(configEntry(scope, origin.startsWith("file:") ? path.resolve(top, origin.slice(5)) : undefined, entry));
   }
-  return executionOf(location ? { path: path.resolve(directory, location), top } : undefined, top, entries);
+  const execution = executionOf(location ? { path: path.resolve(directory, location), top } : undefined, top, entries);
+  const elsewhere = yield* readOnOtherBranches(entries, top);
+  if (!elsewhere.length) return execution;
+  const folders = elsewhere.filter(({ key, setting }) => setting && key === "core.hookspath");
+  return { ...execution, includes: [...execution.includes, ...executionOf(undefined, top, elsewhere).includes],
+    branchHooks: folders.map(({ scope, setting }) => ({ path: path.resolve(top, expandHome(setting)), top, scope })) };
+}
+
+/** The folders whose contents decide what Git runs, now or on another branch, as they lie in or outside `workspace`. */
+export function hookFolders({ hooks, branchHooks = [] }: GitExecution, workspace: string): string[] {
+  return [...(hooks ? [hooks] : []), ...branchHooks].map(({ path: folder, top }) => hookScriptsFolder(placeOf(workspace, folder), top));
+}
+
+/**
+ * Where a path from the configuration really lies, also if nothing is there yet. A command cannot change a link outside
+ * the project. One inside it stays in the path, so that the caller can refuse it.
+ */
+export function placeOf(workspace: string, file: string, links = 0): string {
+  if (isInside(workspace, file) || path.dirname(file) === file) return file;
+  const place = path.join(placeOf(workspace, path.dirname(file), links), path.basename(file));
+  if (isInside(workspace, place) || links > MAX_LINKS) return place;
+  let target;
+  try { target = pathText(nativeFsSync.readlinkSync(fsPath(place), { encoding: "buffer" })); } catch { return place; }
+  return placeOf(workspace, path.resolve(path.dirname(place), target), links + 1);
 }
 
 /** The same without Git's help: it answers nothing about a repository while it cannot use a part of the configuration. */
@@ -276,12 +304,12 @@ function readGitExecutionPaths(root: string): string[] {
   }
   if (repositories.size > 257) throw new Error("Too many Git checkouts to protect.");
   const paths = [...repositories].flatMap((repository) => {
-    const { hooks, includes } = gitExecution(repository);
-    const scripts = hooks ? realOf(hookScriptsFolder(hooks.path, hooks.top)) : undefined;
+    const execution = gitExecution(repository), { includes } = execution;
     // When the workspace itself lies in a hooks folder (e.g. core.hooksPath = . or ..), protect the whole workspace.
-    const hookTarget = scripts ? (isInside(scripts, root) ? root : scripts) : undefined;
-    // A folder counts as well: a file in its place would become configuration. Nothing can replace the workspace itself.
-    return [...(hookTarget ? [hookTarget] : []), ...includes.filter(exists).map(realOf).filter((file) => file !== root)];
+    const hookTargets = hookFolders(execution, root).map(realOf).map((scripts) => isInside(scripts, root) ? root : scripts);
+    // A folder counts as well: a file in its place would become configuration. So does a file that does not exist: Codex
+    // keeps its place empty. Nothing can replace the workspace itself.
+    return [...hookTargets, ...includes.map((file) => realOf(placeOf(root, file))).filter((file) => file !== root)];
   });
   return [...new Set(paths.filter((file) => isInside(root, file) && path.relative(root, file).split(path.sep)[0] !== ".git")
     .map((file) => textFolder(root, file)))];
@@ -335,12 +363,11 @@ export function assertNotGitExecution(workspace: string, target: string): void {
     if (index < parts.length) folder = path.join(folder, parts[index]!);
   }
   for (const repository of repositories) {
-    const { hooks, includes } = gitExecution(repository);
-    const scripts = hooks && hookScriptsFolder(hooks.path, hooks.top);
-    if (scripts && (isInside(scripts, target) || isInside(realOf(scripts), target))) {
+    const execution = gitExecution(repository), { includes } = execution;
+    if (hookFolders(execution, workspace).some((scripts) => isInside(scripts, target) || isInside(realOf(scripts), target))) {
       throw new Error(`Sandbox: Git runs the hooks in this folder outside the sandbox, so only the user can change them: ${target.toWellFormed()}`);
     }
-    if (includes.some((file) => file === target || realOf(file) === target)) {
+    if (includes.some((file) => file === target || realOf(placeOf(workspace, file)) === target)) {
       throw new Error(`Sandbox: this file is part of the repository's Git configuration, so only the user can change it: ${target.toWellFormed()}`);
     }
   }

@@ -61,40 +61,64 @@ export function readConfigFile(file: string): Buffer | undefined {
   throw unknownHooks(file, "is too large");
 }
 
+/** The entries of `file` and of all files it includes, whether or not a condition is met, for `readConfiguration`. */
+class ConfigFiles {
+  readonly entries: ConfigEntry[] = [];
+  private count = 0;
+
+  /** With `strict`, refuse what leaves open which hooks folder counts. */
+  constructor(private readonly strict: boolean) {}
+
+  *read(scope: string, file: string, conditional = false, around: readonly string[] = []): Generator<GitQuestion, void, GitAnswer> {
+    const input = around.includes(file) ? undefined : readConfigFile(file);
+    if (!input?.length) return;
+    if (++this.count > MAX_CONFIG_FILES) throw unknownHooks(file, "is one of too many included files");
+    const answer = yield { args: ["config", "--file", "-", "--no-includes", "--null", "--list"], input };
+    if (!answer || answer.failed) {
+      // Without these words nothing in the file can name a hooks folder.
+      if (this.strict && /hookspath|include/i.test(input.toString("latin1"))) throw unknownHooks(file, "has a mistake");
+      return;
+    }
+    for (const text of answer.text.split("\0").filter(Boolean)) {
+      const entry = configEntry(scope, file, text);
+      if (this.strict && conditional && entry.key === "core.hookspath") throw unknownHooks(file, "sets core.hooksPath and is included under a condition");
+      this.entries.push(entry);
+      const included = includedPath(entry, path.dirname(file));
+      if (included) yield* this.read(scope, included, conditional || entry.key !== "include.path", [...around, file]);
+    }
+  }
+}
+
+/**
+ * What the configuration would add on another branch: Git's own answer leaves these files out, but any command can
+ * switch branches. The other conditions depend on the place of the repository and on its protected configuration.
+ */
+export function* readOnOtherBranches(entries: readonly ConfigEntry[], top: string): Generator<GitQuestion, ConfigEntry[], GitAnswer> {
+  const files = new ConfigFiles(false);
+  for (const entry of entries) {
+    if (!/^includeif\.onbranch:.*\.path$/s.test(entry.key)) continue;
+    const included = includedPath(entry, entry.file ? path.dirname(entry.file) : top);
+    // A file with a mistake stops Git on that branch, so nothing in it counts.
+    if (included) yield* files.read(entry.scope, included, true);
+  }
+  return files.entries;
+}
+
 /**
  * All entries of the system, the user and `repository`, in Git's order. Refuses when the files leave open which hooks
  * folder counts: Git alone knows whether the condition of an include is met.
  */
 export function* readConfiguration(repository: { git: string; common: string } | undefined): Generator<GitQuestion, ConfigEntry[], GitAnswer> {
-  const entries: ConfigEntry[] = [];
-  let count = 0;
-  function* read(scope: string, file: string, conditional = false, around: readonly string[] = []): Generator<GitQuestion, void, GitAnswer> {
-    const input = around.includes(file) ? undefined : readConfigFile(file);
-    if (!input?.length) return;
-    if (++count > MAX_CONFIG_FILES) throw unknownHooks(file, "is one of too many included files");
-    const answer = yield { args: ["config", "--file", "-", "--no-includes", "--null", "--list"], input };
-    if (!answer || answer.failed) {
-      // Without these words nothing in the file can name a hooks folder.
-      if (/hookspath|include/i.test(input.toString("latin1"))) throw unknownHooks(file, "has a mistake");
-      return;
-    }
-    for (const text of answer.text.split("\0").filter(Boolean)) {
-      const entry = configEntry(scope, file, text);
-      if (conditional && entry.key === "core.hookspath") throw unknownHooks(file, "sets core.hooksPath and is included under a condition");
-      entries.push(entry);
-      const included = includedPath(entry, path.dirname(file));
-      if (included) yield* read(scope, included, conditional || entry.key !== "include.path", [...around, file]);
-    }
-  }
+  const files = new ConfigFiles(true), { entries } = files;
   // Every installation has its own place for the system's file.
   const system = yield { args: ["config", "--system", "--no-includes", "--null", "--show-origin", "--list"], input: Buffer.alloc(0) };
-  yield* read("system", /^file:([^\0]+)\0/.exec(system?.text ?? "")?.[1] ?? "/etc/gitconfig");
-  yield* read("global", path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "git", "config"));
-  yield* read("global", path.join(homedir(), ".gitconfig"));
+  yield* files.read("system", /^file:([^\0]+)\0/.exec(system?.text ?? "")?.[1] ?? "/etc/gitconfig");
+  yield* files.read("global", path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "git", "config"));
+  yield* files.read("global", path.join(homedir(), ".gitconfig"));
   if (!repository) return entries;
-  yield* read("local", path.join(repository.common, "config"));
+  yield* files.read("local", path.join(repository.common, "config"));
   const own = entries.findLast(({ key }) => key === "extensions.worktreeconfig");
-  if (own && !/^(?:false|no|off|0)$/i.test(own.setting)) yield* read("worktree", path.join(repository.git, "config.worktree"));
+  if (own && !/^(?:false|no|off|0)$/i.test(own.setting)) yield* files.read("worktree", path.join(repository.git, "config.worktree"));
   return entries;
 }
 
