@@ -3,6 +3,7 @@ import * as esbuild from "esbuild";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
+import { bundleScanWorkerPlugin } from "./scripts/bundle-scan-worker.js";
 
 const OUTFILE = "dist/penguin.mjs";
 const options = {
@@ -16,6 +17,7 @@ const options = {
   banner: { js: "#!/usr/bin/env node" },
   logLevel: "info",
   write: false,
+  plugins: [bundleScanWorkerPlugin],
 };
 
 function resolveDesktopAsset(baseDir, relPath) {
@@ -144,7 +146,7 @@ const desktopOptions = {
   sourcemap: true,
   // The terminal's PTY is a native module: it loads from node_modules at run time.
   external: ["node-pty"],
-  plugins: [desktopAssetsPlugin],
+  plugins: [desktopAssetsPlugin, bundleScanWorkerPlugin],
 };
 // Runs in its own process. The speech library loads native files, so it stays a package.
 const dictationOptions = {
@@ -231,6 +233,7 @@ if (process.argv.includes("--watch")) {
   const context = await esbuild.context({
     ...options,
     plugins: [
+      ...options.plugins,
       {
         name: "penguin-emit",
         setup(build) {

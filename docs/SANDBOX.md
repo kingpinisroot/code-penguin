@@ -40,6 +40,11 @@ managers with external stores can use copy-based imports to keep dependency
 files available inside the workspace. The launcher still checks the workspace
 inspection budget and fails closed if the kernel refuses a mount.
 
+The inspection covers every entry of the workspace before every command and
+remembers nothing between two commands. It runs in a worker thread, so the
+application stays responsive. If the worker cannot start, stops early or gives an
+incomplete answer, the command does not run.
+
 Desktop uses host networking for normal shell runs and enables configured MCP
 integrations in workspace-write mode. Plan runs retain their read-only and
 private network policy. Denied paths and runtime executable grants are still

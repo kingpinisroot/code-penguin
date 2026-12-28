@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { bundleScanWorkerPlugin } from "../../scripts/bundle-scan-worker.js";
 import { killableEnv } from "../fixtures/childProcess.mjs";
 
 const require = createRequire(import.meta.url);
@@ -51,6 +52,7 @@ test("Electron ASAR entries stay regular files for sandbox inspection", async (t
   await build({
     entryPoints: [fileURLToPath(new URL("../../src/sandbox/linux.ts", import.meta.url))],
     bundle: true, platform: "node", format: "esm", outfile: bundle, logLevel: "silent",
+    plugins: [bundleScanWorkerPlugin],
   });
   const main = join(temp, "main.mjs");
   await writeFile(main, `
@@ -66,7 +68,8 @@ async function run() {
   const observed = { patched: fs.lstatSync(asar).isDirectory(), original: original.lstatSync(asar).isDirectory() };
   let sandbox;
   try {
-    const args = await linuxSandboxArgs({ workspace, cwd: workspace, mode: "workspace-write", network: "blocked", denied: () => false });
+    const args = await linuxSandboxArgs({ workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
+      denyRules: { workspaceRoot: workspace, basenames: new Set(), paths: [], statePaths: new Set(), pluginRoots: [] } });
     sandbox = { ok: true, args: args.length };
   } catch (error) {
     sandbox = { ok: false, code: error.code, message: error.message };

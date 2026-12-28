@@ -1,5 +1,6 @@
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
+import type { DenyRules } from "./deny-rules.js";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
 
 export type EnforcementStatus = "full" | "partial" | "unavailable";
@@ -66,6 +67,8 @@ export interface SandboxPolicy {
   readonly runtimeExecutables: readonly string[];
   readonly allowExternalMcp: boolean;
   readonly required: readonly string[];
+  /** The rules behind `isPathDenied`, as data for the workspace scan's worker thread. */
+  readonly denyRules: DenyRules;
   isPathDenied(absolute: string, relative?: string): boolean;
 }
 

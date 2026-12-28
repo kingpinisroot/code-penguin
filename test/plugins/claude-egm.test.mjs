@@ -357,9 +357,8 @@ test("active plugin directories are readable but never writable, and state files
   assert.throws(() => aliased.validateReadPath(critic), /protected/);
 
   if (process.platform === "linux" && process.arch === "x64") {
-    const policyDenied = (absolute) => sandbox.isPathDenied(absolute);
     const args = await linuxSandboxArgs({ workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
-      pluginReadRoots: [pluginRoot, home, path.join(home, "plugins")], denied: policyDenied });
+      pluginReadRoots: [pluginRoot, home, path.join(home, "plugins")], denyRules: sandbox.denyRules });
     const joined = args.join(" ");
     assert.ok(joined.includes(`--ro-bind ${pluginRoot} ${pluginRoot}`), "the plugin root is mounted read-only");
     assert.ok(!joined.includes(`--ro-bind ${home} `) && !joined.includes(`--ro-bind ${path.join(home, "plugins")} `));

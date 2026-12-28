@@ -1,0 +1,205 @@
+// PENGUIN: the walk through the whole project before each sandboxed command. It finds what linux.ts masks or refuses.
+//
+// Synchronous on purpose: one blocking call per entry is several times faster than one asynchronous call per entry.
+// It therefore runs in a worker thread (workspace-scan-worker.ts) and never on the application's own thread.
+// Every entry is inspected on every call. Nothing is skipped and nothing is remembered between two calls.
+import { constants, type BigIntStats } from "node:fs";
+import path from "node:path";
+import { isInside } from "../util/pathContainment.js";
+import { entryRules, type DenyRules, type EntryRule } from "./deny-rules.js";
+import { isGitFolder } from "./git-execution.js";
+import { nativeFsSync as fs } from "./native-fs.js";
+
+/** Entries counted against the limit and inspected together before any of them is acted on. */
+const STAT_BATCH = 128;
+/** From this many external hard links on, folders that hold nothing else are masked as a whole. */
+const MANY_LINK_MASKS = 1_000;
+/** Linux O_PATH: refers to a file without opening its contents. Node does not name it. */
+const O_PATH = 0o10000000;
+
+export interface ScanRequest {
+  /** Real path of the project, and the identity it was inspected with. */
+  workspace: string;
+  dev: bigint;
+  ino: bigint;
+  /** Real path of the command's working directory. */
+  cwd: string;
+  rules: DenyRules;
+  /** The account's home directory, for deny rules on paths that start with "~". */
+  home: string;
+  /** Workspace-write: find the Git folders that need protection. */
+  protectGit: boolean;
+  maxEntries: number;
+  maxGitFolders: number;
+}
+
+/** What the caller has to do, in the order the walk met it. Paths are relative to the workspace. */
+export type ScanEvent =
+  | { kind: "mask"; relative: string; directory: boolean }
+  | { kind: "git-folder"; relative: string; names: string[]; dev: bigint; ino: bigint }
+  /** A `.git` file that names the real Git folder. */
+  | { kind: "git-file"; relative: string; dev: bigint; ino: bigint };
+
+/** Files with several hard links, by inode: how many links exist, and which of them lie in the project. */
+export type HardlinkGroups = ReadonlyMap<string, { links: number; paths: string[] }>;
+
+export interface ScanFailure { message: string; code?: string; errno?: number; syscall?: string; path?: string }
+
+/** Exactly one of `hardlinks` and `failure` is set. After a failure `events` holds what was found until then. */
+export interface ScanReport { events: ScanEvent[]; hardlinks?: HardlinkGroups; failure?: ScanFailure }
+
+interface Folder {
+  fd: number;
+  /** Path of the opened folder itself, so the walk stays in it even when it is renamed. */
+  opened: string;
+  relative: string;
+  names: string[];
+  denied: EntryRule;
+  /** Results for `names` from `start` up to `end`; undefined for an entry that has vanished. */
+  infos: Array<BigIntStats | undefined>;
+  start: number;
+  next: number;
+  end: number;
+  /** Keep the folder open after the walk (see `held`). */
+  hold: boolean;
+}
+
+/**
+ * Walk the workspace. `held` receives descriptors of the reported Git folders and files. The caller closes them once
+ * those are mounted: while they are open, no other file can take over the inode number the caller compares.
+ */
+export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport {
+  const { workspace, protectGit } = request;
+  const events: ScanEvent[] = [];
+  const hardlinks = new Map<string, { links: number; paths: string[] }>();
+  /** Names in every folder that was walked, each folder after the ones below it. */
+  const listings = new Map<string, string[]>();
+  const rulesFor = entryRules(request.rules, workspace, request.home);
+  const stack: Folder[] = [];
+  let entries = 0;
+  let gitFolders = 0;
+
+  function enter(target: string, relative: string, dev: bigint, ino: bigint) {
+    let fd: number;
+    try {
+      fd = fs.openSync(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    } catch (error) {
+      if (relative && (error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const folder: Folder = { fd, opened: `/proc/self/fd/${fd}`, relative, names: [], denied: rulesFor(relative),
+      infos: [], start: 0, next: 0, end: 0, hold: false };
+    // From here on the folder is closed with the others, whatever happens.
+    stack.push(folder);
+    const current = fs.fstatSync(fd, { bigint: true });
+    if (current.dev !== dev || current.ino !== ino) {
+      throw new Error("A project directory was replaced during sandbox setup. Retry when the directory is stable.");
+    }
+    folder.names = fs.readdirSync(folder.opened);
+    // A Git folder (.git, a bare or separate repository, a submodule's or a worktree's admin folder).
+    // Its own mount point cannot be renamed or replaced; its config and hooks are protected after the walk.
+    if (protectGit && isGitFolder(relative, folder.names)) {
+      if (gitFolders++ >= request.maxGitFolders) {
+        throw new Error(`The project holds more than ${request.maxGitFolders} Git repositories; the sandbox cannot protect them all.`);
+      }
+      folder.hold = true;
+      events.push({ kind: "git-folder", relative, names: folder.names, dev, ino });
+    }
+  }
+
+  function leave() {
+    const { fd, hold } = stack.pop()!;
+    if (hold) held.push(fd);
+    else fs.closeSync(fd);
+  }
+
+  function inspectBatch(folder: Folder) {
+    folder.start = folder.end;
+    folder.end = Math.min(folder.start + STAT_BATCH, folder.names.length);
+    entries += folder.end - folder.start;
+    if (entries > request.maxEntries) throw new Error("Workspace exceeds the sandbox inspection limit.");
+    folder.infos = [];
+    for (let index = folder.start; index < folder.end; index++) {
+      // Editors and build tools may replace ordinary entries between readdir and lstat.
+      folder.infos.push(fs.lstatSync(`${folder.opened}/${folder.names[index]}`, { bigint: true, throwIfNoEntry: false }));
+    }
+  }
+
+  function inspect(folder: Folder, name: string, info: BigIntStats) {
+    const relative = folder.relative ? `${folder.relative}/${name}` : name;
+    const denied = folder.denied(name, relative);
+    if (info.isSymbolicLink()) {
+      if (denied) throw new Error(`Protected workspace path is a symlink: ${relative}`);
+      // An agent could swap a linked .git for a folder with its own hooks.
+      if (protectGit && name === ".git") throw new Error(`Git metadata in the project is a link and cannot be protected: ${relative}`);
+      return;
+    }
+    const directory = info.isDirectory();
+    // A .git file names the real Git folder; it stays as it is.
+    if (protectGit && name === ".git" && info.isFile() && !denied) {
+      if (info.nlink > 1n) throw new Error("Git metadata in the project has multiple hard links.");
+      holdFile(`${folder.opened}/${name}`);
+      events.push({ kind: "git-file", relative, dev: info.dev, ino: info.ino });
+    } else if (denied || !directory && !info.isFile()) events.push({ kind: "mask", relative, directory });
+    else if (directory) enter(`${folder.opened}/${name}`, relative, info.dev, info.ino);
+    else if (info.nlink > 1n) {
+      const key = `${info.dev}:${info.ino}`;
+      const group = hardlinks.get(key) ?? { links: Number(info.nlink), paths: [] };
+      group.paths.push(relative);
+      hardlinks.set(key, group);
+    }
+  }
+
+  /** Without a descriptor the caller still compares the file it mounts and refuses another one. */
+  function holdFile(target: string) {
+    try { held.push(fs.openSync(target, O_PATH | constants.O_NOFOLLOW)); } catch { /* it vanished */ }
+  }
+
+  try {
+    enter(workspace, "", request.dev, request.ino);
+    // An explicit stack: a deeply nested project must not exhaust the call stack.
+    while (stack.length) {
+      const folder = stack[stack.length - 1]!;
+      if (folder.next < folder.end) {
+        const index = folder.next++;
+        const info = folder.infos[index - folder.start];
+        if (info) inspect(folder, folder.names[index]!, info);
+      } else if (folder.end < folder.names.length) inspectBatch(folder);
+      else {
+        listings.set(folder.relative, folder.names);
+        leave();
+      }
+    }
+    for (const [relative, directory] of externalLinkMasks(request, hardlinks, listings)) events.push({ kind: "mask", relative, directory });
+    return { events, hardlinks };
+  } catch (error) {
+    return { events, failure: describe(error) };
+  } finally {
+    while (stack.length) leave();
+  }
+}
+
+/** Files with a hard link outside the project (or in a place the walk masks). */
+function externalLinkMasks({ workspace, cwd }: ScanRequest, hardlinks: HardlinkGroups, listings: ReadonlyMap<string, string[]>) {
+  const masks = new Map<string, boolean>();
+  for (const { links, paths } of hardlinks.values()) {
+    if (links !== paths.length) for (const relative of paths) masks.set(relative, false);
+  }
+  if (masks.size > MANY_LINK_MASKS) {
+    // Per-file mounts are costly in dependency stores full of external hard links.
+    for (const [folder, names] of listings) {
+      if (!folder || !names.length || isInside(path.join(workspace, folder), cwd) ||
+          !names.every((name) => masks.has(`${folder}/${name}`))) continue;
+      for (const name of names) masks.delete(`${folder}/${name}`);
+      masks.set(folder, true);
+    }
+  }
+  return masks;
+}
+
+/** An error as plain data: a copy between threads would lose the system error's fields. */
+function describe(error: unknown): ScanFailure {
+  if (!(error instanceof Error)) return { message: String(error) };
+  const { message, code, errno, syscall, path: file } = error as NodeJS.ErrnoException;
+  return { message, code, errno, syscall, path: file };
+}
