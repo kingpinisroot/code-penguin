@@ -80,7 +80,7 @@ export interface SandboxProvider {
 
 export class SandboxFailure extends Error {
   constructor(readonly kind: SandboxFailureKind, message: string, readonly enforcement?: EnforcementReport) {
-    super(message);
+    super(message.toWellFormed());
     this.name = "SandboxFailure";
   }
 }

@@ -51,6 +51,11 @@ export function createRuntimeSandbox(config: SandboxConfig | undefined, workspac
 
 const PLUGIN_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
+// Node's string APIs would open the U+FFFD spelling. Only filesystem results may carry byte escapes.
+function requireTextPath(value: string): void {
+  if (!value.isWellFormed()) throw new Error("Sandbox: access denied to a non-UTF-8 path.");
+}
+
 export class SandboxManager {
   private readonly mode: SandboxMode;
   private readonly workspaceRoot: string;
@@ -73,6 +78,8 @@ export class SandboxManager {
     provider?: SandboxProvider,
     pluginReadRoots: readonly string[] = [],
   ) {
+    for (const input of [workspaceRoot, ...denyPaths, ...readPaths, ...runtimeExecutables, ...pluginReadRoots]) requireTextPath(input);
+    if (stateDirectory) requireTextPath(stateDirectory);
     this.mode = mode;
     this.workspaceRoot = path.resolve(workspaceRoot);
     this.envAllowlist = new Set(envAllowlist);
@@ -121,7 +128,8 @@ export class SandboxManager {
       runtimeExecutables: Object.freeze([...runtimeExecutables]),
       required: Object.freeze(required),
       denyRules: this.denyRules,
-      isPathDenied: (absolute: string, relative?: string) => this.isPathDenied(absolute) || (!!relative && this.isPathDenied(relative)),
+      isPathDenied: (absolute: string, relative?: string) =>
+        isDenied(this.denyRules, absolute) || (!!relative && isDenied(this.denyRules, relative)),
     });
   }
 
@@ -132,7 +140,7 @@ export class SandboxManager {
    * can skip denied files instead of failing the whole search.
    */
   isPathDenied(absoluteOrWorkspaceRelativePath: string): boolean {
-    return isDenied(this.denyRules, absoluteOrWorkspaceRelativePath);
+    return !absoluteOrWorkspaceRelativePath.isWellFormed() || isDenied(this.denyRules, absoluteOrWorkspaceRelativePath);
   }
 
   /**
@@ -148,7 +156,10 @@ export class SandboxManager {
     } catch {
       return true;
     }
-    if (this.isPathDenied(real)) return true;
+    return isDenied(this.denyRules, real) || this.unsafeToolTarget(real);
+  }
+
+  private unsafeToolTarget(real: string): boolean {
     if (this.mode === "off") return false;
     try {
       const info = lstatSync(fsPath(real));
@@ -160,12 +171,17 @@ export class SandboxManager {
 
   /** Throw when `resolved` matches a deny rule. */
   assertPathAllowed(resolved: string): void {
+    requireTextPath(resolved);
+    this.assertAllowed(resolved);
+  }
+
+  private assertAllowed(resolved: string): void {
     if (this.denyRules.basenames.has(path.basename(resolved))) {
-      throw new Error(`Sandbox: access denied to protected file: ${path.basename(resolved)}`);
+      throw new Error(`Sandbox: access denied to protected file: ${path.basename(resolved).toWellFormed()}`);
     }
 
-    if (this.isPathDenied(resolved)) {
-      throw new Error(`Sandbox: access denied to protected path: ${resolved}`);
+    if (isDenied(this.denyRules, resolved)) {
+      throw new Error(`Sandbox: access denied to protected path: ${resolved.toWellFormed()}`);
     }
   }
 
@@ -174,11 +190,11 @@ export class SandboxManager {
    * allowed in protected modes; deny rules and file-type checks still apply.
    */
   validateReadPath(targetPath: string): void {
+    requireTextPath(targetPath);
     const resolved = path.resolve(targetPath);
-    this.assertPathAllowed(resolved);
+    this.assertAllowed(resolved);
     const real = this.realTarget(resolved);
-    if (this.mode === "off") return;
-    if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
+    if (this.unsafeToolTarget(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
   }
 
   /**
@@ -199,8 +215,9 @@ export class SandboxManager {
    * external runtime asks about, and for files the user restores themselves.
    */
   validateWorkspacePath(targetPath: string): { resolved: string; real: string; workspace: string } {
+    requireTextPath(targetPath);
     const resolved = path.resolve(targetPath);
-    this.assertPathAllowed(resolved);
+    this.assertAllowed(resolved);
 
     const real = this.realTarget(resolved);
     // Plugin directories are readable only; no mode makes them writable.
@@ -209,7 +226,7 @@ export class SandboxManager {
     }
     const workspace = realPathOrUndefined(this.workspaceRoot) ?? this.workspaceRoot;
     if (this.mode === "off") return { resolved, real, workspace };
-    if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
+    if (this.unsafeToolTarget(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
 
     if (!isInside(this.workspaceRoot, resolved)) {
       throw new Error(`Sandbox: path outside workspace (${this.mode}): ${resolved}`);
@@ -217,7 +234,7 @@ export class SandboxManager {
     // A symlink inside the workspace may point anywhere; the write lands on
     // its real target, which must stay inside the real workspace.
     if (!isInside(workspace, real)) {
-      throw new Error(`Sandbox: path resolves outside workspace (${this.mode}): ${resolved} -> ${real}`);
+      throw new Error(`Sandbox: path resolves outside workspace (${this.mode}): ${resolved} -> ${real.toWellFormed()}`);
     }
     return { resolved, real, workspace };
   }
@@ -231,7 +248,7 @@ export class SandboxManager {
       throw new Error(`Sandbox: cannot resolve path ${resolved}: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (real !== resolved) {
-      if (this.isPathDenied(real)) throw new Error(`Sandbox: access denied to protected path: ${resolved} -> ${real}`);
+      if (isDenied(this.denyRules, real)) throw new Error(`Sandbox: access denied to protected path: ${resolved} -> ${real.toWellFormed()}`);
     }
     return real;
   }
@@ -260,6 +277,7 @@ export class SandboxManager {
     toolEnvironment?: NodeJS.ProcessEnv,
   ): Promise<SandboxExecution> {
     signal?.throwIfAborted();
+    requireTextPath(cwd);
     const enforcement = this.enforcement();
     if (this.mode !== "off" && enforcement.status !== "full") {
       throw new SandboxFailure("backend-unavailable", "Required sandbox enforcement is unavailable.", enforcement);
@@ -278,6 +296,7 @@ export class SandboxManager {
   async executeMcp(command: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv,
     toolEnvironment: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<SandboxExecution> {
     if (!this.permitsExternalMcp()) throw new SandboxFailure("policy-denied", "MCP is disabled by the sandbox policy.");
+    if (cwd) requireTextPath(cwd);
     if (this.mode === "off") return this.execute(command, args, cwd ?? this.workspaceRoot, env, "pipe", signal, toolEnvironment);
     const enforcement = this.enforcement();
     if (enforcement.status !== "full") throw new SandboxFailure("backend-unavailable", "Required sandbox enforcement is unavailable.", enforcement);
@@ -324,7 +343,7 @@ export class SandboxManager {
   async validateWorkspace(): Promise<void> {
     if (this.mode !== "off") {
       const resolved = await dedicatedWorkspace(this.workspaceRoot);
-      this.assertPathAllowed(resolved);
+      this.assertAllowed(resolved);
     }
   }
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -95,6 +95,32 @@ test("path storage round trips every byte, malformed sequences and real surrogat
   assert.throws(() => fsPath("\udcc3\udca9"), /safely encode/, "noncanonical 'é' must not alias valid UTF-8");
 });
 
+test("caller paths cannot supply internal byte escapes that Node would open as U+FFFD", { skip: !supported }, (t) => {
+  const workspace = project(t);
+  fs.writeFileSync(join(workspace, ".env"), "dummy");
+  fs.symlinkSync(".env", join(workspace, "x�"));
+  fs.writeFileSync(bytes(workspace, "/x", 0xff), "ordinary");
+  fs.symlinkSync(bytes("x", 0xff), join(workspace, "ordinary"));
+  const file = join(workspace, "x\udcff");
+  assert.equal(fs.readlinkSync(file), ".env");
+  assert.throws(() => sandboxFor(workspace, { deny: [file] }), /non-UTF-8/);
+  for (const mode of ["workspace-write", "read-only", "off"]) {
+    const sandbox = sandboxFor(workspace, { mode });
+    for (const bad of [file, join(workspace, "x\ud800")]) {
+      assert.equal(sandbox.isPathDenied(bad), true);
+      assert.equal(sandbox.isToolPathDenied(bad), true);
+      assert.throws(() => sandbox.assertPathAllowed(bad), /non-UTF-8/);
+      assert.throws(() => sandbox.validateReadPath(bad), /non-UTF-8/);
+      assert.throws(() => sandbox.validateWritePath(bad), /non-UTF-8/);
+      assert.throws(() => sandbox.validateWorkspacePath(bad), /non-UTF-8/);
+    }
+    const ordinary = join(workspace, "ordinary");
+    assert.equal(sandbox.isToolPathDenied(ordinary), false);
+    sandbox.validateReadPath(ordinary);
+    assert.equal(sandbox.validateWorkspacePath(ordinary).real, file);
+  }
+});
+
 test("valid Unicode, including U+FFFD, gives exactly the frozen mount plan", { skip: !supported }, async (t) => {
   const workspace = project(t);
   for (const name of ["é", "e\u0301", "𐂀", "�", "ÿ", "tab\tand\nnewline"]) {
@@ -162,9 +188,71 @@ test("a protected symlink under a raw name refuses the command without exposing 
   fs.writeFileSync(bytes(directory, "/target"), "private dummy contents");
   fs.symlinkSync("target", bytes(directory, "/.env.", 0xfe));
   const sandbox = sandboxFor(workspace);
+  assert.ok((await currentOutcome(workspace)).error.isWellFormed());
   await assert.rejects(sandbox.execute("/usr/bin/touch", ["ran"], workspace, {}, "ignore"), (error) =>
-    error.kind === "setup-failed" && /Protected workspace path is a symlink/.test(error.message) && !error.message.includes("private dummy"));
+    error.kind === "setup-failed" && /Protected workspace path is a symlink/.test(error.message) &&
+      error.message.isWellFormed() && !error.message.includes("private dummy"));
   assert.equal(fs.existsSync(join(workspace, "ran")), false);
+});
+
+test("a local clone renamed to a byte path keeps its loose and packed Git objects readable", { skip: !supported }, async (t) => {
+  const workspace = project(t);
+  const sandbox = sandboxFor(workspace);
+  const probe = await sandbox.diagnose();
+  if (probe.status !== "available") return t.skip(probe.detail);
+  const origin = join(workspace, "../origin");
+  const git = (...args) => execFileSync("git", args, { cwd: workspace, encoding: "utf8",
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+  git("init", "-q", origin);
+  for (const message of ["packed", "loose"]) {
+    git("-C", origin, "-c", "user.name=Dummy", "-c", "user.email=d@example.invalid", "commit", "-qm", message, "--allow-empty");
+    if (message === "packed") git("-C", origin, "gc", "--quiet");
+  }
+  const head = git("-C", origin, "rev-parse", "HEAD");
+  const object = join(".git/objects", head.slice(0, 2), head.slice(2));
+  git("clone", "-q", origin, "repo");
+  assert.equal(fs.statSync(join(workspace, "repo", object)).nlink, 2);
+  for (const suffix of [0xff, "�"]) {
+    const repo = bytes(workspace, "/repo", suffix);
+    fs.renameSync(join(workspace, "repo"), repo);
+    for (const mode of ["workspace-write", "read-only"]) await run(sandboxFor(workspace, { mode }), workspace, String.raw`
+import subprocess
+os.chdir(${suffix === 0xff ? "b'repo\\xff'" : "'repo�'"})
+assert subprocess.check_output(['git', 'log', '--format=%s']) == b'loose\npacked\n'
+assert os.stat('${object}').st_dev == os.stat('.git/objects').st_dev
+assert os.statvfs('${object}').f_flag & os.ST_RDONLY
+protected('${object}')
+for name in os.listdir('.git/objects/pack'):
+    if name.endswith(('.pack', '.idx')):
+        protected('.git/objects/pack/' + name)
+`);
+    fs.renameSync(repo, join(workspace, "repo"));
+  }
+});
+
+test("Git discovery uses bounded asynchronous children and refreshes includes on each setup", { skip: !supported }, async (t) => {
+  const workspace = project(t);
+  for (let i = 0; i < 10; i++) execFileSync("git", ["init", "-q", `repo${i}`], { cwd: workspace });
+  const config = join(workspace, "repo9/.git/config");
+  for (const name of ["first", "next"]) fs.writeFileSync(join(workspace, name), "");
+  const spawn = ChildProcess.prototype.spawn;
+  let running = 0, peak = 0;
+  t.mock.method(ChildProcess.prototype, "spawn", function (options) {
+    if (options.file === "git" && !options.args.includes("--file")) {
+      peak = Math.max(peak, ++running);
+      this.once("close", () => running--);
+    }
+    return spawn.call(this, options);
+  });
+  for (const name of ["first", "next"]) {
+    fs.writeFileSync(config, `[include]\npath = ../../${name}\n`);
+    const { args, error } = await currentOutcome(workspace);
+    assert.ok(args, error);
+    assert.equal(args.includes("/workspace/first"), name === "first");
+    assert.equal(args.includes("/workspace/next"), name === "next");
+  }
+  assert.equal(peak, 2, "one child per checkout, at most two checkouts at once");
+  assert.equal(running, 0);
 });
 
 test("raw checkout, hooks, includes and Git hard links are protected on every scan", { skip: !supported }, async (t) => {
@@ -283,6 +371,10 @@ test("the launcher refuses an unrepresentable command before Node can substitute
   const sandbox = sandboxFor(workspace);
   await assert.rejects(sandbox.execute("/usr/bin/touch", ["ran", pathText(bytes(0xff))], workspace, {}, "ignore"),
     (error) => error.kind === "setup-failed" && /non-UTF-8 command or argument/.test(error.message));
+  for (const value of ["\ud800", "\udcff"]) {
+    await assert.rejects(sandbox.execute("/usr/bin/touch", ["ran"], workspace, {}, "ignore", undefined, { TOOL_VALUE: value }),
+      (error) => error.kind === "setup-failed" && /environment/.test(error.message));
+  }
   assert.deepEqual(fs.readdirSync(workspace), []);
 });
 

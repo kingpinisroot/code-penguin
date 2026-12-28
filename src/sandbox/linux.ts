@@ -13,8 +13,9 @@ import { nativeFs as fs } from "./native-fs.js";
 import { fsPath, listNames, pathText, readLink, realPath, realPathSync } from "./path-bytes.js";
 import { isInside as inside } from "../util/pathContainment.js";
 import { isDenied, type DenyRules } from "./deny-rules.js";
-import { hookScriptsFolder, isGitFolder, sandboxGitExecution } from "./git-execution.js";
+import { hookScriptsFolder, isGitFolder, sandboxGitExecution, type GitExecution } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
+import type { ScanEvent } from "./workspace-scan.js";
 import { workspaceScanner, type WorkspaceScanner } from "./workspace-scanner.js";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -164,12 +165,12 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   // an arbitrary host tree and are enforced by the built-in tools instead.
   // The actual launcher passes its fd table. Keep each root pinned until
   // Bubblewrap takes over, including during the potentially long tree scan.
-  async function bindRoot(source: string, destination: string, expected: Identity, writable = false) {
+  async function bindRoot(source: string, destination: string, expected: Identity, writable = false, mounts = args) {
     if ((!expected.isDirectory() && !expected.isFile()) || await realPath(source) !== source) {
       throw new Error(`Unsafe sandbox mount source: ${source}`);
     }
     if (!handles) {
-      args.push(writable ? "--bind" : "--ro-bind", source, destination);
+      mounts.push(writable ? "--bind" : "--ro-bind", source, destination);
       return;
     }
     const handle = await fs.open(fsPath(source), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
@@ -179,7 +180,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     if (info.dev !== expected.dev || info.ino !== expected.ino || await readLink(`/proc/self/fd/${handle.fd}`) !== source) {
       throw new Error("Sandbox mount changed during setup.");
     }
-    args.push(writable ? "--bind-fd" : "--ro-bind-fd", String(fd), destination);
+    mounts.push(writable ? "--bind-fd" : "--ro-bind-fd", String(fd), destination);
   }
   const readRoots: string[] = [];
   for (const root of options.readPaths ?? []) {
@@ -241,6 +242,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   const masked = new Map<string, boolean>();
   const byteWorkspace = !workspace.isWellFormed();
   const byteMasks = new Map<string, boolean>();
+  const cloneMounts: string[] = [];
+  const origins = new Map<string, string | undefined>();
   function applyMask(relative: string, directory: boolean) {
     const mount = path.join(VISIBLE_WORKSPACE, relative);
     if (directory) args.push("--tmpfs", mount, "--remount-ro", mount);
@@ -262,6 +265,12 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     protectGit: writableGit, maxEntries: MAX_ENTRIES, maxGitFolders: MAX_GIT_FOLDERS,
   }, options.signal, async (event) => {
     if (event.kind === "mask") return mask(event.relative, event.directory);
+    if (event.kind === "clone-object") {
+      options.signal?.throwIfAborted();
+      const info = await cloneObjectSource(workspace, event, origins, deniedPath, options.signal);
+      if (!info) return mask(event.relative, false);
+      return bindRoot(path.join(workspace, event.relative), path.join(VISIBLE_WORKSPACE, event.relative), info, false, cloneMounts);
+    }
     const { relative, dev, ino } = event;
     const directory = event.kind === "git-folder";
     if (event.kind === "git-file") checkouts.add(path.join(workspace, path.dirname(relative)));
@@ -316,6 +325,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     args.push("--ro-bind-fd", String(6 + index), mount.destination);
   }
   for (const link of options.runtimeLinks ?? []) args.push("--symlink", link.target, link.destination);
+  // The objects directory is bound writable above. Its shared files are individually pinned read-only.
+  for (const arg of cloneMounts) args.push(arg);
   for (const [relative, directory] of byteMasks) applyMask(relative, directory);
   args.push("--remount-ro", "/", "--chdir", path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd)), "--");
   return args;
@@ -324,6 +335,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
 type BindRoot = (source: string, destination: string, expected: Identity, writable?: boolean) => Promise<void>;
 /** Git folders the sandbox protects; a project with more cannot run shell commands. */
 const MAX_GIT_FOLDERS = 128;
+// Each exec still spends time on the main thread starting the child.
+const GIT_QUERY_BATCH = 2;
 const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
 
 /** Config text read without following links; undefined when the file does not exist. */
@@ -342,6 +355,34 @@ async function readGitConfig(file: string, relative: string, writable = false): 
     return await handle.readFile();
   } finally {
     await handle.close();
+  }
+}
+
+/**
+ * A local clone normally shares inodes with its origin. Account for the one missing link at the identical
+ * object path outside the workspace: a link inside a masked tree must never count, even in a real clone.
+ * The remote URL is untrusted. Only compare identities there; bind the inspected workspace file itself.
+ */
+async function cloneObjectSource(workspace: string, object: Extract<ScanEvent, { kind: "clone-object" }>,
+  origins: Map<string, string | undefined>, denied: DenyCheck, signal?: AbortSignal): Promise<BigIntStats | undefined> {
+  const folder = path.join(workspace, object.git);
+  if (!origins.has(folder)) {
+    if (origins.size >= MAX_GIT_FOLDERS) throw new Error("Too many Git checkouts to protect.");
+    const config = path.join(folder, "config");
+    const relative = path.join(object.git, "config");
+    const content = denied(config, relative) ? undefined : await readGitConfig(config, relative, true);
+    const parsed = content && await sanitizedGitConfig(content, signal);
+    const url = parsed?.entries.find(([key]) => key === "remote.origin.url")?.[1];
+    origins.set(folder, url && path.isAbsolute(url) ? path.normalize(url) : undefined);
+  }
+  const origin = origins.get(folder);
+  if (!origin || inside(workspace, origin) || isPrivateRuntime(origin)) return;
+  const suffix = path.relative(folder, path.join(workspace, object.relative));
+  for (const git of [path.join(origin, ".git"), origin]) {
+    const file = path.join(git, suffix);
+    if (inside(workspace, file) || denied(file, file) || await realPath(file).catch(() => undefined) !== file) continue;
+    const info = await fs.lstat(fsPath(file), { bigint: true }).catch(() => undefined);
+    if (info?.isFile() && `${info.dev}:${info.ino}` === object.inode && Number(info.nlink) === object.links) return info;
   }
 }
 
@@ -520,7 +561,13 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     // repository that contains the project, and included configuration files.
     for (const { top, host } of folders) checkouts.add(top ?? host);
     if (checkouts.size > 2 * MAX_GIT_FOLDERS + 1) throw new Error("Too many Git checkouts to protect.");
-    const executions = [...checkouts].map(sandboxGitExecution);
+    // Keep checkout order (workspace first) and bound both child processes and open directory handles.
+    const directories = [...checkouts];
+    const executions: GitExecution[] = [];
+    for (let offset = 0; offset < directories.length; offset += GIT_QUERY_BATCH) {
+      const batch = directories.slice(offset, offset + GIT_QUERY_BATCH);
+      executions.push(...await Promise.all(batch.map((directory) => sandboxGitExecution(directory, signal))));
+    }
     const includes = executions.flatMap((entry) => entry.includes);
     const { sharedHooksPath } = executions[0]!; // checkouts starts with the workspace.
     const more = [...executions.flatMap(({ hooks }) => hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
@@ -646,7 +693,7 @@ export async function spawnIsolated(
     options.signal?.throwIfAborted();
     const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
       if (value === undefined) return [];
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0")) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0") || !value.isWellFormed()) {
         throw new Error("Invalid environment for isolated tool.");
       }
       return ["--setenv", name, value];

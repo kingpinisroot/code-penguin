@@ -3,11 +3,11 @@
 // Git executes hooks, and programs named in its configuration, with the user's own rights as soon as anyone commits,
 // pulls or pushes on the host. A file an agent writes there would leave the sandbox. The sandboxed shell mounts these
 // places read-only (linux.ts); this module names them for file tools and for the edits of external runtimes.
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
-import { nativeFsSync } from "./native-fs.js";
+import { nativeFs, nativeFsSync } from "./native-fs.js";
 import { fsPath, pathText } from "./path-bytes.js";
 
 const { lstatSync, realpathSync } = nativeFsSync;
@@ -60,10 +60,14 @@ function gitEnvironment(): NodeJS.ProcessEnv {
   return { ...env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
 }
 
+const HOOKS = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
+const TOP = ["rev-parse", "--show-toplevel"];
+const CONFIG = ["config", "--null", "--show-scope", "--show-origin", "--list"];
+const GIT_OPTIONS = { encoding: "buffer", timeout: 3000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, windowsHide: true } as const;
+
 /** Ask the host's Git. Undefined when it is missing; an unanswered question must not pass for "no hooks". */
 function askGit(directory: string, args: string[]): Buffer | undefined {
-  const result = spawnSync("git", args, { cwd: directory, env: gitEnvironment(), encoding: "buffer", timeout: 3000, killSignal: "SIGKILL",
-    maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+  const result = spawnSync("git", args, { ...GIT_OPTIONS, cwd: directory, env: gitEnvironment(), stdio: ["ignore", "pipe", "ignore"] });
   const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ENOENT") return undefined;
   if (result.error || result.signal) throw new Error("Git did not say which hooks this project uses.");
@@ -91,49 +95,58 @@ export function hookScriptsFolder(hooks: string, top: string): string {
 
 /** The same without the cache, for a caller that is about to run Git with the answer. */
 export function readGitExecution(directory: string): GitExecution {
-  return queryGitExecution(directory, directory, false);
+  const output = askGit(directory, HOOKS);
+  if (!output) return { includes: [] };
+  return parseGitExecution(directory, output.toString(), askGit(directory, TOP)?.toString(), askGit(directory, CONFIG)?.toString());
 }
 
 /**
  * A mount plan needs fresh Git paths, including those from user configuration and includes. Node converts a
  * spawn cwd to UTF-8 even for a Buffer. Let the child enter the pinned directory via procfs in that case.
  */
-export function sandboxGitExecution(directory: string): GitExecution {
+export async function sandboxGitExecution(directory: string, signal?: AbortSignal): Promise<GitExecution> {
   const target = fsPath(directory);
-  if (typeof target === "string") return queryGitExecution(directory, directory, true);
   const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = nativeFsSync.constants;
-  const fd = nativeFsSync.openSync(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  const handle = typeof target === "string" ? undefined : await nativeFs.open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   try {
-    return queryGitExecution(directory, `/proc/${process.pid}/fd/${fd}`, true);
+    const cwd = handle ? `/proc/${process.pid}/fd/${handle.fd}` : directory;
+    const env = gitEnvironment();
+    const ask = (args: string[]) => new Promise<string | undefined>((resolve, reject) => {
+      signal?.throwIfAborted();
+      const child = execFile("git", args, { ...GIT_OPTIONS, cwd, env, signal }, (error, stdout) => {
+        if (signal?.aborted) return reject(signal.reason);
+        if (!error) return resolve(pathText(stdout));
+        if (error.code === "ENOENT") {
+          // ENOENT could mean that the child could not enter the procfs directory.
+          if (handle) return reject(new Error("Cannot inspect Git protections in a non-UTF-8 directory."));
+          return resolve(undefined);
+        }
+        // Git exits nonzero outside a checkout, or for --show-toplevel in a bare repo.
+        if (typeof error.code === "number" && error.code > 0 && !error.killed && !error.signal) return resolve("");
+        reject(new Error("Git did not say which hooks this project uses."));
+      });
+      child.stdin?.end();
+    });
+    const output = await ask(HOOKS);
+    if (output === undefined) return { includes: [] };
+    return parseGitExecution(directory, output, await ask(TOP), await ask(CONFIG));
   } finally {
-    nativeFsSync.closeSync(fd);
+    await handle?.close();
   }
 }
 
-function queryGitExecution(directory: string, cwd: string, bytePaths: boolean): GitExecution {
-  const ask = (args: string[]) => {
-    const bytes = askGit(cwd, args);
-    if (!bytes) {
-      // ENOENT could mean that the child could not enter the procfs directory.
-      if (cwd !== directory) throw new Error("Cannot inspect Git protections in a non-UTF-8 directory.");
-      return undefined;
-    }
-    return bytePaths ? pathText(bytes) : bytes.toString();
-  };
+function parseGitExecution(directory: string, output: string, root: string | undefined, config: string | undefined): GitExecution {
   // Git before 2.31 does not know --path-format, repeats it as a line of output and answers relative to the directory.
-  const output = ask(["rev-parse", "--path-format=absolute", "--git-path", "hooks"]);
-  if (output === undefined) return { includes: [] };
   // Preserve the text parser. For byte paths remove only Git's delimiter, never part of the name.
   const location = output.isWellFormed()
     ? output.trimEnd().split("\n").at(-1)
     : output.replace(/^--path-format=absolute\n/, "").replace(/\n$/, "");
-  const root = ask(["rev-parse", "--show-toplevel"]);
   const top = (root?.isWellFormed() ? root.trimEnd() : root?.replace(/\n$/, "")) || directory;
   const hooks: GitHooksFolder | undefined = location ? { path: path.resolve(directory, location), top } : undefined;
   let sharedHooksPath: string | undefined;
   const includes: string[] = [];
   // Three fields per entry: scope, origin ("file:<path>") and "key\nvalue".
-  const fields = (ask(["config", "--null", "--show-scope", "--show-origin", "--list"]) ?? "").split("\0");
+  const fields = (config ?? "").split("\0");
   for (let index = 0; index + 2 < fields.length; index += 3) {
     const [scope, origin, entry] = fields.slice(index, index + 3) as [string, string, string];
     const split = entry.indexOf("\n");
@@ -253,11 +266,11 @@ export const realOf = (target: string) => {
 export function assertNotGitExecution(workspace: string, target: string): void {
   const parts = path.relative(workspace, target).split(path.sep).filter(Boolean);
   // Case-insensitive filesystems open .git under any spelling. Git itself refuses all of them in a tree.
-  if (parts.some((part) => part.toLowerCase() === ".git")) throw new Error(`Sandbox: Git metadata is protected: ${target}`);
+  if (parts.some((part) => part.toLowerCase() === ".git")) throw new Error(`Sandbox: Git metadata is protected: ${target.toWellFormed()}`);
   const repositories = [workspace];
   let folder = workspace;
   for (let index = 0; index <= parts.length; index++) {
-    if (isRepositoryFolder(folder, parts[index])) throw new Error(`Sandbox: Git metadata is protected: ${target}`);
+    if (isRepositoryFolder(folder, parts[index])) throw new Error(`Sandbox: Git metadata is protected: ${target.toWellFormed()}`);
     if (index > 0 && index < parts.length && exists(path.join(folder, ".git"))) repositories.push(folder);
     if (index < parts.length) folder = path.join(folder, parts[index]!);
   }
@@ -265,10 +278,10 @@ export function assertNotGitExecution(workspace: string, target: string): void {
     const { hooks, includes } = gitExecution(repository);
     const scripts = hooks && hookScriptsFolder(hooks.path, hooks.top);
     if (scripts && (isInside(scripts, target) || isInside(realOf(scripts), target))) {
-      throw new Error(`Sandbox: Git runs the hooks in this folder outside the sandbox, so only the user can change them: ${target}`);
+      throw new Error(`Sandbox: Git runs the hooks in this folder outside the sandbox, so only the user can change them: ${target.toWellFormed()}`);
     }
     if (includes.some((file) => file === target || realOf(file) === target)) {
-      throw new Error(`Sandbox: this file is part of the repository's Git configuration, so only the user can change it: ${target}`);
+      throw new Error(`Sandbox: this file is part of the repository's Git configuration, so only the user can change it: ${target.toWellFormed()}`);
     }
   }
 }
