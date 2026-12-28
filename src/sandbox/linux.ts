@@ -421,12 +421,14 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
   masked: ReadonlyMap<string, boolean>, bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
   const contents: Array<[string, string]> = [];
   const covered: string[] = [];
+  /** What must also not be replaced together with a folder around it, and the checkout or Git folder it belongs to. */
+  const anchored: Array<{ place: string; within: string }> = [];
   const stands = new Set<string>();
   const visibleOf = (host: string) => inside(workspace, host) ? path.join(VISIBLE_WORKSPACE, path.relative(workspace, host)) : host;
   /** What is to be protected; undefined when it does not exist. Refuses links and files that have further names. */
   const inspect = async (host: string, directory: boolean) => {
     const info = await fs.lstat(fsPath(host), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
     });
     if (!info) return undefined;
     if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) {
@@ -444,10 +446,25 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     // An empty read-only folder, so no hook can be added during the command. A read-only mount has no place for it and no need.
     else if (directory && writable) args.push("--tmpfs", visible, "--remount-ro", visible);
   };
+  /**
+   * Mount a folder on itself, writable. A mount point cannot be moved or replaced. It goes above the last mount around
+   * the folder and below those inside; a hidden place or one that is read-only anyway needs none.
+   */
+  const pin = async (host: string, info: BigIntStats) => {
+    const visible = visibleOf(host);
+    const around = args.findLastIndex((arg) => path.isAbsolute(arg) && inside(arg, visible));
+    if (masked.has(visible) || args[around] === visible || !args[around - 2]?.startsWith("--bind")) return;
+    const mount: string[] = [];
+    await bindRoot(host, visible, info, true, mount);
+    args.splice(around + 1, 0, ...mount);
+  };
   for (const { host: folder, label: relative, names, top, otherCheckout } of folders) {
     signal?.throwIfAborted();
     const common = names.includes("objects");
     await refuseGitLinks(folder, relative);
+    // A submodule or worktree: ".git/modules" could be moved with all of them.
+    const outer = folders.find(({ host }) => host !== folder && inside(host, folder));
+    if (outer) anchored.push({ place: folder, within: outer.host });
     // Reflogs are written to a scratch folder: the real ones cannot be replaced by links, and the run leaves none.
     if (writable || names.includes("logs")) args.push("--tmpfs", visibleOf(path.join(folder, "logs")));
     if (common && writable) {
@@ -489,6 +506,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
         const scripts = hookScriptsFolder(hooksPath, top ?? workspace);
         await protect(scripts, true);
         covered.push(scripts);
+        anchored.push({ place: scripts, within: top ?? workspace });
         entries = [...entries, ["core.hookspath", path.join(VISIBLE_WORKSPACE, path.relative(workspace, hooksPath))]];
       }
       if (!hidden) contents.push([serializeConfig(entries), visibleOf(file)]);
@@ -525,6 +543,18 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
       const batch = directories.slice(offset, offset + GIT_QUERY_BATCH);
       executions.push(...await Promise.all(batch.map((directory) => sandboxGitExecution(directory, signal))));
     }
+    for (const [index, checkout] of directories.entries()) {
+      const { hooks } = executions[index]!, link = await readSmall(path.join(checkout, ".git"));
+      if (hooks) anchored.push({ place: hookScriptsFolder(hooks.path, hooks.top), within: checkout });
+      if (!link?.startsWith("gitdir: ")) continue;
+      // A `.git` file can name a Git folder anywhere in the project.
+      const named = path.resolve(checkout, link.slice("gitdir: ".length)), place = await realPath(named).catch(() => undefined);
+      if (!folders.some(({ host }) => host === place)) continue;
+      if (place !== named && inside(workspace, named)) {
+        throw new Error(`A .git file names its Git folder through a link, so the sandbox cannot protect it: ${path.join(path.relative(workspace, checkout), ".git")}`);
+      }
+      anchored.push({ place: place!, within: checkout });
+    }
     const includes = executions.flatMap((entry) => entry.includes);
     const { sharedHooksPath } = executions[0]!; // checkouts starts with the workspace.
     const more = [...executions.flatMap(({ hooks }) => hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
@@ -539,18 +569,27 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     for (const file of [...new Set(includes)].sort((a, b) => a.length - b.length)) {
       if (file === workspace || !inside(workspace, file) || covered.some((done) => inside(done, file))) continue;
       const info = await fs.lstat(fsPath(file), { bigint: true }).catch(() => undefined);
-      if (!info?.isDirectory()) {
-        if (info) await protect(file, false);
-        continue;
+      if (!info) continue;
+      for (const [index, checkout] of directories.entries()) if (executions[index]!.includes.includes(file)) anchored.push({ place: file, within: checkout });
+      // Git takes nothing from a folder, but it would from a file in its place.
+      if (info.isDirectory()) await pin(file, info);
+      else await protect(file, false);
+    }
+    const parents = new Set<string>();
+    for (const { place, within } of anchored) {
+      // Outside its checkout, or for a checkout that lies elsewhere, only the project ends the way up.
+      const end = inside(within, place) ? within : workspace;
+      for (let folder = path.dirname(place); folder !== end && inside(end, folder); folder = path.dirname(folder)) parents.add(folder);
+    }
+    for (const folder of [...parents].sort((a, b) => a.length - b.length)) {
+      if (covered.some((done) => inside(done, folder))) continue;
+      let info = await inspect(folder, true);
+      if (!info && handles) {
+        // Bubblewrap would create it as well, for the mount inside, but could not keep it in place.
+        await fs.mkdir(fsPath(folder)).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+        info = await inspect(folder, true);
       }
-      // Git takes nothing from a folder, but it would from a file in its place: a mount point cannot be replaced.
-      // It goes above the last mount around the folder and below those inside. A hidden or read-only place needs none.
-      const visible = visibleOf(file);
-      const around = args.findLastIndex((arg) => inside(VISIBLE_WORKSPACE, arg) && inside(arg, visible));
-      if (masked.has(visible) || args[around] === visible || args[around - 1] === "--remount-ro") continue;
-      const mount: string[] = [];
-      await bindRoot(file, visible, info, true, mount);
-      args.splice(around + 1, 0, ...mount);
+      if (info) await pin(folder, info);
     }
     if (covered.length && hardlinks.size) {
       // A read-only mount protects a name, not another link to its inode. Refuse multiply-linked files
