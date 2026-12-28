@@ -215,10 +215,16 @@ test("a cancelled run ends while the sandbox is held", { skip }, async (t) => {
 });
 
 test("a program that keeps moving a folder never uncovers its protected file", { skip }, async (t) => {
+  let mover;
+  // Runs before the cleanup of `setup`: the program would put folders back while they are removed.
+  t.after(async () => {
+    if (!mover?.kill("SIGKILL")) return;
+    await once(mover, "exit");
+  });
   const { workspace, write } = await setup(t);
   for (const folder of ["a", "b", "c"]) write(`${folder}/plain`, "ordinary");
   write("a/x/.env", HIDDEN);
-  const mover = spawn(process.execPath, ["-e", `
+  mover = spawn(process.execPath, ["-e", `
     const fs = require("node:fs");
     // Bubblewrap leaves an empty placeholder where a mount point has gone.
     const clear = (name) => { try { if (!fs.statSync(name + "/.env").size) { fs.unlinkSync(name + "/.env"); fs.rmdirSync(name); } } catch {} };
@@ -230,7 +236,6 @@ test("a program that keeps moving a folder never uncovers its protected file", {
       try { fs.renameSync(places[at], places[next]); at = next; } catch { clear(places[next]); if (!fs.existsSync(places[at])) at = next; }
       for (let wait = Math.random() * 20_000; wait > 0; wait--);
     }`], { cwd: workspace, stdio: "ignore" });
-  t.after(() => mover.kill("SIGKILL"));
   await once(mover, "spawn");
   const sandbox = new SandboxManager("workspace-write", [], workspace);
   let ran = 0;
