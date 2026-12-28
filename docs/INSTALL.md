@@ -24,6 +24,9 @@ You can install both. They share the chats and projects in `~/.penguin`.
 - Node.js >= 20 and the npm version bundled with it for the CLI. Building the
   [desktop package](#desktop-package) needs Node.js >= 22.12 and Bun >= 1.4.5.
 - No root privileges for the CLI installer
+- Git 2.38 or newer for protected modes and Penguin's Git operations. Ubuntu
+  22.04 ships Git 2.34.1; install a newer Git in an absolute directory on
+  `PATH` and run `penguin doctor` to verify it.
 - Distribution Bubblewrap for protected shell execution. See the [sandbox guide](SANDBOX.md).
 
 The installer checks the platform, architecture, Node.js version and npm

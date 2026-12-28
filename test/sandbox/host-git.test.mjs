@@ -4,12 +4,15 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { main } from "../../src/cli.ts";
 import { gitDirectoryFor, gitStatus } from "../../src/desktop/git-read.ts";
 import { gitCommit, gitPullRequest, gitStage } from "../../src/desktop/git-write.ts";
 import { assertNotGitExecution, clearGitExecutionCache, gitExecutionPaths, readGitExecution, sandboxGitExecution } from "../../src/sandbox/git-execution.ts";
+import { requireHostGit } from "../../src/sandbox/host-git.ts";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { bash } from "../../src/tools/bash.ts";
 import { clearGitIdentityCache, gitIdentity } from "../../src/tools/git-identity.ts";
@@ -86,6 +89,53 @@ test("while a command has removed HEAD, Penguin's own Git does not take the proj
     await command;
   }
   assert.equal((await gitStatus(scope)).branch.head, "main", "the command has ended");
+});
+
+test("Git 2.34.1 blocks protected commands and workbench operations before Git enters the project", { skip: process.platform !== "linux" }, async (t) => {
+  const { temp, workspace, scope } = setup(t);
+  const bin = path.join(temp, "bin"), log = path.join(temp, "unexpected");
+  write(path.join(bin, "git"), `#!/bin/sh
+if [ "$1" = --version ]; then echo 'git version 2.34.1'; exit 0; fi
+echo "$*" >> '${log}'
+exit 1
+`, 0o755);
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  const message = /Git 2\.34\.1.*Git 2\.38 or newer/;
+  const unavailable = { code: "git_unavailable", status: 503, message };
+  await assert.rejects(gitStatus(scope), unavailable);
+  await assert.rejects(gitStage(scope, { paths: ["file"] }), unavailable);
+  await assert.rejects(gitCommit(scope, { message: "one", paths: ["file"] }), unavailable);
+  assert.equal(await gitDirectoryFor(workspace), null);
+  assert.equal(await gitIdentity(workspace), undefined);
+  assert.throws(() => readGitExecution(workspace), message);
+  await assert.rejects(sandboxGitExecution(workspace), message);
+  if (!skip) for (const mode of ["workspace-write", "read-only"]) {
+    const sandbox = new SandboxManager(mode, [], workspace);
+    await assert.rejects(sandbox.execute("/usr/bin/true", [], workspace, {}, "ignore"), message);
+  }
+  const stdout = new PassThrough();
+  assert.equal(await main({ argv: ["doctor", "--json"], cwd: workspace, penguinHome: path.join(temp, "state"), stdout }), 1);
+  const check = JSON.parse(stdout.read().toString()).checks.find(({ name }) => name === "tool:git");
+  assert.equal(check.status, "fail");
+  assert.match(check.detail, message);
+  assert.equal(present(log), false);
+});
+
+test("a replacement Git that reports 2.38 but ignores safe.bareRepository is refused", { skip: process.platform !== "linux" }, async (t) => {
+  const { temp, scope } = setup(t);
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const bin = path.join(temp, "bin"), executable = path.join(bin, "git");
+  fs.mkdirSync(bin);
+  fs.symlinkSync(real, executable);
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  requireHostGit();
+  fs.unlinkSync(executable);
+  write(executable, `#!/bin/sh
+if [ "$1" = --version ]; then echo 'git version 2.38.0'; exit 0; fi
+unset GIT_CONFIG_COUNT
+exec '${real}' "$@"
+`, 0o755);
+  await assert.rejects(gitStatus(scope), { code: "git_unavailable", message: /implicit bare repositories/ });
 });
 
 test("a project that is a bare repository on purpose works as before, also with Git's own setting against others", { skip }, async (t) => {

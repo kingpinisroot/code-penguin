@@ -21,7 +21,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LFS_FILTER } from "../sandbox/git-metadata.js";
-import { gitSettings } from "../sandbox/host-git.js";
+import { gitSettings } from "./git-read.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import { isInside } from "../util/pathContainment.js";
 import { gitDiff, normalizeRelativePath, workspaceRoot, WorkbenchError, type WorkbenchErrorCode, type WorkbenchScope } from "./workbench.js";

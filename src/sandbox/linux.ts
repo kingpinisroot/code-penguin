@@ -12,6 +12,7 @@ import { isInside as inside } from "../util/pathContainment.js";
 import { isDenied, type DenyRules } from "./deny-rules.js";
 import { hookFolders, hookScriptsFolder, isGitFolder, placeOf, sandboxGitExecution, type GitExecution } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
+import { requireHostGit } from "./host-git.js";
 import { GitRedirects, ignoreLines, isPlaceholder, type Repository } from "./git-redirects.js";
 import type { ExposedTrees, MountedPath } from "./exposed-trees.js";
 import type { WalkedFolders } from "./launch-check.js";
@@ -93,6 +94,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("Linux amd64 is required for the Bubblewrap sandbox.");
   }
+  requireHostGit();
   const workspace = await dedicatedWorkspace(options.workspace);
   const workspaceInfo = await fs.stat(fsPath(workspace), { bigint: true });
   if (!workspaceInfo.isDirectory()) throw new Error("The project must be a directory.");

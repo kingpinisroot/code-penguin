@@ -112,7 +112,7 @@ Errors use an HTTP status and this body:
 | `binary_file` | 415 | Contains a NUL byte or is not valid UTF-8; `details.size` |
 | `file_too_large` | 413 | Over the limit; `details: { size, limit }` |
 | `not_a_git_repository` | 409 | Diff requested in a workspace that is not a Git repository |
-| `git_unavailable` | 503 | `git` is not installed or not on `PATH` |
+| `git_unavailable` | 503 | `git` is missing from `PATH`, older than 2.38, or could not be verified to enforce `safe.bareRepository=explicit` |
 | `git_timeout` | 504 | A Git command took longer than 10 s; `details.limit` in ms |
 | `git_failed` | 500 | Git returned an error, such as a repository owned by another user (`safe.directory`) |
 | `unsupported_preview` | 415 | Preview of a format outside the allowlist, or content that does not match its extension; `details.supported` lists extensions |

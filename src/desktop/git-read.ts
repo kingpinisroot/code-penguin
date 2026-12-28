@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gitSettings, mayBeBare, THIS_FOLDER } from "../sandbox/host-git.js";
+import { gitSettings as hostGitSettings, mayBeBare, THIS_FOLDER } from "../sandbox/host-git.js";
 import { readBoundedFile } from "../util/fsx.js";
 import {
   WORKBENCH_LIMITS,
@@ -27,6 +27,13 @@ import {
 // Git
 
 interface GitResult { stdout: Buffer; stderr: string; code: number | null; truncated: boolean }
+
+export function gitSettings(further?: Readonly<Record<string, string>>): Record<string, string> {
+  try { return hostGitSettings(further); }
+  catch (error) {
+    throw new WorkbenchError(503, "git_unavailable", error instanceof Error ? error.message : "Could not verify Git.");
+  }
+}
 
 function gitEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
