@@ -138,6 +138,23 @@ test("same setup as before: a project reached through a link", { skip: !supporte
   assert.ok(args.includes("/workspace/a/secret") && args.includes("/workspace/b/.env"));
 });
 
+test("workspace masks are the final mounts, including hard link groups and denied Git metadata", { skip: !supported }, async () => {
+  const workspace = project();
+  build(workspace, { ...repository("nested/.git"), ".env": "dummy", "nested/.git/objects/a": { hard: ".env" },
+    "nested/.git/refs/.ssh/file": "dummy", "nested/.git/hooks/.env.local": "dummy",
+    "nested/.git/objects/b": { hard: outsideFile("file") } });
+  const { args } = await compare(workspace, { deny: ["nested/.git/config"] });
+  const hide = (relative) => ["--ro-bind", "/dev/null", `/workspace/${relative}`];
+  const folder = "/workspace/nested/.git/refs/.ssh";
+  const end = [
+    ...hide(".env"), ...hide("nested/.git/config"), ...hide("nested/.git/hooks/.env.local"),
+    "--tmpfs", folder, "--remount-ro", folder,
+    ...hide("nested/.git/objects/a"), ...hide("nested/.git/objects/b"),
+    "--remount-ro", "/", "--chdir", "/workspace", "--",
+  ];
+  assert.deepEqual(args.slice(-end.length), end);
+});
+
 test("same setup as before: folders full of external hard links are masked as a whole", { skip: !supported }, async () => {
   const workspace = project();
   const file = path.join(outside, "store");

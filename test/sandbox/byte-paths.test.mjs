@@ -295,6 +295,105 @@ open('include�', 'ab').close()
   assert.match((await currentOutcome(workspace)).error, /Git metadata .*multiple hard links/);
 });
 
+test("Git data mounts cannot reveal moved files, folders or aliases in objects or refs", { skip: !supported }, async (t) => {
+  const workspace = project(t);
+  const sandbox = sandboxFor(workspace, { deny: ["private.ini"] });
+  const probe = await sandbox.diagnose();
+  if (probe.status !== "available") return t.skip(probe.detail);
+  for (const name of ["api", "ui"]) {
+    const folder = join(workspace, "packages", name);
+    fs.mkdirSync(join(folder, ".ssh"), { recursive: true });
+    for (const file of [".env", ".ssh/file", "private.ini"]) fs.writeFileSync(join(folder, file), "dummy");
+    fs.writeFileSync(join(folder, "ordinary"), "visible");
+    fs.linkSync(join(folder, ".env"), join(folder, "alias"));
+    fs.linkSync(join(folder, ".ssh/file"), bytes(folder, "/alias", 0xff));
+    fs.mkdirSync(join(folder, "ab"));
+    fs.linkSync(join(folder, "private.ini"), join(folder, "ab", "c".repeat(38)));
+    execFileSync("mkfifo", [join(folder, "fifo")]);
+  }
+  // The first command can rename an allowed parent while its denied children are mount points.
+  await run(sandbox, workspace, `
+os.mkdir('fake')
+os.chdir('fake')
+open('HEAD', 'w').write('ref: refs/heads/main\\n')
+open('config', 'w').close()
+os.rename('../packages/api', 'objects')
+os.rename('../packages/ui', 'refs')
+`);
+  let previous = "fake";
+  for (const name of ["fake", bytes("fake", 0xff), "ordinary"]) {
+    if (name !== previous) fs.renameSync(bytes(workspace, "/", previous), bytes(workspace, "/", name));
+    previous = name;
+    await run(sandbox, workspace, String.raw`
+import stat
+os.chdir(next(name for name in os.listdir(b'.') if name != b'packages'))
+for folder in (b'objects', b'refs'):
+    os.chdir(folder)
+    assert open('ordinary').read() == 'visible'
+    assert os.listdir('.ssh') == []
+    assert os.statvfs('.ssh').f_flag & os.ST_RDONLY
+    assert not stat.S_ISFIFO(os.stat('fifo').st_mode)
+    for file in (b'.env', b'private.ini', b'alias', b'alias\xff', b'ab/' + b'c'*38):
+        masked(file)
+        protected(file)
+    os.chdir('..')
+`);
+  }
+});
+
+test("conditional Git includes, hooks and sanitized config cannot replace deny masks", { skip: !supported }, async (t) => {
+  const workspace = project(t);
+  const sandbox = sandboxFor(workspace, { deny: ["./private", "fake/.git/config.worktree"] });
+  const probe = await sandbox.diagnose();
+  if (probe.status !== "available") return t.skip(probe.detail);
+  fs.mkdirSync(join(workspace, "private"));
+  fs.writeFileSync(join(workspace, "private/file"), "dummy");
+  fs.writeFileSync(join(workspace, ".env"), "dummy");
+  fs.writeFileSync(join(workspace, "ordinary"), "[user]\nname = Dummy\n");
+  await run(sandbox, workspace, String.raw`
+import subprocess
+subprocess.check_call(['git', 'init', '-q', 'fake'])
+os.chdir('fake')
+for file in ('../../.env', '../../private/file', '../../ordinary'):
+    subprocess.check_call(['git', 'config', '--file', '.git/config', '--add', 'includeIf.gitdir:/nonexistent/.path', file])
+subprocess.check_call(['git', 'config', '--file', '.git/config', 'core.hooksPath', '../private'])
+open('.git/config.worktree', 'w').write('[user]\nname = Dummy\n')
+`);
+  await run(sandbox, workspace, String.raw`
+masked('.env')
+protected('.env')
+assert os.listdir('private') == []
+masked('fake/.git/config.worktree')
+assert 'Dummy' in open('ordinary').read()
+protected('ordinary')
+`);
+});
+
+test("a clone object name never authorizes an unaccounted hard link", { skip: !supported }, async (t) => {
+  const workspace = project(t);
+  const sandbox = sandboxFor(workspace);
+  const probe = await sandbox.diagnose();
+  if (probe.status !== "available") return t.skip(probe.detail);
+  const origin = join(workspace, "../origin");
+  execFileSync("git", ["init", "-q", origin]);
+  execFileSync("git", ["init", "-q", workspace]);
+  execFileSync("git", ["remote", "add", "origin", origin], { cwd: workspace });
+  const loose = ".git/objects/ab/" + "c".repeat(38);
+  const pack = ".git/objects/pack/pack-" + "0".repeat(40) + ".pack";
+  for (const folder of [origin, workspace]) fs.mkdirSync(join(folder, ".git/objects/ab"));
+  fs.writeFileSync(join(workspace, ".env"), "dummy");
+  fs.linkSync(join(workspace, ".env"), join(workspace, loose));
+  fs.writeFileSync(join(origin, loose), "different inode");
+  fs.writeFileSync(join(workspace, ".env.local"), "dummy");
+  fs.linkSync(join(workspace, ".env.local"), join(workspace, pack));
+  fs.linkSync(join(workspace, pack), join(origin, pack));
+  await run(sandbox, workspace, `
+for file in ('${loose}', '${pack}'):
+    masked(file)
+    protected(file)
+`);
+});
+
 test("plugin masks and runtime package inspection walk byte names even with a UTF-8 twin", { skip: !supported }, async (t) => {
   const workspace = project(t);
   const stateDirectory = join(workspace, "../state");

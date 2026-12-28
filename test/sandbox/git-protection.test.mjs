@@ -204,6 +204,41 @@ test("a linked worktree outside the repository can commit in the sandbox with th
   assert.match(await readFile(join(gitDir, "config"), "utf8"), /sshCommand/, "the real config is untouched");
 });
 
+test("linked Git mounts and a second view of a worktree preserve read-root deny masks", async (t) => {
+  const main = await setup(t);
+  host(main.workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    "commit", "--allow-empty", "-qm", "base");
+  const parent = await mkdtemp(join(tmpdir(), "penguin-linked-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const workspace = join(parent, "chat");
+  host(main.workspace, "worktree", "add", "-q", "-b", "side", workspace);
+  const secret = join(main.workspace, ".git", "objects", "private");
+  const config = join(main.workspace, ".git", "config.worktree");
+  const state = join(main.workspace, ".git", "state");
+  const plugin = join(state, "plugins", "demo");
+  await mkdir(plugin, { recursive: true });
+  await writeFile(join(plugin, "SKILL.md"), "visible");
+  await writeFile(join(state, "registry.json"), "dummy");
+  await writeFile(secret, "dummy");
+  await rm(config, { force: true }); // setup's diagnostic can leave a read-only placeholder.
+  await writeFile(config, "[user]\nname = Dummy\n");
+  await writeFile(join(workspace, ".env"), "dummy");
+  await link(join(workspace, ".env"), join(workspace, "alias"));
+  const sandbox = new SandboxManager("workspace-write", [secret, config], workspace, [], "blocked", state, false, [],
+    [main.workspace, parent], undefined, [plugin]);
+  const result = await run({ workspace, sandbox }, `
+    set -eu
+    git log -1 --format=%s
+    test "$(cat '${plugin}/SKILL.md')" = visible
+    status=0
+    for file in '${secret}' '${config}' '${state}/registry.json' .env alias '${workspace}/.env' '${workspace}/alias'; do
+      test ! -s "$file" || { echo "unexpectedly visible: $file" >&2; status=1; }
+    done
+    exit "$status"`);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "base");
+});
+
 const PROTECTED = /Git metadata is protected|Git runs the hooks|part of the repository's Git configuration/;
 
 test("file tools and external edits cannot write Git metadata, however the folder is laid out", async (t) => {

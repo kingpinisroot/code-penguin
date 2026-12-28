@@ -196,6 +196,9 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     await bindRoot(root, root, info);
     readRoots.push(root);
   }
+  // Key masks by sandbox destination. A read root can expose the same workspace under its host path.
+  const masked = new Map<string, boolean>();
+  const pluginMounts: string[] = [];
   const deferredReadOnly: string[] = [];
   for (const denied of options.denyPaths ?? []) {
     if (!path.isAbsolute(denied) || inside(workspace, denied)) continue;
@@ -208,57 +211,37 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     if (info.isSymbolicLink() || await realPath(denied) !== denied || (!info.isFile() && !info.isDirectory())) {
       throw new Error("Protected read-root path is unsafe or a symlink.");
     }
-    if (info.isDirectory()) {
-      args.push("--tmpfs", denied);
-      // Defer --remount-ro on a masked ancestor (such as stateDirectory under a
-      // broad read root) until after pluginReadRoots mount onto that tmpfs.
-      if ((options.pluginReadRoots ?? []).some((root) => path.isAbsolute(root) && root !== denied && inside(denied, root))) {
-        deferredReadOnly.push(denied);
-      } else {
-        args.push("--remount-ro", denied);
-      }
-    } else if (info.isFile()) args.push("--ro-bind", "/dev/null", denied);
+    if (info.isDirectory() && (options.pluginReadRoots ?? []).some((root) => path.isAbsolute(root) && root !== denied && inside(denied, root))) {
+      // Approved plugins go on an empty state directory, after any enclosing Git or runtime mount.
+      pluginMounts.push("--tmpfs", denied);
+      deferredReadOnly.push(denied);
+    } else masked.set(denied, info.isDirectory());
   }
   // Plugin directories are the only state-directory paths a shell may see.
   // Each must be a real `.../plugins/<id>` directory; the state directory,
   // the plugins folder and the registry are never mounted.
-  // They are mounted after the read-root deny masks so a masked state
-  // directory under a broad read root cannot hide them.
   for (const root of options.pluginReadRoots ?? []) {
     if (!mountsPluginRoot(root, workspace) || deniedPath(root, ".")) continue;
     const info = await fs.lstat(fsPath(root), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
     if (!info?.isDirectory() || info.isSymbolicLink()) continue;
-    await bindRoot(root, root, info);
-    await maskPluginTree(root, info, args, deniedPath, options.signal);
+    await bindRoot(root, root, info, false, pluginMounts);
+    await maskPluginTree(root, info, masked, deniedPath, options.signal);
   }
-  for (const denied of deferredReadOnly) args.push("--remount-ro", denied);
   await bindRoot(workspace, VISIBLE_WORKSPACE, workspaceInfo, options.mode === "workspace-write");
 
   const checkouts = new Set([workspace]);
   const gitFolders: Array<{ relative: string; names: string[] }> = [];
   const writableGit = options.mode === "workspace-write";
-  const masked = new Map<string, boolean>();
-  const byteWorkspace = !workspace.isWellFormed();
-  const byteMasks = new Map<string, boolean>();
+  const workspaceInReadRoot = readRoots.some((root) => inside(root, workspace));
   const cloneMounts: string[] = [];
   const origins = new Map<string, string | undefined>();
-  function applyMask(relative: string, directory: boolean) {
-    const mount = path.join(VISIBLE_WORKSPACE, relative);
-    if (directory) args.push("--tmpfs", mount, "--remount-ro", mount);
-    else args.push("--ro-bind", "/dev/null", mount);
-  }
   function mask(relative: string, directory: boolean) {
-    if (inside(path.join(workspace, relative), cwd)) throw new Error("The command working directory is protected.");
-    // Preserve the established mount order for text paths. Emit new byte masks once, after all binds:
-    // a later bind of an ancestor (e.g. Git objects or refs) would otherwise expose the host entry again.
-    if (byteWorkspace || !relative.isWellFormed()) {
-      byteMasks.set(relative, directory);
-      return;
-    }
-    masked.set(relative, directory);
-    applyMask(relative, directory);
+    const host = path.join(workspace, relative);
+    if (inside(host, cwd)) throw new Error("The command working directory is protected.");
+    masked.set(path.join(VISIBLE_WORKSPACE, relative), directory);
+    if (workspaceInReadRoot) masked.set(host, directory);
   }
   const hardlinks = await scanner.scan({
     workspace, dev: workspaceInfo.dev, ino: workspaceInfo.ino, cwd, rules: options.denyRules, home: homedir(),
@@ -287,14 +270,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   }) : [];
   // A linked worktree (such as a worktree chat) needs its repository's Git folder, which lies outside the project.
   protectedGit.push(...await mountLinkedGit(workspace, options.mode, deniedPath, readRoots, bindRoot, args));
-  // A read-only folder mounted over the project shows the host's files again: hide the denied ones in it once more.
-  const bindProtected: BindRoot = async (source, destination, expected, writable) => {
-    await bindRoot(source, destination, expected, writable);
-    if (writable || !expected.isDirectory() || !inside(workspace, source)) return;
-    for (const [relative, directory] of [...masked]) if (inside(source, path.join(workspace, relative))) mask(relative, directory);
-  };
   if (protectedGit.length || writableGit) {
-    await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, options.mode === "workspace-write", bindProtected, args, data, handles, options.signal);
+    await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, writableGit, masked, bindRoot, args, data, handles, options.signal);
   }
   const currentWorkspace = await fs.lstat(fsPath(workspace), { bigint: true });
   if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
@@ -327,7 +304,14 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   for (const link of options.runtimeLinks ?? []) args.push("--symlink", link.target, link.destination);
   // The objects directory is bound writable above. Its shared files are individually pinned read-only.
   for (const arg of cloneMounts) args.push(arg);
-  for (const [relative, directory] of byteMasks) applyMask(relative, directory);
+  for (const arg of pluginMounts) args.push(arg);
+  for (const denied of deferredReadOnly) args.push("--remount-ro", denied);
+  // Deny masks must be the final mounts. Binding even a read-only file or an ancestor directory
+  // over a mask restores the host entry, including aliases the scan found only by counting hard links.
+  for (const [mount, directory] of masked) {
+    if (directory) args.push("--tmpfs", mount, "--remount-ro", mount);
+    else args.push("--ro-bind", "/dev/null", mount);
+  }
   args.push("--remount-ro", "/", "--chdir", path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd)), "--");
   return args;
 }
@@ -480,7 +464,7 @@ async function refuseGitLinks(folder: string, label: string) {
 
 async function protectGitMetadata(workspace: string, checkouts: Set<string>,
   hardlinks: ReadonlyMap<string, { links: number; paths: string[] }>, folders: ReadonlyArray<GitFolder>, writable: boolean,
-  bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
+  masked: ReadonlyMap<string, boolean>, bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
   const contents: Array<[string, string]> = [];
   const covered: string[] = [];
   const visibleOf = (host: string) => inside(workspace, host) ? path.join(VISIBLE_WORKSPACE, path.relative(workspace, host)) : host;
@@ -524,9 +508,12 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     }
     // A missing file is mounted empty, so it cannot be created during the command either.
     for (const name of common ? ["config", "config.worktree"] : ["config.worktree"]) {
-      const content = await readGitConfig(path.join(folder, name), `${relative}/${name}`, writable);
+      const file = path.join(folder, name);
+      // Discover host hooks even for hidden configs. Bubblewrap cannot overlay an anonymous --ro-bind-data file.
+      const hidden = masked.has(visibleOf(file));
+      const content = await readGitConfig(file, `${relative}/${name}`, writable);
       if (!content) {
-        contents.push(["", visibleOf(path.join(folder, name))]);
+        if (!hidden) contents.push(["", visibleOf(file)]);
         continue;
       }
       const config = await sanitizedGitConfig(content, signal);
@@ -544,7 +531,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
         covered.push(scripts);
         entries = [...entries, ["core.hookspath", path.join(VISIBLE_WORKSPACE, path.relative(workspace, hooksPath))]];
       }
-      contents.push([serializeConfig(entries), visibleOf(path.join(folder, name))]);
+      if (!hidden) contents.push([serializeConfig(entries), visibleOf(file)]);
     }
     if (common) {
       covered.push(path.join(folder, "hooks"), path.join(folder, "info"));
@@ -620,7 +607,7 @@ const STAT_BATCH = 128;
 
 /** Mask denied names, symlinks, special files and hard-linked files below a mounted plugin root. */
 async function maskPluginTree(
-  root: string, rootInfo: BigIntStats, args: string[], denied: DenyCheck, signal?: AbortSignal,
+  root: string, rootInfo: BigIntStats, masked: Map<string, boolean>, denied: DenyCheck, signal?: AbortSignal,
 ) {
   let entries = 0;
   const visit = async (entryPath: string, logicalPath: string, expected: BigIntStats, depth: number): Promise<void> => {
@@ -657,9 +644,9 @@ async function maskPluginTree(
             throw new Error(`Plugin directory contains an unsafe entry: ${childLogical}`);
           }
           if (info.isDirectory()) {
-            if (denied(childLogical, childLogical)) args.push("--tmpfs", childLogical, "--remount-ro", childLogical);
+            if (denied(childLogical, childLogical)) masked.set(childLogical, true);
             else await visit(childPath, childLogical, info, depth + 1);
-          } else if (info.nlink > 1n || denied(childLogical, childLogical)) args.push("--ro-bind", "/dev/null", childLogical);
+          } else if (info.nlink > 1n || denied(childLogical, childLogical)) masked.set(childLogical, false);
         }
       }
     } finally {
