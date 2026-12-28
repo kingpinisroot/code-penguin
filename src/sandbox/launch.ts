@@ -1,5 +1,8 @@
 // PENGUIN: starts Bubblewrap with a prepared sandbox and holds it after its last mount, so the mounts can be compared
 // with the scan (launch-check.ts) before the command runs.
+//
+// The only program Bubblewrap ever starts is a script inside the sandbox, and its content is sent last. If the options
+// arrive incompletely, the check fails or the application ends, that script is missing or empty and nothing runs.
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
 import { constants } from "node:fs";
@@ -13,11 +16,11 @@ import { nativeFs as fs } from "./native-fs.js";
 import { fsPath } from "./path-bytes.js";
 
 export const BWRAP = "/usr/bin/bwrap";
-/** Two empty files in the sandbox's root. Reading their contents makes Bubblewrap report and wait. */
-const MOUNTED = "/.sandbox-mounted";
-const CHECKED = "/.sandbox-checked";
-/** How the prepared arguments end: the root becomes read-only, then the command starts. */
-const SEAL = ["--remount-ro", "/", "--chdir"];
+/** An empty file. Bubblewrap closes its content once it has made every mount before it. Both files lie in the sandbox's own /dev. */
+const MOUNTED = "/dev/.sandbox-mounted";
+/** Bubblewrap waits for the content of this one, then runs it with the command and its arguments. */
+const START = "/dev/.sandbox-start";
+const START_SCRIPT = '#!/bin/sh\nexec "$@"\n';
 
 export type ToolChild = ChildProcessByStdio<Writable | null, Readable, Readable>;
 
@@ -127,11 +130,11 @@ export async function holdSandbox({ command, argv, args, handles, data, variable
   if (!command.isWellFormed() || argv.some((argument) => !argument.isWellFormed())) {
     throw new Error("Cannot pass a non-UTF-8 command or argument through the sandbox launcher.");
   }
-  const end = args.length - 1, seal = end - SEAL.length - 1;
-  if (args[end] !== "--" || SEAL.some((option, index) => args[seal + index] !== option)) throw new Error("Incomplete sandbox options.");
-  const [infoFd, mountedFd, checkedFd] = [0, 1, 2].map((offset) => 6 + handles.length + data.length + offset) as [number, number, number];
-  const options = ["--info-fd", String(infoFd), ...args.slice(0, seal),
-    "--file", String(mountedFd), MOUNTED, "--file", String(checkedFd), CHECKED, ...args.slice(seal, end), ...variables];
+  const [infoFd, mountedFd, startFd] = [0, 1, 2].map((offset) => 6 + handles.length + data.length + offset) as [number, number, number];
+  // The script comes last, so whatever is missing at the end takes it along.
+  if (args.at(-1) !== "--") throw new Error("Incomplete sandbox options.");
+  const options = ["--info-fd", String(infoFd), ...args.slice(0, -1), ...variables,
+    "--file", String(mountedFd), MOUNTED, "--perms", "0555", "--file", String(startFd), START];
   if (options.some((argument) => argument.includes("\0"))) throw new Error("Invalid NUL in sandbox options.");
   const configuration = fsPath(options.join("\0") + "\0");
   const mountedData = data.map(fsPath);
@@ -140,7 +143,7 @@ export async function holdSandbox({ command, argv, args, handles, data, variable
   const mountFds = handles.map(({ fd }) => fd);
   const empty = await fs.open("/dev/null", constants.O_RDONLY);
   handles.push(empty);
-  const child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
+  const child = spawn(BWRAP, ["--args", "4", "--", START, command, ...argv], {
     stdio: [stdin, "pipe", "pipe", "pipe", "pipe", empty.fd, ...mountFds, ...mountedData.map((content) => content === "" ? empty.fd : "pipe" as const),
       "pipe", "pipe", "pipe"],
     env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
@@ -166,8 +169,8 @@ export async function holdSandbox({ command, argv, args, handles, data, variable
     pipe.end(content);
   };
   const info = received(stdio[infoFd] as Readable), ready = received(stdio[mountedFd] as Readable);
-  const checked = stdio[checkedFd] as Duplex;
-  checked.on("error", () => {});
+  const start = stdio[startFd] as Duplex;
+  start.on("error", () => {});
   // The launcher cannot run the target until it successfully loads the filter.
   send(3, seccompFilter());
   send(4, configuration);
@@ -189,10 +192,10 @@ export async function holdSandbox({ command, argv, args, handles, data, variable
     release: () => {
       if (!running()) throw new Error("Bubblewrap ended unexpectedly.");
       child.off("exit", ended);
-      checked.end();
+      start.end(START_SCRIPT);
     },
     stop: async () => {
-      // The whole group at once: Bubblewrap's inner process must not see the withheld file end.
+      // The whole group at once; its inner process waits for the script.
       if (running()) try { process.kill(-child.pid!, "SIGKILL"); } catch { /* it has just ended */ }
       await exited;
       const errors = (await report!).trim();

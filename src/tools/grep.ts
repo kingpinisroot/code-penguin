@@ -47,8 +47,8 @@ export const grepSpec: ToolSpec = {
 
 const GREP_TIMEOUT_MS = 10_000;
 const MAX_GREP_STDOUT_CHARS = 4 * 1024 * 1024;
-/** Bubblewrap started, but the sandbox has no ripgrep. Other `bwrap:` errors are setup failures. */
-const RIPGREP_MISSING = /^bwrap:\s+execvp\s+rg:\s+No such file or directory\b/i;
+/** The shell's exit code for a missing program: the sandbox started but has no ripgrep. */
+const PROGRAM_MISSING = 127;
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -115,9 +115,12 @@ function ripgrepSearch(
           reject(new DOMException("The operation was aborted", "AbortError"));
           return;
         }
+        if (sandboxed && code === PROGRAM_MISSING) {
+          resolve(null);
+          return;
+        }
         if (sandboxed && stderr.trim().startsWith("bwrap:")) {
-          if (RIPGREP_MISSING.test(stderr.trim())) resolve(null);
-          else reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
+          reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
           return;
         }
         if (!outputTruncated && code !== 0 && code !== 1) {

@@ -53,6 +53,11 @@ the inspection and all of up to 30 further listings miss it would not be noticed
 A file that gets a second name or a different name outside the sandbox during
 these milliseconds counts as a new file, and only its own name is judged.
 
+The program Bubblewrap starts is always the same small script in the sandbox,
+which then becomes the command. Penguin sends its content last, after the checks.
+If the options arrive incompletely or Penguin ends while the sandbox is prepared,
+there is nothing to run.
+
 The inspection covers every entry of the workspace before every command and
 remembers nothing between two commands. It runs in a worker thread, so the
 application stays responsive. If the worker cannot start, stops early or gives an
