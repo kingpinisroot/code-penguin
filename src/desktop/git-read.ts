@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { gitSettings, mayBeBare, THIS_FOLDER } from "../sandbox/host-git.js";
 import { readBoundedFile } from "../util/fsx.js";
 import {
   WORKBENCH_LIMITS,
@@ -34,6 +35,7 @@ function gitEnvironment(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_")) env[key] = value;
   return {
     ...env,
+    ...gitSettings(),
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
     GIT_ALLOW_PROTOCOL: "",
@@ -157,7 +159,9 @@ interface Repository {
 export async function gitDirectoryFor(workspace: string): Promise<string | null> {
   const root = await fs.realpath(workspace).catch(() => workspace);
   try {
-    const result = await runGit(root, ["rev-parse", "--absolute-git-dir"], 8192);
+    const ask = (env?: NodeJS.ProcessEnv) => spawnGit(root, ["rev-parse", "--absolute-git-dir"], 8192, WORKBENCH_LIMITS.gitTimeoutMs, env);
+    let result = await ask();
+    if (result.code !== 0 && mayBeBare(root)) result = await ask({ ...gitEnvironment(), ...THIS_FOLDER });
     const directory = result.stdout.toString("utf8").trim();
     return result.code === 0 && path.isAbsolute(directory) ? directory : null;
   } catch {

@@ -7,6 +7,7 @@ import { execFile, spawnSync } from "node:child_process";
 import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
 import { configEntry, expandHome, firstLine, includedPath, readConfiguration, readOnOtherBranches, type ConfigEntry, type GitAnswer, type GitQuestion } from "./git-config-files.js";
+import { gitSettings, mayBeBare, THIS_FOLDER } from "./host-git.js";
 import { nativeFs, nativeFsSync } from "./native-fs.js";
 import { fsPath, pathText, realPathSync } from "./path-bytes.js";
 
@@ -59,7 +60,7 @@ function remembered<T>(answers: Cache<T>, directory: string, read: () => T): T {
 function gitEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_")) env[key] = value;
-  return { ...env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
+  return { ...env, ...gitSettings(), LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
 }
 
 /** As many as Linux follows in one path. */
@@ -73,9 +74,9 @@ const GIT_OPTIONS = { encoding: "buffer", timeout: 3000, killSignal: "SIGKILL", 
 const BYTE_PATH_ERROR = "Cannot inspect Git protections in a non-UTF-8 directory.";
 
 /** Text for Git to parse must not meet a configuration that Git refuses, nor a repository around the current folder. */
-function gitCall(directory: string, { input }: GitQuestion): { target: string | Buffer; env: NodeJS.ProcessEnv } {
+function gitCall(directory: string, { input, bare }: GitQuestion): { target: string | Buffer; env: NodeJS.ProcessEnv } {
   return input ? { target: "/", env: { ...gitEnvironment(), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }
-    : { target: fsPath(directory), env: gitEnvironment() };
+    : { target: fsPath(directory), env: { ...gitEnvironment(), ...(bare ? THIS_FOLDER : {}) } };
 }
 
 /**
@@ -159,10 +160,12 @@ export async function sandboxGitExecution(directory: string, signal?: AbortSigna
 
 /** What to ask Git about `directory`, and what follows from its answers. */
 function* inspectGitExecution(directory: string): Generator<GitQuestion, GitExecution, GitAnswer> {
-  const hooks = yield { args: HOOKS };
+  let hooks = yield { args: HOOKS };
+  const bare = !!hooks?.failed && mayBeBare(directory);
+  if (bare) hooks = yield { args: HOOKS, bare };
   if (!hooks) return { includes: [] };
-  const root = yield { args: TOP };
-  const config = yield { args: CONFIG };
+  const root = yield { args: TOP, bare };
+  const config = yield { args: CONFIG, bare };
   if (config?.failed) return yield* inspectConfigFiles(directory);
   // Text loses all space at its end. For byte paths remove only Git's delimiter, never part of the name.
   const lines = (answer: GitAnswer) => !answer || answer.failed ? "" : answer.text.isWellFormed() ? answer.text.trimEnd() : answer.text.replace(/\n$/, "");
@@ -216,7 +219,7 @@ function repositoryAround(directory: string): { git: string; common: string; top
   for (let folder = directory; ; folder = path.dirname(folder)) {
     const entry = path.join(folder, ".git");
     const link = firstLine(entry);
-    const candidates = [link?.startsWith("gitdir: ") ? path.resolve(folder, link.slice("gitdir: ".length)) : entry, folder];
+    const candidates = [link?.startsWith("gitdir: ") ? path.resolve(folder, link.slice("gitdir: ".length)) : entry, ...(mayBeBare(folder) ? [folder] : [])];
     const git = candidates.find((candidate) => isGitFolder(candidate, (name) => exists(path.join(candidate, name))));
     if (git) {
       const common = firstLine(path.join(git, "commondir"));

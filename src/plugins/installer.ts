@@ -17,6 +17,7 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { gitSettings } from "../sandbox/host-git.js";
 import { readTextFile } from "../util/fsx.js";
 import { findCatalogPlugin } from "./catalog.js";
 import {
@@ -282,7 +283,7 @@ function gitEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: home, XDG_CONFIG_HOME: home,
     GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "https", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull,
-    GIT_ASKPASS: "true", SSH_ASKPASS: "true", GIT_LFS_SKIP_SMUDGE: "1", LC_ALL: "C",
+    GIT_ASKPASS: "true", SSH_ASKPASS: "true", GIT_LFS_SKIP_SMUDGE: "1", LC_ALL: "C", ...gitSettings(),
   };
   for (const key of PASSTHROUGH_ENV) if (process.env[key]) env[key] = process.env[key];
   return env;

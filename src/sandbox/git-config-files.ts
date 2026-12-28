@@ -11,6 +11,8 @@ import { fsPath, pathText } from "./path-bytes.js";
 export interface GitQuestion {
   args: string[];
   input?: Buffer;
+  /** The folder itself is the repository, or there is none. */
+  bare?: boolean;
 }
 
 /** What Git wrote before it ended, with an error code or without; undefined when Git is not installed. */

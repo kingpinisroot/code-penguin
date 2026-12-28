@@ -8,6 +8,7 @@
 // commits and hook execution behave as in a terminal.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { gitSettings } from "./host-git.js";
 import { pathText } from "./path-bytes.js";
 
 /** Git LFS installs these locally; they are kept with their standard values only. */
@@ -112,7 +113,7 @@ export async function sanitizedGitConfig(content: Buffer, signal?: AbortSignal):
 
 function parseSanitized(content: Buffer, signal?: AbortSignal): Promise<SanitizedConfig> {
   const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C", GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null", HOME: "/nonexistent" };
+    GIT_CONFIG_GLOBAL: "/dev/null", HOME: "/nonexistent", ...gitSettings() };
   return new Promise((resolve, reject) => {
     const child = execFile("git", ["config", "--file", "-", "--no-includes", "--null", "--list"],
       // Git reads the configuration around its working directory first and fails when that has a mistake.

@@ -21,6 +21,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LFS_FILTER } from "../sandbox/git-metadata.js";
+import { gitSettings } from "../sandbox/host-git.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import { isInside } from "../util/pathContainment.js";
 import { gitDiff, normalizeRelativePath, workspaceRoot, WorkbenchError, type WorkbenchErrorCode, type WorkbenchScope } from "./workbench.js";
@@ -83,7 +84,7 @@ function writeEnvironment(): NodeJS.ProcessEnv {
     NO_COLOR: "1",
     LC_ALL: "C",
     // In the environment rather than as an argument, so that Git started by gh follows it too.
-    ...(hooks === undefined ? {} : { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: hooks }),
+    ...gitSettings(hooks === undefined ? {} : { "core.hooksPath": hooks }),
   };
 }
 
