@@ -29,7 +29,13 @@ function write(root, tree) {
 
 async function setup(t) {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "penguin-exposed-")));
+  // The rules also protect folders in the account's home.
+  const saved = process.env.HOME;
+  process.env.HOME = path.join(temp, "account");
+  fs.mkdirSync(process.env.HOME);
   t.after(() => {
+    if (saved === undefined) delete process.env.HOME;
+    else process.env.HOME = saved;
     execFileSync("chmod", ["-R", "u+rwX", temp]);
     fs.rmSync(temp, { recursive: true, force: true });
   });
@@ -54,21 +60,23 @@ async function readable(sandbox, workspace, files) {
 test("protected names and hard-linked aliases stay hidden in approved read roots", { skip }, async (t) => {
   const { temp, home, workspace } = await setup(t);
   const shared = path.join(temp, "shared"), second = path.join(temp, "second");
-  write(temp, { "elsewhere/file": HIDDEN });
-  write(workspace, { ".env": HIDDEN, "both": SHOWN, "linked-out": { link: path.join(temp, "elsewhere/file") } });
+  write(temp, { "elsewhere/file": SHOWN, "account/.ssh/id": HIDDEN, "account/.config/tool/sign-in": HIDDEN });
+  write(workspace, { ".env": HIDDEN, "both": SHOWN, "linked-out": { link: path.join(temp, "elsewhere/file") }, ".aws/key": HIDDEN });
   write(shared, {
     "notes": SHOWN, ".env.example": SHOWN, ".env": HIDDEN, "deep/er/.env.local": HIDDEN, "deep/.ssh/id": HIDDEN, "custom.conf": HIDDEN,
     "alias-own": { link: ".env" }, "alias-folder": { link: "deep/.ssh/id" }, "alias-project": { link: path.join(workspace, ".env") },
-    "alias-outside": { link: path.join(temp, "elsewhere/file") }, "one": SHOWN, "two": { link: "one" }, "across": SHOWN,
+    "alias-project-folder": { link: path.join(workspace, ".aws/key") }, "alias-account": { link: path.join(temp, "account/.ssh/id") },
+    "alias-config": { link: path.join(temp, "account/.config/tool/sign-in") },
+    "from-store": { link: path.join(temp, "elsewhere/file") }, "one": SHOWN, "two": { link: "one" }, "across": SHOWN,
   });
   write(second, { "across": { link: path.join(shared, "across") } });
   execFileSync("mkfifo", [path.join(shared, "pipe")]);
-  const names = ["notes", ".env.example", "one", "two", "across", ".env", "deep/er/.env.local", "deep/.ssh/id", "custom.conf",
-    "alias-own", "alias-folder", "alias-project", "alias-outside"].map((name) => path.join(shared, name));
+  const names = ["notes", ".env.example", "one", "two", "across", "from-store", ".env", "deep/er/.env.local", "deep/.ssh/id", "custom.conf",
+    "alias-own", "alias-folder", "alias-project", "alias-project-folder", "alias-account", "alias-config"].map((name) => path.join(shared, name));
   for (const mode of ["workspace-write", "read-only"]) {
     const sandbox = sandboxFor(workspace, { mode, deny: ["custom.conf"], read: [shared, second] });
     assert.deepEqual(await readable(sandbox, workspace, [...names, path.join(second, "across")]),
-      [...names.slice(0, 5), path.join(second, "across")]);
+      [...names.slice(0, 6), path.join(second, "across")]);
     const pipe = await bash({ command: `test ! -p '${shared}/pipe'` }, { workspace, sandbox });
     assert.equal(pipe.exitCode, 0, pipe.stderr);
   }
@@ -78,8 +86,28 @@ test("protected names and hard-linked aliases stay hidden in approved read roots
   const around = sandboxFor(workspace, { read: [home] });
   const all = ["both", ".env", "linked-out"].flatMap((name) => [path.join(workspace, name), name]);
   assert.deepEqual(await readable(around, workspace, [...all, `${home}/neighbour/.env`, `${home}/neighbour/file`,
-    `${home}/copy-of-project-secret`, `${home}/project-link`]), [`${home}/neighbour/file`],
-  "a file with a name outside the project is hidden in the project, so it is hidden everywhere");
+    `${home}/copy-of-project-secret`, `${home}/project-link`]), [`${home}/neighbour/file`, `${home}/project-link`],
+  "a link that leads out of the project hides the file in the project, wherever the project shows, but not the approved name next to it");
+});
+
+test("packages that pnpm, Bun or uv linked from a store work as read roots and runtimes, also with the project's own links to it", { skip }, async (t) => {
+  const { temp, workspace } = await setup(t);
+  // The store is approved nowhere. The project uses it as well, where the stricter rule for the project stays.
+  write(temp, { "store/index": SHOWN, "store/python": "#!/bin/sh\necho started\n", "store/lib": SHOWN });
+  fs.chmodSync(path.join(temp, "store/python"), 0o755);
+  write(temp, { "venv/bin/python": { link: "store/python" }, "venv/lib/site.py": { link: "store/lib" }, "server/package.json": "{}",
+    "server/tool": { link: "store/python" }, "server/index.js": { link: "store/index" } });
+  write(workspace, { "node_modules/package/index.js": { link: path.join(temp, "store/index") } });
+  const files = ["venv/lib/site.py", "server/index.js"].map((name) => path.join(temp, name));
+  const sandbox = sandboxFor(workspace, { read: [path.join(temp, "venv")], runtimes: [path.join(temp, "server/tool")] });
+  assert.deepEqual(await readable(sandbox, workspace, [...files, "node_modules/package/index.js"]), files);
+  const run = await bash({ command: `tool && '${temp}/venv/bin/python'` }, { workspace, sandbox });
+  assert.deepEqual([run.stdout, run.stderr], ["started\nstarted\n", ""]);
+  // A protected folder that cannot be looked through could hold a further name of any of these files.
+  if (process.getuid() === 0) return;
+  write(temp, { "venv/.ssh/id": HIDDEN, "venv/alias": { link: "venv/.ssh/id" } });
+  fs.chmodSync(path.join(temp, "venv/.ssh"), 0o000);
+  assert.deepEqual(await readable(sandbox, workspace, [...files, path.join(temp, "venv/alias")]), []);
 });
 
 test("the Git folders of a linked worktree hide protected names and aliases, and keep working", { skip }, async (t) => {
@@ -114,20 +142,20 @@ test("the Git folders of a linked worktree hide protected names and aliases, and
 
 test("runtime packages hide aliases at every destination and are refused with protected names", { skip }, async (t) => {
   const { temp, workspace } = await setup(t);
-  write(temp, { "elsewhere/file": HIDDEN });
+  write(temp, { "elsewhere/file": SHOWN, "account/.ssh/id": HIDDEN });
   write(workspace, { ".env": HIDDEN });
   // A dependency linked from elsewhere is mounted under a second name.
   const tool = path.join(temp, "pack/tool");
   write(temp, { "pack/tool": "#!/bin/sh\n", "pack/package.json": '{"dependencies":{"dep":"1"}}', "pack/alias": { link: path.join(workspace, ".env") },
-    "store/dep/package.json": "{}", "store/dep/index.js": SHOWN, "store/dep/alias": { link: path.join(temp, "elsewhere/file") },
-    "store/dep/one": SHOWN, "store/dep/two": { link: "store/dep/one" } });
+    "store/dep/package.json": "{}", "store/dep/index.js": SHOWN, "store/dep/alias": { link: path.join(temp, "account/.ssh/id") },
+    "store/dep/linked": { link: path.join(temp, "elsewhere/file") }, "store/dep/one": SHOWN, "store/dep/two": { link: "store/dep/one" } });
   fs.mkdirSync(path.join(temp, "pack/node_modules"));
   fs.symlinkSync(path.join(temp, "store/dep"), path.join(temp, "pack/node_modules/dep"));
   fs.chmodSync(tool, 0o755);
-  const files = ["store/dep/index.js", "store/dep/two", "pack/node_modules/dep/index.js", "pack/node_modules/dep/one", "pack/alias", "store/dep/alias",
+  const files = ["store/dep/index.js", "store/dep/two", "store/dep/linked", "pack/node_modules/dep/index.js", "pack/node_modules/dep/one", "pack/alias", "store/dep/alias",
     "pack/node_modules/dep/alias"].map((name) => path.join(temp, name));
   const sandbox = sandboxFor(workspace, { runtimes: [tool] });
-  assert.deepEqual(await readable(sandbox, workspace, files), files.slice(0, 4));
+  assert.deepEqual(await readable(sandbox, workspace, files), files.slice(0, 5));
   const failed = await bash({ command: "exit 3" }, { workspace, sandbox });
   assert.match(failed.stderr, /2 files below ".*" are hidden because they have hard links elsewhere/);
   write(temp, { "store/dep/.env": HIDDEN });
@@ -212,17 +240,17 @@ test("a protected symlink or an unreadable folder next to the project is refused
     error.kind === "setup-failed" && error.message.includes(`Protected path is a symlink, so the sandbox cannot hide what it leads to: ${shared}/.npmrc`));
 });
 
-test("thousands of external hard links next to the project are hidden with few mounts", { skip }, async (t) => {
+test("thousands of further names of a protected file next to the project are hidden with few mounts", { skip }, async (t) => {
   const { temp, workspace } = await setup(t);
   const shared = path.join(temp, "shared");
-  write(temp, { "store/file": HIDDEN });
+  write(temp, { "account/.ssh/id": HIDDEN });
   write(shared, { "keep": SHOWN });
   // Folders holding only such links, as a package manager's cache creates them, and folders that hold other files too.
   for (let folder = 0; folder < 40; folder++) {
     const at = path.join(shared, folder % 2 ? "full" : "mixed", String(folder));
     fs.mkdirSync(at, { recursive: true });
     if (folder % 2 === 0) fs.writeFileSync(path.join(at, "local"), SHOWN);
-    for (let file = 0; file < 60; file++) fs.linkSync(path.join(temp, "store/file"), path.join(at, String(file)));
+    for (let file = 0; file < 60; file++) fs.linkSync(path.join(temp, "account/.ssh/id"), path.join(at, String(file)));
   }
   const sandbox = sandboxFor(workspace, { read: [shared] });
   const result = await bash({ command: `cat '${shared}/keep'; find '${shared}' -type f -size +0 -exec grep -l private {} + ; true` }, { workspace, sandbox });

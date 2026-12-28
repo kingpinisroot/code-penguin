@@ -189,7 +189,7 @@ export function maskExposedLinks({ files, sizes, objects, anchors }: ExposedLink
     }
   }
   if (masks.size > limit) {
-    throw new Error(`The folders ${[...files.keys()].join(", ")} hold too many files with hard links elsewhere for the sandbox to hide. ` +
+    throw new Error(`The folders ${[...files.keys()].join(", ")} hold too many further names of protected files for the sandbox to hide. ` +
       "Remove them from sandbox.readPaths and sandbox.runtimeExecutables, or install their contents as copies.");
   }
   for (const [host, directory] of masks) events.push({ kind: "hide", host, directory });

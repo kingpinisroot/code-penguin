@@ -1,8 +1,9 @@
 // PENGUIN: finds what must stay hidden in the host folders a sandboxed command sees next to its project: the Git
 // folders of a linked worktree, approved read roots and runtime packages. Runs in the scan worker only.
 //
-// The rules are the project's own: denied names and paths, special files, and files with a hard link the walk did not
-// find. A file hidden under one name is hidden under every other name as well.
+// The rules are the project's own: denied names and paths, special files, and every further name of a protected file. In
+// the project and its repository a file is also hidden when the walk did not find all of its names. Folders that are only
+// read are the owner's choice, and no command can create a link there: pnpm, Bun and uv fill them with links to a store.
 import path from "node:path";
 import type { BigIntStats } from "node:fs";
 import { isInside } from "../util/pathContainment.js";
@@ -119,31 +120,32 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
     git = { host: trees.git.common.host, hardlinks };
   }
 
-  // The project and the linked repository can be changed by the command, so all names of a file must lie in the same
-  // one of them. Among folders that are only read, a file may have its names in several.
+  // The project and the linked repository can be changed by the command, so all names of a file must lie in one of them.
   const own: Walked = { host: workspace, hardlinks: project.hardlinks };
   const writable = git ? [git, own] : [own];
-  const names = (within: Walked[], key: string) => within.reduce((sum, { hardlinks }) => sum + (hardlinks.get(key)?.paths.length ?? 0), 0);
+  const names = (within: readonly Walked[], key: string) => within.reduce((sum, { hardlinks }) => sum + (hardlinks.get(key)?.paths.length ?? 0), 0);
   const inside = (outer: Walked[]) => writable.filter((tree) => !outer.includes(tree) && outer.some(({ host }) => isInside(host, tree.host)));
-  const hidden = new Set([...readOnly, ...writable].flatMap(({ hardlinks }) => [...hardlinks.keys()].filter((key) => protectedFiles.isNamed(key))));
-  for (const group of [[own], ...(git ? [[git]] : []), readOnly]) {
-    const all = [...group, ...inside(group)];
-    for (const { hardlinks } of group) {
-      for (const [key, { links }] of hardlinks) if (names(all, key) !== links) hidden.add(key);
-    }
+  const hidden = new Set<string>();
+  for (const tree of writable) {
+    const all = [tree, ...inside([tree])];
+    for (const [key, { links }] of tree.hardlinks) if (protectedFiles.isNamed(key) || names(all, key) !== links) hidden.add(key);
   }
+  const found = new Map<string, number>();
+  for (const { hardlinks } of [...writable, ...readOnly]) for (const [key, { paths }] of hardlinks) found.set(key, (found.get(key) ?? 0) + paths.length);
   for (const { hardlinks } of writable) walked?.addLinked(hardlinks, hidden);
   for (const { host, ...place } of trees.files) {
     if (protectedFiles.isNamed(identity(place))) throw new Error(`An approved file is another name of a protected file: ${host}`);
   }
   const granted = new Set(trees.files.map(({ host }) => host));
   const files = new Map<string, string[]>();
-  for (const { host, hardlinks } of [...readOnly, ...(git ? [git] : [])]) {
-    const found: string[] = [];
-    for (const [key, { paths }] of hardlinks) {
-      if (hidden.has(key)) found.push(...(protectedFiles.isNamed(key) ? paths : paths.filter((file) => !granted.has(file))));
+  for (const tree of [...readOnly, ...(git ? [git] : [])]) {
+    const aliases: string[] = [];
+    for (const [key, { links, paths }] of tree.hardlinks) {
+      if (protectedFiles.isNamed(key)) aliases.push(...paths);
+      // When every name of a file was found, none lies in a protected folder.
+      else if (tree === git ? hidden.has(key) : found.get(key) !== links && protectedFiles.hasName(key)) aliases.push(...paths.filter((file) => !granted.has(file)));
     }
-    if (found.length) files.set(host, found);
+    if (aliases.length) files.set(tree.host, aliases);
   }
   maskExposedLinks({ files, sizes, ...(trees.git ? { objects: path.join(trees.git.common.host, "objects") } : {}),
     anchors: [...mounted.keys(), ...granted] }, project, budget, events);
