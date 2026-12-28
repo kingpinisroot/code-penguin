@@ -32,7 +32,7 @@ Bash starts in `/workspace` or a validated subdirectory of it. Paths passed to b
 - **Diagnostics.** Tools such as `uname`, `git`, and the visible `/proc` can inspect the environment. The distro's `/usr/lib/os-release` provides `/etc/os-release` when available. The sandbox uses its own hostname and only exposes the approved system mounts. Native desktop launches with no selected folder use a dedicated scratch directory.
 - **Host requirements.** The Debian package recommends Bubblewrap 0.8 or newer. Ubuntu 24.04 and 26.04 provide versions above that packaging baseline. Ubuntu 22.04 ships an older package. The live probe determines whether the installed executable and host policy support this configuration. [Ubuntu package versions](https://packages.ubuntu.com/bubblewrap) Ubuntu may restrict creation of capability-bearing user namespaces through AppArmor. Install the distro package and have the system administrator review the policy if the probe fails. Code Penguin does not request privileges or change system security policy. [Ubuntu 24.04 release notes](https://documentation.ubuntu.com/release-notes/24.04/) · [Ubuntu AppArmor documentation](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/)
 
-The shell sees a shared live workspace. The launcher checks the current type of each entry and tolerates ordinary files disappearing between enumeration and inspection. It opens directories without following symlinks and rejects a replaced workspace root. Existing masked paths are determined at launch. Host processes that create credentials, mounts or aliases during setup or execution can change what is visible. Use a dedicated checkout with trusted concurrent writers. Install dependencies inside the approved tree with a distribution runtime. Global stores, cache directories, and hard links to files outside the workspace stay outside the supported dependency layout. The kernel and system runtime are shared with the host. Disk, CPU, memory and process quotas are outside this isolation model. Data already in allowed files can be read using an approved tool. Explicit attached sources are available to the application's read-only source tools and are not mounted into Bash. Hooks use the selected shell policy and run as lifecycle extensions once configured or granted.
+The shell sees a shared live workspace. The launcher checks the current type of each entry and tolerates ordinary files disappearing between enumeration and inspection. It opens directories without following symlinks and rejects a replaced workspace root. Existing masked paths are determined at launch, and a mask stays on its file when a folder around it is moved during the command. Host processes that create credentials, mounts or aliases during setup or execution can change what is visible. Use a dedicated checkout with trusted concurrent writers. Install dependencies inside the approved tree with a distribution runtime. Global stores, cache directories, and hard links to files outside the workspace stay outside the supported dependency layout. The kernel and system runtime are shared with the host. Disk, CPU, memory and process quotas are outside this isolation model. Data already in allowed files can be read using an approved tool. Explicit attached sources are available to the application's read-only source tools and are not mounted into Bash. Hooks use the selected shell policy and run as lifecycle extensions once configured or granted.
 
 Workspaces with many external hard links may take longer to launch. Code
 Penguin uses an empty read-only mount for subtrees that contain only those
@@ -40,6 +40,17 @@ protected links when the number of per-file mounts would be large. Package
 managers with external stores can use copy-based imports to keep dependency
 files available inside the workspace. The launcher still checks the workspace
 inspection budget and fails closed if the kernel refuses a mount.
+
+Folders can also be moved while the sandbox is prepared, for example by a second
+command. Bubblewrap therefore stops after its last mount, and the command starts
+only after two checks: every mount lies in the folder that was inspected, and
+every folder that has arrived or changed since the inspection was looked at
+again. If a protected file could have lost its mask, the sandbox is prepared
+again, up to three times, and then the command is refused with the name of the
+folder. Two limits remain. A folder that is moved back and forth so quickly that
+the inspection and all of up to 30 further listings miss it would not be noticed.
+A file that gets a second name or a different name outside the sandbox during
+these milliseconds counts as a new file, and only its own name is judged.
 
 The inspection covers every entry of the workspace before every command and
 remembers nothing between two commands. It runs in a worker thread, so the

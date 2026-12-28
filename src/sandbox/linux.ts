@@ -1,11 +1,8 @@
 import { measureSandboxSetup } from "../core/run-timing.js";
-import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { once } from "node:events";
 import { accessSync, constants, type BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { Readable, Writable } from "node:stream";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
@@ -16,11 +13,12 @@ import { isDenied, type DenyRules } from "./deny-rules.js";
 import { hookScriptsFolder, isGitFolder, sandboxGitExecution, type GitExecution } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
 import type { ExposedTrees, MountedPath } from "./exposed-trees.js";
+import type { WalkedFolders } from "./launch-check.js";
+import { BWRAP, holdSandbox, mountsInHostFolders, type HeldSandbox, type LaunchRecord, type ToolChild } from "./launch.js";
 import type { HardlinkGroups } from "./link-masks.js";
 import { MountViews, outermostMasks } from "./mount-views.js";
 import { workspaceScanner, type WorkspaceScanner } from "./workspace-scanner.js";
 
-const BWRAP = "/usr/bin/bwrap";
 const VISIBLE_WORKSPACE = "/workspace";
 const MAX_ENTRIES = 150_000;
 /** For all host folders next to the project together: toolchains and package caches are larger than projects. */
@@ -35,29 +33,6 @@ export const LINUX_ISOLATION = {
 
 function decodeMountPath(value: string): string {
   return value.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
-}
-
-// Linux x86_64 UAPI syscall numbers and classic BPF opcodes from linux/filter.h.
-function seccompFilter(): Buffer {
-  const ld = 0x20, jeq = 0x15, jset = 0x45, ret = 0x06;
-  const deny = 0x00050001, allow = 0x7fff0000, kill = 0x80000000;
-  const instructions = [
-    [ld, 0, 0, 4], [jeq, 1, 0, 0xc000003e], [ret, 0, 0, kill], // AUDIT_ARCH_X86_64
-    [ld, 0, 0, 0], [jset, 0, 1, 0x40000000], [ret, 0, 0, kill], // reject x32 ABI
-    ...[101, 248, 249, 250, 272, 298, 308, 321, 323, 425, 426, 427].flatMap((call) =>
-      [[jeq, 0, 1, call], [ret, 0, 0, deny]]),
-    [jeq, 0, 4, 41], // socket(); permit AF_INET and AF_INET6 only
-    [ld, 0, 0, 16], [jeq, 2, 0, 2], [jeq, 1, 0, 10], [ret, 0, 0, deny],
-    [ret, 0, 0, allow],
-  ];
-  const buffer = Buffer.alloc(instructions.length * 8);
-  for (const [index, [code, yes, no, value]] of instructions.entries()) {
-    buffer.writeUInt16LE(code, index * 8);
-    buffer.writeUInt8(yes, index * 8 + 2);
-    buffer.writeUInt8(no, index * 8 + 3);
-    buffer.writeUInt32LE(value, index * 8 + 4);
-  }
-  return buffer;
 }
 
 interface LinuxSandboxOptions {
@@ -116,10 +91,11 @@ export async function dedicatedWorkspace(directory: string): Promise<string> {
 
 /**
  * Build the Bubblewrap arguments. `data` collects file contents that are mounted with `--ro-bind-data`:
- * the launcher supplies them on the descriptors after `handles`, in order.
+ * the launcher supplies them on the descriptors after `handles`, in order. `record` receives what the check of the
+ * prepared sandbox needs.
  */
 export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: FileHandle[], data: string[] = [],
-  scanner: WorkspaceScanner = workspaceScanner): Promise<string[]> {
+  scanner: WorkspaceScanner = workspaceScanner, record?: LaunchRecord): Promise<string[]> {
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("Linux amd64 is required for the Bubblewrap sandbox.");
   }
@@ -247,11 +223,17 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   const writableGit = options.mode === "workspace-write";
   const visibleCwd = path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd));
   let hiddenCwdStore: string | undefined;
+  let walked: WalkedFolders | undefined;
   const hardlinks = await scanner.scan({
     workspace, dev: workspaceInfo.dev, ino: workspaceInfo.ino, cwd, rules: options.denyRules, home: homedir(),
     protectGit: writableGit, maxEntries: MAX_ENTRIES, maxGitFolders: MAX_GIT_FOLDERS,
     exposed: exposedTrees(folders, files, linked, covered), maxExposedEntries: MAX_EXPOSED_ENTRIES,
+    ...(record ? { record: true } : {}),
   }, options.signal, async (event) => {
+    if (event.kind === "walked") {
+      walked = event.folders;
+      return;
+    }
     if (event.kind === "hide") return hide(event.host, event.directory);
     if (event.kind === "hidden-links-warning") {
       options.onWarning?.(`Sandbox: ${event.files} files below ${event.trees.map((tree) => JSON.stringify(tree)).join(", ")} are hidden because they have hard links elsewhere. ` +
@@ -335,6 +317,12 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     } else args.push("--ro-bind", "/dev/null", mount);
   }
   args.push("--remount-ro", "/", "--chdir", visibleCwd, "--");
+  if (record) {
+    if (!walked) throw new Error("The sandbox's workspace inspection is incomplete.");
+    record.mounts = mountsInHostFolders(args, views, walked);
+    record.folders = { walked, workspace, rules: options.denyRules, home: homedir(), protectGit: writableGit, maxEntries: MAX_ENTRIES,
+      hidden: [...hostMasks.keys(), ...aroundPlugins, ...covered] };
+  }
   return args;
 }
 
@@ -712,11 +700,59 @@ async function maskPluginTree(
   await visit(root, root, rootInfo, 0);
 }
 
-export type ToolChild = ChildProcessByStdio<Writable | null, Readable, Readable>;
+/** Folders that move while the sandbox is prepared are rare and quick; the next attempt sees where they are now. */
+const MAX_LAUNCHES = 3;
 
+/** Start a command in the sandbox, once the prepared mounts are known to hide what the scan found. */
 export async function spawnIsolated(
-  command: string, argv: string[], options: LinuxSandboxOptions, stdin: "ignore" | "pipe", scanner?: WorkspaceScanner,
+  command: string, argv: string[], options: LinuxSandboxOptions, stdin: "ignore" | "pipe", scanner: WorkspaceScanner = workspaceScanner,
 ): Promise<ToolChild> {
+  const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
+    if (value === undefined) return [];
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0") || !value.isWellFormed()) {
+      throw new Error("Invalid environment for isolated tool.");
+    }
+    return ["--setenv", name, value];
+  });
+  for (const directory of options.runtimePathDirs ?? []) {
+    if (!path.isAbsolute(directory) || directory.includes("\0") || directory.includes(":")) {
+      throw new Error("Invalid sandbox runtime PATH directory.");
+    }
+  }
+  return measureSandboxSetup(async () => {
+    for (let launch = 1; ; launch++) {
+      const record: LaunchRecord = { mounts: [] };
+      const held = await prepareSandbox(command, argv, options, variables, stdin, scanner, record);
+      // New folders can be looked for while Bubblewrap mounts: what the scan did see is checked at its mounts.
+      const arrived = scanner.check({ check: "folders", ...record.folders! }, options.signal);
+      arrived.catch(() => {});
+      let moved: string | undefined;
+      try {
+        const root = await held.mounted;
+        moved = await arrived ?? await scanner.check({ check: "mounts", root, folders: record.mounts }, options.signal);
+        options.signal?.throwIfAborted();
+        if (moved === undefined) {
+          held.release();
+          return held.child;
+        }
+        await held.stop();
+      } catch (error) {
+        const failure = await held.stop();
+        options.signal?.throwIfAborted();
+        // A mount point that was moved away makes Bubblewrap itself fail.
+        moved = await arrived.catch(() => undefined);
+        if (moved === undefined) throw failure === undefined ? error : new Error(failure);
+      }
+      if (launch === MAX_LAUNCHES) {
+        throw new Error(`Folders were moved or replaced while the sandbox was being prepared, so protected files might be visible: ${JSON.stringify(moved)}. ` +
+          "Retry when no other program is moving them.");
+      }
+    }
+  });
+}
+
+async function prepareSandbox(command: string, argv: string[], options: LinuxSandboxOptions, variables: string[], stdin: "ignore" | "pipe",
+  scanner: WorkspaceScanner, record: LaunchRecord): Promise<HeldSandbox> {
   const runtimeHandles = [] as Awaited<ReturnType<typeof fs.open>>[];
   try {
     for (const mount of options.runtimeMounts ?? []) {
@@ -731,60 +767,9 @@ export async function spawnIsolated(
       runtimeHandles.push(handle);
     }
     const data: string[] = [];
-    const args = await measureSandboxSetup(() => linuxSandboxArgs(options, runtimeHandles, data, scanner));
+    const args = await linuxSandboxArgs(options, runtimeHandles, data, scanner, record);
     options.signal?.throwIfAborted();
-    const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
-      if (value === undefined) return [];
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0") || !value.isWellFormed()) {
-        throw new Error("Invalid environment for isolated tool.");
-      }
-      return ["--setenv", name, value];
-    });
-    for (const directory of options.runtimePathDirs ?? []) {
-      if (!path.isAbsolute(directory) || directory.includes("\0") || directory.includes(":")) {
-        throw new Error("Invalid sandbox runtime PATH directory.");
-      }
-    }
-    // Node would replace escaped bytes in argv or a string written to the pipe. Encode everything before
-    // spawning: an invalid mount must never result in a partial argument stream or fewer protections.
-    if (!command.isWellFormed() || argv.some((argument) => !argument.isWellFormed())) {
-      throw new Error("Cannot pass a non-UTF-8 command or argument through the sandbox launcher.");
-    }
-    const optionsList = [...args.slice(0, -1), ...variables];
-    if (optionsList.some((argument) => argument.includes("\0"))) throw new Error("Invalid NUL in sandbox options.");
-    const configuration = fsPath(optionsList.join("\0") + "\0");
-    const mountedData = data.map(fsPath);
-    // Each --ro-bind-data needs its own child descriptor. Empty configs and the --file
-    // placeholder (fd 5) can all read EOF from one host fd instead of separate socket pairs.
-    const mountFds = runtimeHandles.map(({ fd }) => fd);
-    const empty = await fs.open("/dev/null", constants.O_RDONLY);
-    runtimeHandles.push(empty);
-    const dataStdio = mountedData.map((content) => content === "" ? empty.fd : "pipe" as const);
-    options.signal?.throwIfAborted();
-    const child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
-      stdio: [stdin, "pipe", "pipe", "pipe", "pipe", empty.fd, ...mountFds, ...dataStdio],
-      env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-      detached: true,
-    }) as ToolChild;
-    // On EMFILE Node returns a child without pipes and emits 'error' on the next tick.
-    // once also listens for that error, before any access to stdio can throw.
-    await once(child, "spawn");
-    const filter = child.stdio[3] as Writable;
-    // The launcher cannot run the target until it successfully loads the filter.
-    filter.on("error", () => {});
-    filter.end(seccompFilter());
-    const config = child.stdio[4] as Writable;
-    config.on("error", () => {});
-    config.end(configuration);
-    // Node types only the first five descriptors; the others follow in the order given above.
-    const stdio: ReadonlyArray<Writable | Readable | null | undefined> = child.stdio;
-    for (const [index, content] of mountedData.entries()) {
-      if (content === "") continue;
-      const pipe = stdio[6 + mountFds.length + index] as Writable;
-      pipe.on("error", () => {});
-      pipe.end(content);
-    }
-    return child;
+    return await holdSandbox({ command, argv, args, handles: runtimeHandles, data, variables, stdin });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === "EMFILE" || code === "ENFILE") {

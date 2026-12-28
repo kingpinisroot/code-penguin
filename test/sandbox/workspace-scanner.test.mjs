@@ -91,6 +91,27 @@ for (const [name, [source, expected]] of Object.entries(broken)) {
   });
 }
 
+const unchecked = {
+  "exits": [`require("node:worker_threads").parentPort.on("message", () => process.exit(0))`, /inspection ended unexpectedly/],
+  "answers nothing": [answer("undefined"), /invalid answer/],
+  "answers like a scan": [answer("{ events: [], hardlinks: new Map() }"), /invalid answer/],
+  "reports a failure": [answer(`{ checked: true, failure: "disk error" }`), /disk error/],
+  "finds a change every time": [answer(`{ checked: true, moved: "/somewhere" }`), /moved or replaced while the sandbox was being prepared.*"\/somewhere"/],
+};
+
+for (const [name, [source, expected]] of Object.entries(unchecked)) {
+  test(`no command runs when the worker that checks the mounts ${name}`, { skip }, async (t) => {
+    const { workspace } = await project(t);
+    if (!await bubblewrapWorks(workspace)) return t.skip("Bubblewrap unavailable");
+    // The first worker scans, the second one checks.
+    const { scanner } = scannerWith(undefined, source);
+    const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, false, [], [], new LinuxBubblewrapProvider(scanner));
+    await assert.rejects(bash({ command: "touch ran" }, { workspace, sandbox }), expected);
+    assert.equal(existsSync(path.join(workspace, "ran")), false, "the command did not run");
+    assert.deepEqual(openBelow(workspace), []);
+  });
+}
+
 test("a worker that fails between two scans is replaced and does not end the application", { skip }, async (t) => {
   const { workspace } = await project(t);
   const { scanner, started } = scannerWith(`const { parentPort } = require("node:worker_threads"); parentPort.on("message", (message) => {

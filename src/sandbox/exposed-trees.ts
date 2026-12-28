@@ -7,6 +7,7 @@ import path from "node:path";
 import type { BigIntStats } from "node:fs";
 import { isInside } from "../util/pathContainment.js";
 import { treeRules } from "./deny-rules.js";
+import type { FolderRecord } from "./launch-check.js";
 import { maskExposedLinks, type HardlinkGroups, type ProjectLinks } from "./link-masks.js";
 import { walkTree } from "./tree-walk.js";
 import type { ScanEvent, ScanRequest } from "./workspace-scan.js";
@@ -33,7 +34,7 @@ const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}:${ino}`
 
 /** `deniedLinks` holds the inodes the project's own walk hid by name although they have further names. */
 export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, project: ProjectLinks,
-  deniedLinks: Set<string>, events: ScanEvent[]) {
+  deniedLinks: Set<string>, events: ScanEvent[], walked?: FolderRecord) {
   const { workspace, rules, home } = request;
   const rulesFor = treeRules(rules, home);
   const sizes = new Map<string, number>();
@@ -57,8 +58,9 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
     const at = (relative: string) => relative ? path.join(root, relative) : root;
     walkTree({ root, dev, ino, count,
       replaced: `A folder below ${root} was replaced during sandbox setup. Retry when it is stable.`,
-      open: ({ relative, names }) => {
+      open: ({ relative, info, names }) => {
         const folder = at(relative);
+        walked?.add(folder, info);
         sizes.set(folder, names.length);
         return { folder, denied: rulesFor(folder) };
       },

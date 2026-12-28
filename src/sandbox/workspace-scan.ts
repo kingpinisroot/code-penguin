@@ -4,9 +4,11 @@
 // It therefore runs in a worker thread (workspace-scan-worker.ts) and never on the application's own thread.
 // Every entry is inspected on every call. Nothing is skipped and nothing is remembered between two calls.
 import { constants, type BigIntStats } from "node:fs";
+import path from "node:path";
 import { entryRules, type DenyRules } from "./deny-rules.js";
 import { scanExposedTrees, type ExposedTrees } from "./exposed-trees.js";
 import { isGitFolder } from "./git-execution.js";
+import { FolderRecord, type WalkedFolders } from "./launch-check.js";
 import { maskProjectLinks, type HardlinkGroups } from "./link-masks.js";
 import { nativeFsSync as fs } from "./native-fs.js";
 import { fsPath } from "./path-bytes.js";
@@ -33,6 +35,8 @@ export interface ScanRequest {
   exposed?: ExposedTrees;
   /** For all of them together. */
   maxExposedEntries?: number;
+  /** Report every walked folder, for the check before the command starts (launch-check.ts). */
+  record?: boolean;
 }
 
 /** What the caller has to do, in the order the walk met it. Paths are relative to the workspace, encoded as in pathText. */
@@ -45,7 +49,9 @@ export type ScanEvent =
   | { kind: "hidden-links-warning"; trees: string[]; files: number }
   | { kind: "git-folder"; relative: string; names: string[]; dev: bigint; ino: bigint }
   /** A `.git` file that names the real Git folder. */
-  | { kind: "git-file"; relative: string; dev: bigint; ino: bigint };
+  | { kind: "git-file"; relative: string; dev: bigint; ino: bigint }
+  /** Last of all, if asked for: the folders of the project and of everything next to it. */
+  | { kind: "walked"; folders: WalkedFolders };
 
 export interface ScanFailure { message: string; code?: string; errno?: number; syscall?: string; path?: string }
 
@@ -66,9 +72,11 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
   const deniedLinks = new Set<string>();
   const rulesFor = entryRules(request.rules, workspace, request.home);
   const gitFolders = new Set<OpenFolder>();
+  const walked = request.record ? new FolderRecord() : undefined;
   let entries = 0;
 
   function open(folder: OpenFolder) {
+    walked?.add(folder.relative ? path.join(workspace, folder.relative) : workspace, folder.info);
     // A Git folder (.git, a bare or separate repository, a submodule's or a worktree's admin folder).
     // Its own mount point cannot be renamed or replaced; its config and hooks are protected after the walk.
     if (protectGit && isGitFolder(folder.relative, folder.names)) {
@@ -126,7 +134,8 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
       close: ({ relative, names }) => { listings.set(relative, names); } });
     const project = { workspace, cwd, hardlinks, listings };
     maskProjectLinks(project, events);
-    if (request.exposed) scanExposedTrees(request, request.exposed, project, deniedLinks, events);
+    if (request.exposed) scanExposedTrees(request, request.exposed, project, deniedLinks, events, walked);
+    if (walked) events.push({ kind: "walked", folders: walked.result() });
     return { events, hardlinks };
   } catch (error) {
     return { events, failure: describe(error) };
