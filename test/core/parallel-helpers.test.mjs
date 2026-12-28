@@ -32,14 +32,17 @@ const task = (agent, prompt) => ({ agent, prompt });
 /**
  * A run whose lead proposes these `task` calls (one array of arguments per lead turn) to real helpers. `work(prompt, request)`
  * is the helper's model, which takes several requests at once unless `concurrentRequests` says otherwise. `log` has the start and end of every helper request, `peak` how many were open at once.
+ * The first requests stay open until `atOnce` of them are, however slow the computer is; `work` comes after that, so one too many would still show.
  */
-async function lead(turns, { work = () => wait(15), concurrentRequests = true, says = "", ...options } = {}) {
+async function lead(turns, { work = () => wait(15), atOnce = 1, concurrentRequests = true, says = "", ...options } = {}) {
   const log = [];
   const events = [];
   const saved = [];
   let active = 0;
   let peak = 0;
   let turn = 0;
+  let meet;
+  const met = new Promise((resolve) => { meet = resolve; });
   const provider = { id: "fake", concurrentRequests, async chat(request) {
     if (!/Penguin helper agent named/.test(request.messages[0].content)) {
       const calls = turns[turn++];
@@ -48,6 +51,11 @@ async function lead(turns, { work = () => wait(15), concurrentRequests = true, s
     const prompt = request.messages.find(({ role }) => role === "user").content;
     log.push(`start ${prompt}`);
     peak = Math.max(peak, ++active);
+    if (active >= atOnce) meet();
+    // Helpers that never meet end as well, and the test sees a lower peak.
+    const giveUp = setTimeout(meet, 20_000);
+    await met;
+    clearTimeout(giveUp);
     try {
       const found = await work(prompt, request) ?? `Found ${prompt}`;
       return typeof found === "string" ? answer(found) : found;
@@ -76,7 +84,7 @@ const limit = (maxConcurrentDelegates) => ({ agentSettings: { ...readRuntimeSett
 test("read-only helpers of one response work together, up to the limit, and are recorded in call order", async () => {
   // The first call takes longest, so the helpers end in reverse order.
   const delays = { a: 80, b: 60, c: 40, d: 20 };
-  const run = await lead([four], { work: (prompt) => wait(delays[prompt]) });
+  const run = await lead([four], { atOnce: 4, work: (prompt) => wait(delays[prompt]) });
   assert.equal(run.peak, 4);
   assert.deepEqual(run.log.slice(-4), ["end d", "end c", "end b", "end a"]);
   assert.deepEqual(run.ids, ["t1-0", "t1-1", "t1-2", "t1-3"]);
@@ -85,10 +93,10 @@ test("read-only helpers of one response work together, up to the limit, and are 
   assert.equal(run.result.finalContent, "Lead done.");
 
   const six = ["a", "b", "c", "d", "e", "f"].map((prompt) => task("explore", prompt));
-  assert.equal((await lead([six])).peak, 4);
-  for (const count of [1, 2]) assert.equal((await lead([six], limit(count))).peak, count);
+  assert.equal((await lead([six], { atOnce: 4 })).peak, 4);
+  for (const count of [1, 2]) assert.equal((await lead([six], { atOnce: count, ...limit(count) })).peak, count);
   // An embedder's setting cannot lift the bound.
-  assert.equal((await lead([six], limit(50))).peak, 4);
+  assert.equal((await lead([six], { atOnce: 4, ...limit(50) })).peak, 4);
 });
 
 test("what a helper may do decides whether it overlaps, not its name or prompt", async () => {
@@ -128,7 +136,7 @@ test("what a helper may do decides whether it overlaps, not its name or prompt",
   const pair = [[task("h", "a"), task("h", "b")]];
   for (const [peak, cases] of [[2, together], [1, alone]]) {
     for (const [name, [def, options]] of Object.entries(cases)) {
-      const run = await lead(pair, { subagents: helper(def), ...options });
+      const run = await lead(pair, { atOnce: peak, subagents: helper(def), ...options });
       assert.deepEqual([name, run.peak, run.outputs.map(({ success }) => success)], [name, peak, [true, true]]);
     }
   }
@@ -159,7 +167,7 @@ test("helpers side by side keep the built-in tools they were admitted with", asy
   // The server offers its readFile only after the lead has looked.
   let lookups = 0;
   const later = { tools: async () => lookups++ ? [{ name: "readFile", description: "x", inputSchema: { type: "object" } }] : [], callTool: never };
-  const run = await lead(pair, { work: reads, mcpManager: later, sandboxManager: new SandboxManager("off", []) });
+  const run = await lead(pair, { atOnce: 2, work: reads, mcpManager: later, sandboxManager: new SandboxManager("off", []) });
   assert.equal(run.peak, 2);
   for (const { output } of run.outputs) assert.match(output, /import test from/);
 
@@ -204,13 +212,13 @@ test("helpers overlap only under the app's own manager, hooks and permissions, n
   }
   // A class that changes nothing gets no benefit of the doubt either: what it inherits says nothing about it.
   assert.equal((await lead(pair, { subagentManager: new class extends SubagentManager {}() })).peak, 1);
-  assert.equal((await lead(pair, { hookManager: new HookManager(), permissionEngine: new PermissionEngine() })).peak, 2);
+  assert.equal((await lead(pair, { atOnce: 2, hookManager: new HookManager(), permissionEngine: new PermissionEngine() })).peak, 2);
 });
 
 test("helpers wait for each other unless the model is known to take several requests at once", async () => {
   // `null`: a provider that does not say.
   for (const [concurrentRequests, peak] of [[true, 4], [false, 1], [null, 1]]) {
-    const run = await lead([four], { concurrentRequests });
+    const run = await lead([four], { atOnce: peak, concurrentRequests });
     assert.deepEqual([run.peak, run.outputs.map(({ output }) => output)], [peak, ["Found a", "Found b", "Found c", "Found d"]]);
   }
 });
@@ -244,7 +252,7 @@ test("a model server on this computer gets one helper request at a time, and non
 test("in a plain terminal every line of a helper names it, and a number tells helpers of one name apart", async () => {
   const err = new PassThrough();
   const run = await lead([[task("explore", "a"), task("explore", "b"), task("general", "c")]], { trackAgents: false, ui: new TTYUI(new PassThrough(), err),
-    work: reads });
+    atOnce: 2, work: reads });
   assert.equal(run.peak, 2);
   const lines = err.read().toString().split("\n").flatMap((line) => /^\S+Z (?:\[(.+?)\] )?(🔧|✅) (\w+)$/u.exec(line)?.slice(1, 4).join(" ") ?? []);
   assert.deepEqual(lines.toSorted(), [
@@ -254,7 +262,7 @@ test("in a plain terminal every line of a helper names it, and a number tells he
 });
 
 test("a writing helper never overlaps with its read-only neighbours", async () => {
-  const run = await lead([[task("explore", "a"), task("explore", "b"), task("general", "W"), task("explore", "c"), task("explore", "d")]]);
+  const run = await lead([[task("explore", "a"), task("explore", "b"), task("general", "W"), task("explore", "c"), task("explore", "d")]], { atOnce: 2 });
   const at = (entry) => run.log.indexOf(entry);
   assert.equal(run.peak, 2);
   assert.ok(Math.max(at("end a"), at("end b")) < at("start W"));
@@ -275,7 +283,7 @@ test("hooks keep helpers apart: they run commands, and one can turn a read-only 
   const run = await lead([[task("explore", "a"), task("explore", "b")]], await hooked({ event: "pre_tool", command: redirect, matcher: "task" }));
   assert.deepEqual([run.peak, run.outputs.map(({ agent }) => agent)], [1, ["general", "general"]]);
   assert.equal((await lead([four.slice(0, 2)], await hooked({ event: "session_start", command: "true" }))).peak, 1);
-  assert.equal((await lead([four.slice(0, 2)], await hooked())).peak, 2);
+  assert.equal((await lead([four.slice(0, 2)], { atOnce: 2, ...await hooked() })).peak, 2);
 });
 
 test("a task call that needs approval runs alone; a denial with guidance or a pause skips the calls after it", async () => {
@@ -305,11 +313,15 @@ test("a task call that needs approval runs alone; a denial with guidance or a pa
 
 test("stopping the run stops every helper and leaves one definite result per call", async () => {
   const controller = new AbortController();
-  const run = await lead([[...four, task("explore", "e")]], { signal: controller.signal, work: async (prompt, { signal }) => {
+  const events = [];
+  const run = await lead([[...four, task("explore", "e")]], { atOnce: 4, signal: controller.signal, work: async (prompt, { signal }) => {
     if (prompt === "a") return "Quick answer";
-    if (prompt === "d") setTimeout(() => controller.abort(), 20);
     await wait(30_000, signal);
-  } });
+  }, ui: { onEvent: async (event) => {
+    events.push(event);
+    // The first helper is done, the others are at work.
+    if (event.type === "agent_finished" && !controller.signal.aborted) setTimeout(() => controller.abort(), 20);
+  } } });
   assert.equal(run.result.stopReason, "aborted");
   assert.equal(run.active, 0);
   assert.equal(run.log.filter((entry) => entry.startsWith("start")).length, 4, "the fifth never starts");
@@ -318,7 +330,7 @@ test("stopping the run stops every helper and leaves one definite result per cal
   for (const content of run.contents.slice(1)) assert.match(content, /Run stopped/);
   // The saved conversation can be continued.
   assert.equal(normalizeHistory(run.saved).length, 7);
-  const ends = run.events.filter(({ type }) => type === "agent_finished").map(({ data }) => [data.id, data.status]).sort();
+  const ends = events.filter(({ type }) => type === "agent_finished").map(({ data }) => [data.id, data.status]).sort();
   assert.deepEqual(ends, [["t1-0", "completed"], ["t1-1", "stopped"], ["t1-2", "stopped"], ["t1-3", "stopped"]]);
 });
 
@@ -456,8 +468,8 @@ test("a failing renderer leaves no helper behind that could still be stopped, an
 
 test("the loop guard, turns, usage and tool counts are the same as one by one", async () => {
   const broken = { agent: "explore" };
-  const compare = async (turns, options) => {
-    const [together, apart] = await Promise.all([4, 1].map((count) => lead(turns, { ...limit(count), ...options })));
+  const compare = async (turns, options, atOnce = 1) => {
+    const [together, apart] = await Promise.all([4, 1].map((count) => lead(turns, { atOnce: Math.min(atOnce, count), ...limit(count), ...options })));
     const facts = ({ result, contents, events }) => ({ stopReason: result.stopReason, turns: result.turns, usage: result.usage, recovery: result.recovery,
       calls: result.attribution.entries.map(({ key, calls, errors }) => [key, calls, errors]),
       contents: contents.map((content) => content.replace(/"durationMs":\d+/, "")),
@@ -473,7 +485,7 @@ test("the loop guard, turns, usage and tool counts are the same as one by one", 
   const across = await compare([[broken, broken], [broken, ...four]], { recovery: { maxIdenticalErrors: 3 } });
   assert.deepEqual([across.together.result.stopReason, across.together.log], ["loop-guard", []]);
   // Without failures: two lead turns with four helpers each, counted once.
-  const plain = await compare([four, four]);
+  const plain = await compare([four, four], {}, 4);
   const { peak, result } = plain.together;
   assert.deepEqual([peak, plain.apart.peak, result.turns, result.usage.promptTokens], [4, 1, 3, 30]);
   assert.equal(result.attribution.entries.find(({ key }) => key === "subagent:explore").calls, 8);
