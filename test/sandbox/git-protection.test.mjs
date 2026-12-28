@@ -414,6 +414,27 @@ test("a linked worktree outside the repository can commit in the sandbox with th
   assert.match(await readFile(join(gitDir, "config"), "utf8"), /sshCommand/, "the real config is untouched");
 });
 
+test("the first command in a fresh linked worktree works in read-only mode and leaves nothing behind", async (t) => {
+  const main = await setup(t);
+  host(main.workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    "commit", "--allow-empty", "-qm", "base");
+  // The setup's own check has already run once in there; nothing of it may be needed.
+  const common = join(main.workspace, ".git");
+  for (const [name, missing] of [["fresh", []], ["bare-bones", ["hooks", "info", "logs", "config.worktree"]]]) {
+    const workspace = join(main.workspace, "..", name);
+    host(main.workspace, "worktree", "add", "-q", workspace);
+    const admin = join(common, "worktrees", name);
+    for (const entry of missing) for (const folder of [common, admin]) await rm(join(folder, entry), { recursive: true, force: true });
+    const before = [nativeFsSync.readdirSync(common), nativeFsSync.readdirSync(admin)];
+    const sandbox = new SandboxManager("read-only", [], workspace);
+    const result = await run({ workspace, sandbox }, `git log --format=%s; git status --porcelain; git config --list; ! touch file '${admin}/x' '${common}/x' 2>/dev/null`);
+    assert.equal(result.exitCode, 0, `${name}: ${result.stderr}`);
+    assert.match(result.stdout, /^base\n/);
+    assert.doesNotMatch(result.stdout, /ghp_|sshcommand/i, "the configuration is still a sanitized copy");
+    assert.deepEqual([nativeFsSync.readdirSync(common), nativeFsSync.readdirSync(admin)], before);
+  }
+});
+
 test("linked Git mounts and a second view of a worktree preserve read-root deny masks", async (t) => {
   const main = await setup(t);
   host(main.workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",

@@ -515,8 +515,8 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     });
     const visible = visibleOf(host);
     if (!info) {
-      // An empty read-only folder, so no hook can be added during the command.
-      if (directory) args.push("--tmpfs", visible, "--remount-ro", visible);
+      // An empty read-only folder, so no hook can be added during the command. A read-only mount has no place for it and no need.
+      if (directory && writable) args.push("--tmpfs", visible, "--remount-ro", visible);
       return;
     }
     if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) {
@@ -532,7 +532,7 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
     const common = names.includes("objects");
     await refuseGitLinks(folder, relative);
     // Reflogs are written to a scratch folder: the real ones cannot be replaced by links, and the run leaves none.
-    args.push("--tmpfs", visibleOf(path.join(folder, "logs")));
+    if (writable || names.includes("logs")) args.push("--tmpfs", visibleOf(path.join(folder, "logs")));
     if (common && writable) {
       // Mount points: objects and refs cannot be renamed and replaced.
       for (const name of ["objects", "refs"]) {
@@ -547,12 +547,13 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
         if (names.includes(name)) await protect(path.join(folder, name), false);
       }
     }
-    // A missing file is mounted empty, so it cannot be created during the command either.
+    // A missing file is mounted empty, so it cannot be created during a command that may write.
     for (const name of common ? ["config", "config.worktree"] : ["config.worktree"]) {
       const file = path.join(folder, name);
       // Discover host hooks even for hidden configs. Bubblewrap cannot overlay an anonymous --ro-bind-data file.
       const hidden = masked.has(visibleOf(file));
       const content = await readGitConfig(file, `${relative}/${name}`, writable);
+      if (!content && !writable) continue;
       // Bubblewrap leaves a placeholder for config.worktree. Reuse the empty input on later launches.
       if (!content || (name === "config.worktree" && content.length === 0)) {
         if (!hidden) contents.push(["", visibleOf(file)]);
