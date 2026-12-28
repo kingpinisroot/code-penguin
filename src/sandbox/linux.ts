@@ -112,7 +112,7 @@ export async function dedicatedWorkspace(directory: string): Promise<string> {
 
 /**
  * Build the Bubblewrap arguments. `data` collects file contents that are mounted with `--ro-bind-data`:
- * the launcher passes them as pipes on the descriptors after `handles`, in order.
+ * the launcher supplies them on the descriptors after `handles`, in order.
  */
 export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: FileHandle[], data: string[] = [],
   scanner: WorkspaceScanner = workspaceScanner): Promise<string[]> {
@@ -505,7 +505,8 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
       // Discover host hooks even for hidden configs. Bubblewrap cannot overlay an anonymous --ro-bind-data file.
       const hidden = masked.has(visibleOf(file));
       const content = await readGitConfig(file, `${relative}/${name}`, writable);
-      if (!content) {
+      // Bubblewrap leaves a placeholder for config.worktree. Reuse the empty input on later launches.
+      if (!content || (name === "config.worktree" && content.length === 0)) {
         if (!hidden) contents.push(["", visibleOf(file)]);
         continue;
       }
@@ -657,7 +658,6 @@ export async function spawnIsolated(
   command: string, argv: string[], options: LinuxSandboxOptions, stdin: "ignore" | "pipe", scanner?: WorkspaceScanner,
 ): Promise<ToolChild> {
   const runtimeHandles = [] as Awaited<ReturnType<typeof fs.open>>[];
-  let child: ToolChild | undefined;
   try {
     for (const mount of options.runtimeMounts ?? []) {
       const handle = await fs.open(fsPath(mount.source),
@@ -694,11 +694,21 @@ export async function spawnIsolated(
     if (optionsList.some((argument) => argument.includes("\0"))) throw new Error("Invalid NUL in sandbox options.");
     const configuration = fsPath(optionsList.join("\0") + "\0");
     const mountedData = data.map(fsPath);
-    child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
-      stdio: [stdin, "pipe", "pipe", "pipe", "pipe", "pipe", ...runtimeHandles.map(({ fd }) => fd), ...data.map(() => "pipe" as const)],
+    // Each --ro-bind-data needs its own child descriptor. Empty configs and the --file
+    // placeholder (fd 5) can all read EOF from one host fd instead of separate socket pairs.
+    const mountFds = runtimeHandles.map(({ fd }) => fd);
+    const empty = await fs.open("/dev/null", constants.O_RDONLY);
+    runtimeHandles.push(empty);
+    const dataStdio = mountedData.map((content) => content === "" ? empty.fd : "pipe" as const);
+    options.signal?.throwIfAborted();
+    const child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
+      stdio: [stdin, "pipe", "pipe", "pipe", "pipe", empty.fd, ...mountFds, ...dataStdio],
       env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
       detached: true,
     }) as ToolChild;
+    // On EMFILE Node returns a child without pipes and emits 'error' on the next tick.
+    // once also listens for that error, before any access to stdio can throw.
+    await once(child, "spawn");
     const filter = child.stdio[3] as Writable;
     // The launcher cannot run the target until it successfully loads the filter.
     filter.on("error", () => {});
@@ -708,16 +718,19 @@ export async function spawnIsolated(
     config.end(configuration);
     // Node types only the first five descriptors; the others follow in the order given above.
     const stdio: ReadonlyArray<Writable | Readable | null | undefined> = child.stdio;
-    const emptyFile = stdio[5] as Writable;
-    emptyFile.on("error", () => {});
-    emptyFile.end();
     for (const [index, content] of mountedData.entries()) {
-      const pipe = stdio[6 + runtimeHandles.length + index] as Writable;
+      if (content === "") continue;
+      const pipe = stdio[6 + mountFds.length + index] as Writable;
       pipe.on("error", () => {});
       pipe.end(content);
     }
-    await once(child, "spawn");
     return child;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "EMFILE" || code === "ENFILE") {
+      throw new Error(`Too many open files (${code}) to prepare the sandbox. Close unused files or raise the open-file limit.`, { cause: error });
+    }
+    throw error;
   } finally {
     await Promise.all(runtimeHandles.map((handle) => handle.close().catch(() => undefined)));
   }
