@@ -41,6 +41,7 @@ export interface SandboxExecution {
   enforcement: EnforcementReport;
   completion: Promise<ProcessCompletion>;
   warnings?: readonly string[];
+  failureWarnings?: readonly string[];
 }
 
 export interface SandboxRequest {
@@ -50,7 +51,7 @@ export interface SandboxRequest {
   env: NodeJS.ProcessEnv;
   stdin: "ignore" | "pipe";
   signal?: AbortSignal;
-  onWarning?: (warning: string) => void;
+  onWarning?: (warning: string, onlyOnFailure?: boolean) => void;
   toolEnvironment?: NodeJS.ProcessEnv;
   runtimeMounts?: readonly RuntimeMount[];
   runtimeLinks?: readonly RuntimeLink[];

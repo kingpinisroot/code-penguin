@@ -155,6 +155,20 @@ test("workspace masks are the final mounts, including hard link groups and denie
   assert.deepEqual(args.slice(-end.length), end);
 });
 
+test("the shared-object threshold is independent for each Git store", { skip: !supported }, async () => {
+  const workspace = project();
+  for (const [name, count] of [["one", 501], ["two", 500], ["large", 1001]]) {
+    build(workspace, { ...repository(`${name}/.git`), [`${name}/.git/objects/ab`]: dir });
+    for (let i = 0; i < count; i++) {
+      fs.linkSync(outsideFile("file"), path.join(workspace, `${name}/.git/objects/ab`, i.toString(16).padStart(38, "0")));
+    }
+  }
+  const { args } = await currentOutcome(workspace, { mode: "read-only" });
+  const folders = args.filter((_, i) => args[i - 1] === "--tmpfs" && args[i].endsWith("/objects"));
+  assert.deepEqual(folders, ["/workspace/large/.git/objects"]);
+  assert.equal(args.filter((_, i) => args[i - 1] === "/dev/null" && args[i].includes("/objects/ab/")).length, 1001);
+});
+
 test("same setup as before: folders full of external hard links are masked as a whole", { skip: !supported }, async () => {
   const workspace = project();
   const file = path.join(outside, "store");

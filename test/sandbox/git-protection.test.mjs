@@ -93,10 +93,68 @@ for (const swap of [false, true]) {
     assert.equal(read.exitCode, 0, read.stderr);
     assert.equal(read.stdout, "");
     assert.equal(inspected, false, "sandbox setup must never consult the claimed origin");
-    assert.match(read.stderr, /git clone --no-hardlinks/);
+    assert.doesNotMatch(read.stderr, /git clone --no-hardlinks/);
     assert.doesNotMatch(read.stderr, /private dummy|template|other/);
   });
 }
+
+test("externally linked dependencies do not hide history beside one unreachable shared object", async (t) => {
+  const context = await setup(t);
+  const { workspace } = context;
+  host(workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    "commit", "--allow-empty", "-qm", "base");
+  await writeFile(join(workspace, "unused"), "unreachable");
+  const hash = host(workspace, "hash-object", "-w", "unused");
+  const object = join(".git/objects", hash.slice(0, 2), hash.slice(2));
+  await link(join(workspace, object), join(workspace, "../shared"));
+  const deps = join(workspace, "node_modules");
+  await mkdir(deps);
+  for (let i = 0; i < 1_001; i++) {
+    const external = join(workspace, `../dep${i}`);
+    nativeFsSync.writeFileSync(external, "dummy");
+    nativeFsSync.linkSync(external, join(deps, `dep${i}`));
+  }
+  const result = await run(context, `
+    set -eu
+    test ! -s '${object}'
+    test ! -s node_modules/dep1000
+    git log -1 --format=%s
+    echo persisted | git hash-object -w --stdin
+  `);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const [subject, written] = result.stdout.trim().split("\n");
+  assert.equal(subject, "base");
+  assert.equal(host(workspace, "cat-file", "blob", written), "persisted");
+});
+
+test("the recovery hint identifies only the affected checkout, including from a subdirectory", async (t) => {
+  const { workspace } = await setup(t);
+  host(workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    "commit", "--allow-empty", "-qm", "parent");
+  const source = join(workspace, "../external-source");
+  host(workspace, "clone", "-q", "--no-hardlinks", workspace, source);
+  for (const name of ["nested repo", "sibling"]) host(workspace, "clone", "-q", source, name);
+  await mkdir(join(workspace, "nested repo/src"));
+  host(workspace, "clone", "-q", "--no-hardlinks", source, "nested repo/independent");
+  for (const mode of ["workspace-write", "read-only"]) {
+    const context = { workspace, sandbox: new SandboxManager(mode, [], workspace) };
+    for (const cwd of [".", "nested repo/independent"]) {
+      const parent = await bash({ command: "git log -1 --format=%s", cwd }, context);
+      assert.equal(parent.exitCode, 0, parent.stderr);
+      assert.equal(parent.stdout.trim(), "parent");
+      assert.equal(parent.stderr, "");
+      const unrelated = await bash({ command: "exit 1", cwd }, context);
+      assert.equal(unrelated.exitCode, 1);
+      assert.equal(unrelated.stderr, "");
+    }
+    const nested = await bash({ command: "git log -1 --format=%s", cwd: "nested repo/src" }, context);
+    assert.notEqual(nested.exitCode, 0);
+    assert.match(nested.stderr, /\/workspace\/nested repo/);
+    assert.match(nested.stderr, /git clone --no-hardlinks/);
+    assert.doesNotMatch(nested.stderr, /sibling|external-source|nested repo\/src|parent/);
+  }
+});
 
 test("a large local clone runs ordinary commands with a read-only hidden object store; --no-hardlinks restores Git", async (t) => {
   const { workspace: origin } = await setup(t);

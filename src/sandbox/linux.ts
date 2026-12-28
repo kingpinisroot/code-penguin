@@ -218,7 +218,6 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   const writableGit = options.mode === "workspace-write";
   const visibleCwd = path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd));
   let hiddenCwdStore: string | undefined;
-  let hiddenGitObjects = false;
   const hardlinks = await scanner.scan({
     workspace, dev: workspaceInfo.dev, ino: workspaceInfo.ino, cwd, rules: options.denyRules, home: homedir(),
     protectGit: writableGit, maxEntries: MAX_ENTRIES, maxGitFolders: MAX_GIT_FOLDERS,
@@ -229,8 +228,14 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
         if (!event.gitObjects || !event.directory) throw new Error("The command working directory is protected.");
         hiddenCwdStore = path.join(VISIBLE_WORKSPACE, event.relative);
       }
-      if (event.gitObjects) hiddenGitObjects = true;
       hostMasks.set(host, event.directory);
+      return;
+    }
+    if (event.kind === "git-history-warning") {
+      const checkout = JSON.stringify(path.join(VISIBLE_WORKSPACE, event.checkout));
+      // Individually masked objects can be unreachable, leaving history and new writes unaffected.
+      options.onWarning?.(`Sandbox: Git history in ${checkout} may be unavailable because hard-linked Git objects are hidden. ` +
+        "Run git clone --no-hardlinks <source> <new-directory> outside the sandbox and open the new clone.", !event.wholeStore);
       return;
     }
     const { relative, dev, ino } = event;
@@ -281,10 +286,6 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
       if (inside(source, host)) masked.set(path.join(destination, path.relative(source, host)), directory);
       else if (inside(host, source)) throw new Error("Sandbox runtime is inside a protected directory.");
     }
-  }
-  if (hiddenGitObjects) {
-    options.onWarning?.("Sandbox: Git history may be unavailable because hard-linked Git objects are hidden. " +
-      "Run git clone --no-hardlinks <source> <new-directory> outside the sandbox and open the new clone.");
   }
   if (protectedGit.length || writableGit) {
     await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, writableGit, masked, bindRoot, args, data, handles, options.signal);

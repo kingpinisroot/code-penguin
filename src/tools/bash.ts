@@ -84,6 +84,9 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
       if (timer) clearTimeout(timer);
       if (hardTimer) clearTimeout(hardTimer);
       context?.signal?.removeEventListener("abort", stop);
+      if (code !== 0 && execution.failureWarnings?.length) {
+        stderrBuf = Buffer.concat([Buffer.from(execution.failureWarnings.join("\n") + "\n"), stderrBuf]);
+      }
       resolve({
         stdout: truncate(stdoutBuf),
         stderr: truncate(stderrBuf),

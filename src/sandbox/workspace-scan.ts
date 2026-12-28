@@ -13,7 +13,7 @@ import { nativeFsSync as fs } from "./native-fs.js";
 
 /** Entries counted against the limit and inspected together before any of them is acted on. */
 const STAT_BATCH = 128;
-/** From this many external hard links on, folders that hold nothing else are masked as a whole. */
+/** Above this many external hard links, group masks for dependency folders or individual Git stores. */
 const MANY_LINK_MASKS = 1_000;
 /** Linux O_PATH: refers to a file without opening its contents. Node does not name it. */
 const O_PATH = 0o10000000;
@@ -37,6 +37,7 @@ export interface ScanRequest {
 /** What the caller has to do, in the order the walk met it. Paths are relative to the workspace, encoded as in pathText. */
 export type ScanEvent =
   | { kind: "mask"; relative: string; directory: boolean; gitObjects?: boolean }
+  | { kind: "git-history-warning"; checkout: string; wholeStore: boolean }
   | { kind: "git-folder"; relative: string; names: string[]; dev: bigint; ino: bigint }
   /** A `.git` file that names the real Git folder. */
   | { kind: "git-file"; relative: string; dev: bigint; ino: bigint };
@@ -183,6 +184,17 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
 // Only for reporting and widening a mask to the entire object store. No name can exempt a hard link.
 const OBJECT_PATH = /(?:^|\/)objects\/(?:[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?|pack\/pack-[a-f0-9]{40}(?:[a-f0-9]{24})?\.(?:pack|idx|rev|bitmap))$/;
 
+/** Locate the nearest checkout for diagnostics, including during read-only scans. */
+function currentGitFolder(workspace: string, cwd: string, listings: ReadonlyMap<string, string[]>): string | undefined {
+  for (let folder = cwd; ; folder = path.dirname(folder)) {
+    const relative = path.relative(workspace, folder);
+    const names = listings.get(relative);
+    if (names?.includes(".git")) return path.join(relative, ".git");
+    if (names && isGitFolder(relative, names)) return relative;
+    if (folder === workspace || folder === "/") return;
+  }
+}
+
 /** Files with a hard link outside the project (or in a place the walk masks). */
 function maskExternalLinks({ workspace, cwd }: ScanRequest, hardlinks: HardlinkGroups, listings: ReadonlyMap<string, string[]>, events: ScanEvent[]) {
   const masks = new Map<string, boolean>();
@@ -191,19 +203,20 @@ function maskExternalLinks({ workspace, cwd }: ScanRequest, hardlinks: HardlinkG
     for (const relative of paths) masks.set(relative, false);
   }
   // Mixed fanouts (a local clone with new objects) cannot be folded by the all-children rule below.
-  // Keep the store mask last, covering even independently denied files and nested mounts.
-  const many = masks.size > MANY_LINK_MASKS;
-  const gitMasks = new Set<string>();
+  // Only the shared objects of this store count toward masking the entire directory.
+  const gitMasks = new Map<string, string[]>();
   for (const relative of masks.keys()) {
     const object = OBJECT_PATH.exec(relative);
     if (!object) continue;
     const git = relative.slice(0, object.index);
-    const store = git ? `${git}/objects` : "objects";
-    if (!gitMasks.has(store)) {
+    let files = gitMasks.get(git);
+    if (!files) {
       const names = listings.get(git);
       if (!names || !isGitFolder(git, names)) continue;
+      files = [];
+      gitMasks.set(git, files);
     }
-    gitMasks.add(many ? store : relative);
+    files.push(relative);
     masks.delete(relative);
   }
   if (masks.size > MANY_LINK_MASKS) {
@@ -216,7 +229,21 @@ function maskExternalLinks({ workspace, cwd }: ScanRequest, hardlinks: HardlinkG
     }
   }
   for (const [relative, directory] of masks) events.push({ kind: "mask", relative, directory });
-  for (const relative of gitMasks) events.push({ kind: "mask", relative, directory: many, gitObjects: true });
+  if (!gitMasks.size) return;
+  const current = currentGitFolder(workspace, cwd, listings);
+  // Keep enclosing store masks last, even if a repository is nested inside another object store.
+  for (const [git, files] of [...gitMasks].sort(([a], [b]) => b.length - a.length)) {
+    const wholeStore = files.length > MANY_LINK_MASKS;
+    if (wholeStore) {
+      events.push({ kind: "mask", relative: path.join(git, "objects"), directory: true, gitObjects: true });
+    } else {
+      for (const relative of files) events.push({ kind: "mask", relative, directory: false });
+    }
+    if (git === current) {
+      const checkout = path.basename(git) === ".git" ? path.dirname(git) : git;
+      events.push({ kind: "git-history-warning", checkout, wholeStore });
+    }
+  }
 }
 
 /** An error as plain data: a copy between threads would lose the system error's fields. */
