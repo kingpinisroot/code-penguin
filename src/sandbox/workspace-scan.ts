@@ -36,9 +36,7 @@ export interface ScanRequest {
 
 /** What the caller has to do, in the order the walk met it. Paths are relative to the workspace, encoded as in pathText. */
 export type ScanEvent =
-  | { kind: "mask"; relative: string; directory: boolean }
-  /** One link is unaccounted for. Mask unless the launcher proves it belongs to a local clone's origin. */
-  | { kind: "clone-object"; relative: string; git: string; inode: string; links: number }
+  | { kind: "mask"; relative: string; directory: boolean; gitObjects?: boolean }
   | { kind: "git-folder"; relative: string; names: string[]; dev: bigint; ino: bigint }
   /** A `.git` file that names the real Git folder. */
   | { kind: "git-file"; relative: string; dev: bigint; ino: bigint };
@@ -173,7 +171,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
         leave();
       }
     }
-    for (const [relative, directory] of externalLinkMasks(request, hardlinks, listings, events)) events.push({ kind: "mask", relative, directory });
+    maskExternalLinks(request, hardlinks, listings, events);
     return { events, hardlinks };
   } catch (error) {
     return { events, failure: describe(error) };
@@ -182,27 +180,31 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
   }
 }
 
-// Loose SHA-1/SHA-256 objects and their pack files. A matching name alone never authorizes a mount.
+// Only for reporting and widening a mask to the entire object store. No name can exempt a hard link.
 const OBJECT_PATH = /(?:^|\/)objects\/(?:[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?|pack\/pack-[a-f0-9]{40}(?:[a-f0-9]{24})?\.(?:pack|idx|rev|bitmap))$/;
 
 /** Files with a hard link outside the project (or in a place the walk masks). */
-function externalLinkMasks({ workspace, cwd }: ScanRequest, hardlinks: HardlinkGroups, listings: ReadonlyMap<string, string[]>, events: ScanEvent[]) {
+function maskExternalLinks({ workspace, cwd }: ScanRequest, hardlinks: HardlinkGroups, listings: ReadonlyMap<string, string[]>, events: ScanEvent[]) {
   const masks = new Map<string, boolean>();
-  for (const [inode, { links, paths }] of hardlinks) {
+  for (const { links, paths } of hardlinks.values()) {
     if (links === paths.length) continue;
-    for (const relative of paths) {
-      const object = links === paths.length + 1 && OBJECT_PATH.exec(relative);
-      if (object) {
-        const git = relative.slice(0, object.index);
-        const names = listings.get(git);
-        if (names && isGitFolder(git, names)) {
-          // Keep the candidate out of subtree folding until the launcher has checked the missing link.
-          events.push({ kind: "clone-object", relative, git, inode, links });
-          continue;
-        }
-      }
-      masks.set(relative, false);
+    for (const relative of paths) masks.set(relative, false);
+  }
+  // Mixed fanouts (a local clone with new objects) cannot be folded by the all-children rule below.
+  // Keep the store mask last, covering even independently denied files and nested mounts.
+  const many = masks.size > MANY_LINK_MASKS;
+  const gitMasks = new Set<string>();
+  for (const relative of masks.keys()) {
+    const object = OBJECT_PATH.exec(relative);
+    if (!object) continue;
+    const git = relative.slice(0, object.index);
+    const store = git ? `${git}/objects` : "objects";
+    if (!gitMasks.has(store)) {
+      const names = listings.get(git);
+      if (!names || !isGitFolder(git, names)) continue;
     }
+    gitMasks.add(many ? store : relative);
+    masks.delete(relative);
   }
   if (masks.size > MANY_LINK_MASKS) {
     // Per-file mounts are costly in dependency stores full of external hard links.
@@ -213,7 +215,8 @@ function externalLinkMasks({ workspace, cwd }: ScanRequest, hardlinks: HardlinkG
       masks.set(folder, true);
     }
   }
-  return masks;
+  for (const [relative, directory] of masks) events.push({ kind: "mask", relative, directory });
+  for (const relative of gitMasks) events.push({ kind: "mask", relative, directory: many, gitObjects: true });
 }
 
 /** An error as plain data: a copy between threads would lose the system error's fields. */

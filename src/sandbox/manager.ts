@@ -285,12 +285,14 @@ export class SandboxManager {
     const runtime = this.mode === "off" ? undefined : await resolveRuntimeVisibility(
       this.policy.runtimeExecutables, this.policy, env, cwd,
     );
+    const warnings: string[] = [];
     const request: SandboxRequest = {
       command, args: [...args], cwd, env: this.sanitizeEnv(env), stdin, signal, toolEnvironment,
+      onWarning: (warning) => warnings.push(warning),
       runtimeMounts: runtime?.mounts, runtimeLinks: runtime?.links, runtimePathDirs: runtime?.pathDirs,
     };
     const child = await this.provider.execute(request, this.policy);
-    return { child, enforcement, completion: processCompletion(child, signal) };
+    return { child, enforcement, completion: processCompletion(child, signal), ...(warnings.length ? { warnings } : {}) };
   }
 
   async executeMcp(command: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv,

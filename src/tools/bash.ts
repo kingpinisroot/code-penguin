@@ -70,7 +70,8 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   const child = execution.child;
   return new Promise((resolve) => {
     let stdoutBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-    let stderrBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let stderrBuf: Buffer<ArrayBufferLike> = execution.warnings?.length
+      ? Buffer.from(execution.warnings.join("\n") + "\n") : Buffer.alloc(0);
     let timedOut = false;
     let closed = false;
 

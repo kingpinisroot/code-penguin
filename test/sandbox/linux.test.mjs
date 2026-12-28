@@ -71,6 +71,20 @@ test("a configured read root is readable but not writable in the isolated shell"
   assert.equal(await readFile(join(readRoot, "note.txt"), "utf8"), "readable");
 });
 
+test("a runtime mount containing the workspace preserves hard link masks in both views", async (t) => {
+  const { temp, workspace } = await setup(t);
+  const tool = join(temp, "tool");
+  await writeFile(tool, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await writeFile(join(temp, "package.json"), "{}");
+  const outside = await mkdtemp(join(tmpdir(), "penguin-external-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await writeFile(join(outside, "file"), "dummy");
+  await link(join(outside, "file"), join(workspace, "alias"));
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, false, [tool]);
+  const result = await bash({ command: `test -x '${tool}' && test ! -s alias && test ! -s '${workspace}/alias'` }, { workspace, sandbox });
+  assert.equal(result.exitCode, 0, result.stderr);
+});
+
 test("sandbox startup tolerates ordinary file removal and replacement during a directory listing", async (t) => {
   const { workspace } = await setup(t);
   const removed = join(workspace, "removed.tmp");

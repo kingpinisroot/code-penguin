@@ -11,6 +11,7 @@ import { parseConfigList, serializeConfig } from "../../src/sandbox/git-metadata
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { bash } from "../../src/tools/bash.ts";
 import { clearGitIdentityCache } from "../../src/tools/git-identity.ts";
+import { currentOutcome } from "../fixtures/scan-compare.mjs";
 
 const hostEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
 const host = (cwd, ...args) => execFileSync("git", args, { cwd, env: hostEnv, encoding: "utf8" }).trim();
@@ -48,6 +49,137 @@ async function setup(t) {
 }
 
 const run = async (context, command) => bash({ command }, context);
+
+for (const swap of [false, true]) {
+  test(`a fake origin with a ${swap ? "directory swap" : "static symlink"} cannot uncover a denied hard link`, async (t) => {
+    const main = await setup(t);
+    host(main.workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+      "commit", "--allow-empty", "-qm", "base");
+    const workspace = join(main.workspace, "../side");
+    host(main.workspace, "worktree", "add", "-q", workspace);
+    const context = { workspace, sandbox: new SandboxManager("workspace-write", [], workspace) };
+    const origin = join(main.workspace, ".git/x");
+    const fanout = join(origin, "objects/ab");
+    const object = "c".repeat(38);
+    const alias = `f/.git/objects/ab/${object}`;
+    const prepare = await run(context, `
+      set -eu
+      git init -q f
+      git -C f remote add origin '${origin}'
+      mkdir -p f/.git/objects/ab '${origin}/objects'
+      echo template > .env
+      ln .env '${alias}'
+      ${swap ? `mkdir '${fanout}'; echo other > '${fanout}/${object}'` : ""}
+      ln -s '${workspace}/f/.git/objects/ab' '${swap ? `${fanout}-swap` : fanout}'
+    `);
+    assert.equal(prepare.exitCode, 0, prepare.stderr);
+    await writeFile(join(workspace, ".env"), "private dummy contents");
+    // Interleave the reviewer's swap at the old realpath/lstat boundary, without relying on scheduling.
+    const fs = nativeFsSync.promises;
+    const realpath = fs.realpath;
+    let inspected = false;
+    t.mock.method(fs, "realpath", async (file, ...args) => {
+      const result = await realpath(file, ...args);
+      if (String(file) === join(fanout, object)) {
+        inspected = true;
+        if (swap) {
+          await fs.rename(fanout, `${fanout}-old`);
+          await fs.rename(`${fanout}-swap`, fanout);
+        }
+      }
+      return result;
+    });
+    const read = await run(context, `cat .env '${alias}' 2>/dev/null || :`);
+    assert.equal(read.exitCode, 0, read.stderr);
+    assert.equal(read.stdout, "");
+    assert.equal(inspected, false, "sandbox setup must never consult the claimed origin");
+    assert.match(read.stderr, /git clone --no-hardlinks/);
+    assert.doesNotMatch(read.stderr, /private dummy|template|other/);
+  });
+}
+
+test("a large local clone runs ordinary commands with a read-only hidden object store; --no-hardlinks restores Git", async (t) => {
+  const { workspace: origin } = await setup(t);
+  const parent = join(origin, "../projects");
+  await mkdir(parent);
+  const workspace = join(parent, "clone");
+  const objects = join(workspace, ".git/objects");
+  for (let i = 0; i < 4_100; i++) nativeFsSync.writeFileSync(join(origin, `file${i}`), `fixture ${i}`);
+  host(origin, "add", ".");
+  host(origin, "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    "commit", "-qm", "dummy history");
+  host(origin, "clone", "-q", origin, workspace);
+  // Mixed fanouts defeat folding that requires every file in a directory to be masked.
+  let shared = 0;
+  for (const name of nativeFsSync.readdirSync(objects).filter((name) => /^[a-f0-9]{2}$/.test(name))) {
+    const folder = join(objects, name);
+    for (const file of nativeFsSync.readdirSync(folder)) if (nativeFsSync.statSync(join(folder, file)).nlink > 1) shared++;
+    await writeFile(join(folder, "local"), "private to clone");
+  }
+  assert.ok(shared > 4_000, `${shared} shared objects`);
+  await writeFile(join(objects, ".env"), "dummy contents");
+  await link(join(objects, ".env"), join(workspace, "alias"));
+  for (const mode of ["workspace-write", "read-only"]) {
+    const { args, pinned, error } = await currentOutcome(workspace, { mode });
+    assert.ok(args, error);
+    assert.ok(args.length < 500 && pinned.length < 32, `${args.length} arguments, ${pinned.length} descriptors`);
+    const store = "/workspace/.git/objects";
+    assert.deepEqual(args.slice(-9), ["--tmpfs", store, "--remount-ro", store, "--remount-ro", "/", "--chdir", "/workspace", "--"]);
+    const sandbox = new SandboxManager(mode, [], workspace, [], "blocked", undefined, false, [], [parent]);
+    const result = await run({ workspace, sandbox }, `
+      set -eu
+      cat file0
+      for root in /workspace '${workspace}'; do
+        test ! -s "$root/alias"
+        test -z "$(ls -A "$root/.git/objects")"
+        if touch "$root/.git/objects/new" 2>/dev/null; then exit 13; fi
+      done
+      if echo new | git hash-object -w --stdin >/dev/null 2>&1; then exit 14; fi
+    `);
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(result.stdout, "fixture 0");
+    assert.match(result.stderr, /hard[- ]link/i);
+    assert.match(result.stderr, /git history/i);
+    assert.match(result.stderr, /git clone --no-hardlinks/);
+    assert.doesNotMatch(result.stderr, /dummy|fixture|private to clone/);
+    const log = await run({ workspace, sandbox }, "git log -1 --format=%s");
+    assert.notEqual(log.exitCode, 0);
+    assert.match(log.stderr, /git clone --no-hardlinks/);
+    const inside = await bash({ command: "pwd && test -z \"$(ls -A)\" && ! touch new", cwd: ".git/objects/pack" },
+      { workspace, sandbox });
+    assert.equal(inside.exitCode, 0, inside.stderr);
+    assert.equal(inside.stdout.trim(), "/workspace/.git/objects/pack");
+  }
+  const restored = join(parent, "restored");
+  host(origin, "clone", "--no-hardlinks", "-q", origin, restored);
+  const log = await run({ workspace: restored }, "git log -1 --format=%s && echo new | git hash-object -w --stdin");
+  assert.equal(log.exitCode, 0, log.stderr);
+  assert.equal(log.stderr, "");
+  const [subject, hash] = log.stdout.trim().split("\n");
+  assert.equal(subject, "dummy history");
+  assert.equal(host(restored, "cat-file", "blob", hash), "new");
+});
+
+test("a linked Git directory containing the checkout cannot expose a second view of a masked file", async (t) => {
+  const main = await setup(t);
+  host(main.workspace, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    "commit", "--allow-empty", "-qm", "base");
+  const workspace = join(main.workspace, ".git/side");
+  host(main.workspace, "worktree", "add", "-q", workspace);
+  const denied = join(main.workspace, ".git/objects/private");
+  await writeFile(denied, "dummy");
+  await writeFile(join(workspace, ".env"), "dummy");
+  await link(join(workspace, ".env"), join(workspace, "alias"));
+  const sandbox = new SandboxManager("workspace-write", [denied], workspace);
+  const result = await run({ workspace, sandbox }, `
+    set -eu
+    git log -1 --format=%s
+    for file in .env alias '${workspace}/.env' '${workspace}/alias' '${denied}'; do test ! -s "$file"; done
+  `);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "base");
+  assert.equal(result.stderr, "");
+});
 
 test("a sandboxed shell can commit but cannot change what Git runs or where it connects", async (t) => {
   const context = await setup(t);

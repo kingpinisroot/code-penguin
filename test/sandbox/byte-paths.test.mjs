@@ -195,7 +195,7 @@ test("a protected symlink under a raw name refuses the command without exposing 
   assert.equal(fs.existsSync(join(workspace, "ran")), false);
 });
 
-test("a local clone renamed to a byte path keeps its loose and packed Git objects readable", { skip: !supported }, async (t) => {
+test("a local clone at a byte path hides both loose and packed external hard links", { skip: !supported }, async (t) => {
   const workspace = project(t);
   const sandbox = sandboxFor(workspace);
   const probe = await sandbox.diagnose();
@@ -212,21 +212,27 @@ test("a local clone renamed to a byte path keeps its loose and packed Git object
   const object = join(".git/objects", head.slice(0, 2), head.slice(2));
   git("clone", "-q", origin, "repo");
   assert.equal(fs.statSync(join(workspace, "repo", object)).nlink, 2);
+  const packs = fs.readdirSync(join(workspace, "repo/.git/objects/pack")).filter((name) => /\.(pack|idx)$/.test(name));
+  assert.ok(packs.length >= 2);
+  for (const name of packs) assert.equal(fs.statSync(join(workspace, "repo/.git/objects/pack", name)).nlink, 2);
+  git("clone", "-q", "--no-hardlinks", origin, "independent");
   for (const suffix of [0xff, "�"]) {
     const repo = bytes(workspace, "/repo", suffix);
+    const independent = bytes(workspace, "/independent", suffix);
     fs.renameSync(join(workspace, "repo"), repo);
+    fs.renameSync(join(workspace, "independent"), independent);
     for (const mode of ["workspace-write", "read-only"]) await run(sandboxFor(workspace, { mode }), workspace, String.raw`
 import subprocess
-os.chdir(${suffix === 0xff ? "b'repo\\xff'" : "'repo�'"})
-assert subprocess.check_output(['git', 'log', '--format=%s']) == b'loose\npacked\n'
-assert os.stat('${object}').st_dev == os.stat('.git/objects').st_dev
-assert os.statvfs('${object}').f_flag & os.ST_RDONLY
-protected('${object}')
-for name in os.listdir('.git/objects/pack'):
-    if name.endswith(('.pack', '.idx')):
-        protected('.git/objects/pack/' + name)
+suffix = ${suffix === 0xff ? "b'\\xff'" : "'�'.encode()"}
+assert subprocess.check_output(['git', 'log', '--format=%s'], cwd=b'independent' + suffix) == b'loose\npacked\n'
+os.chdir(b'repo' + suffix)
+assert subprocess.run(['git', 'log', '--format=%s'], capture_output=True).returncode != 0
+for file in ${JSON.stringify([object, ...packs.map((name) => `.git/objects/pack/${name}`)])}:
+    masked(file)
+    protected(file)
 `);
     fs.renameSync(repo, join(workspace, "repo"));
+    fs.renameSync(independent, join(workspace, "independent"));
   }
 });
 
