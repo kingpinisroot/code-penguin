@@ -10,6 +10,7 @@ import { treeRules } from "./deny-rules.js";
 import type { FolderRecord } from "./launch-check.js";
 import { maskExposedLinks, type HardlinkGroups, type ProjectLinks } from "./link-masks.js";
 import type { MountBudget } from "./mount-budget.js";
+import { identity, type ProtectedFiles } from "./protected-files.js";
 import { walkTree } from "./tree-walk.js";
 import type { ScanEvent, ScanRequest } from "./workspace-scan.js";
 
@@ -31,11 +32,9 @@ export interface ExposedTrees {
 
 interface Walked { host: string; hardlinks: HardlinkGroups }
 
-const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}:${ino}`;
-
-/** `deniedLinks` holds the inodes the project's own walk hid by name although they have further names. */
+/** `protectedFiles` holds what the project's own walk hid by name. */
 export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, project: ProjectLinks,
-  deniedLinks: Set<string>, budget: MountBudget, events: ScanEvent[], walked?: FolderRecord) {
+  protectedFiles: ProtectedFiles, budget: MountBudget, events: ScanEvent[], walked?: FolderRecord) {
   const { workspace, rules, home } = request;
   const rulesFor = treeRules(rules, home);
   const sizes = new Map<string, number>();
@@ -72,9 +71,13 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
           if (hidden) throw new Error(`Protected path is a symlink, so the sandbox cannot hide what it leads to: ${host}`);
           return false;
         }
-        if (info.isDirectory()) return !hidden ? enters(host, info) : hide(host, true);
+        if (info.isDirectory()) {
+          if (!hidden) return enters(host, info);
+          protectedFiles.addFolder(host);
+          return hide(host, true);
+        }
         if (hidden || !info.isFile()) {
-          if (info.nlink > 1n) deniedLinks.add(identity(info));
+          protectedFiles.addFile(info);
           return hide(host, false);
         }
         if (info.nlink > 1n) {
@@ -122,22 +125,23 @@ export function scanExposedTrees(request: ScanRequest, trees: ExposedTrees, proj
   const writable = git ? [git, own] : [own];
   const names = (within: Walked[], key: string) => within.reduce((sum, { hardlinks }) => sum + (hardlinks.get(key)?.paths.length ?? 0), 0);
   const inside = (outer: Walked[]) => writable.filter((tree) => !outer.includes(tree) && outer.some(({ host }) => isInside(host, tree.host)));
-  const hidden = new Set(deniedLinks);
+  const hidden = new Set([...readOnly, ...writable].flatMap(({ hardlinks }) => [...hardlinks.keys()].filter((key) => protectedFiles.isNamed(key))));
   for (const group of [[own], ...(git ? [[git]] : []), readOnly]) {
     const all = [...group, ...inside(group)];
     for (const { hardlinks } of group) {
       for (const [key, { links }] of hardlinks) if (names(all, key) !== links) hidden.add(key);
     }
   }
+  for (const { hardlinks } of writable) walked?.addLinked(hardlinks, hidden);
   for (const { host, ...place } of trees.files) {
-    if (deniedLinks.has(identity(place))) throw new Error(`An approved file is another name of a protected file: ${host}`);
+    if (protectedFiles.isNamed(identity(place))) throw new Error(`An approved file is another name of a protected file: ${host}`);
   }
   const granted = new Set(trees.files.map(({ host }) => host));
   const files = new Map<string, string[]>();
   for (const { host, hardlinks } of [...readOnly, ...(git ? [git] : [])]) {
     const found: string[] = [];
     for (const [key, { paths }] of hardlinks) {
-      if (hidden.has(key)) found.push(...(deniedLinks.has(key) ? paths : paths.filter((file) => !granted.has(file))));
+      if (hidden.has(key)) found.push(...(protectedFiles.isNamed(key) ? paths : paths.filter((file) => !granted.has(file))));
     }
     if (found.length) files.set(host, found);
   }

@@ -45,6 +45,10 @@ export async function readLink(target: string): Promise<string> {
   return pathText(await fs.readlink(fsPath(target), { encoding: "buffer" }));
 }
 
+export function listNamesSync(directory: string): string[] {
+  return nativeFsSync.readdirSync(fsPath(directory), { encoding: "latin1" }).map(entryName);
+}
+
 export async function listNames(directory: string): Promise<string[]> {
   return (await fs.readdir(fsPath(directory), { encoding: "latin1" })).map(entryName);
 }

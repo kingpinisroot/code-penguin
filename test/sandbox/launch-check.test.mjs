@@ -141,6 +141,64 @@ test("a protected file that appears during the setup is hidden", { skip }, async
   assert.deepEqual([result.exitCode, result.stdout, scanner.scans], [0, "", 3], result.stderr);
 });
 
+test("another name of a protected file that appears during the setup is found", { skip }, async (t) => {
+  const { temp, workspace, at, write } = await setup(t);
+  const shared = path.join(temp, "shared"), denied = path.join(temp, "denied");
+  for (const folder of [shared, denied]) fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(denied, "key"), HIDDEN);
+  fs.writeFileSync(path.join(temp, "elsewhere"), HIDDEN);
+  write(".env", HIDDEN);
+  write(".ssh/key", HIDDEN);
+  write("src/plain", "ordinary");
+  const link = (from, to) => {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.linkSync(from, to);
+  };
+  const cases = {
+    "in a folder the scan has listed": () => link(at(".env"), at("src/alias")),
+    "in a folder made since": () => link(at(".env"), at("made/deep/alias")),
+    "of a file in a protected folder": () => link(at(".ssh/key"), at("made/alias")),
+    "of a file outside the project": () => link(path.join(temp, "elsewhere"), at("src/alias")),
+    "of a protected file outside every visible folder": () => link(path.join(denied, "key"), at("made/alias")),
+    "in a read root": () => link(at(".env"), path.join(shared, "alias")),
+    "in a read root, of a file in a protected folder": () => link(at(".ssh/key"), path.join(shared, "made/alias")),
+    "in place of an ordinary file": () => { fs.rmSync(at("src/plain")); link(at(".env"), at("src/plain")); },
+    "after the protected name has gone": () => { fs.renameSync(at(".env"), at("src/alias")); write(".env", ""); link(at("src/alias"), at("made/.env")); },
+  };
+  const shown = `for root in /workspace '${workspace}' '${shared}'; do find "$root" -type f -exec grep -l private {} +; done; true`;
+  for (const [name, step] of Object.entries(cases)) {
+    for (const mode of ["workspace-write", "read-only"]) {
+      const scanner = new InterruptedScanner([step]);
+      const sandbox = new SandboxManager(mode, [denied], workspace, [], "blocked", undefined, false, [], [shared], new LinuxBubblewrapProvider(scanner));
+      const result = await bash({ command: shown }, { workspace, sandbox });
+      assert.deepEqual([result.exitCode, result.stdout, scanner.scans], [0, "", 2], `${name}, ${mode}: ${result.stderr}`);
+      for (const made of [at("src/alias"), at("made"), path.join(shared, "alias"), path.join(shared, "made")]) fs.rmSync(made, { recursive: true, force: true });
+      write(".env", HIDDEN);
+      fs.rmSync(at("src/plain"));
+      write("src/plain", "ordinary");
+    }
+  }
+});
+
+test("hard links that builds and installations make during the setup do not hold a command up", { skip }, async (t) => {
+  const { temp, workspace, at, write } = await setup(t);
+  const shared = path.join(temp, "shared");
+  fs.mkdirSync(path.join(shared, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(temp, "store"), "package");
+  write(".ssh/key", HIDDEN);
+  write("out/one", "ordinary");
+  fs.linkSync(at("out/one"), at("out/two"));
+  const scanner = new InterruptedScanner([() => {
+    // A listed folder with links the scan has already judged, a new folder, and an update of a read root.
+    write("out/three", "ordinary");
+    fs.mkdirSync(at("node_modules/package"), { recursive: true });
+    fs.linkSync(path.join(temp, "store"), at("node_modules/package/index.js"));
+    fs.linkSync(path.join(temp, "store"), path.join(shared, "bin/tool"));
+  }]);
+  const result = await bash({ command: `cat out/two node_modules/package/index.js '${shared}/bin/tool'` }, { workspace, sandbox: sandboxWith(workspace, scanner, { read: [shared] }) });
+  assert.deepEqual([result.exitCode, result.stdout, scanner.scans], [0, "ordinarypackagepackage", 1], result.stderr);
+});
+
 test("a cancelled run ends while the sandbox is held", { skip }, async (t) => {
   const { workspace, at, write } = await setup(t);
   write("a/.env", HIDDEN);

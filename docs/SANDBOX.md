@@ -42,16 +42,18 @@ managers with external stores can use copy-based imports to keep dependency
 files available inside the workspace. The launcher still checks the workspace
 inspection budget and fails closed if the kernel refuses a mount.
 
-Folders can also be moved while the sandbox is prepared, for example by a second
-command. Bubblewrap therefore stops after its last mount, and the command starts
-only after two checks: every mount lies in the folder that was inspected, and
-every folder that has arrived or changed since the inspection was looked at
-again. If a protected file could have lost its mask, the sandbox is prepared
-again, up to three times, and then the command is refused with the name of the
-folder. Two limits remain. A folder that is moved back and forth so quickly that
-the inspection and all of up to 30 further listings miss it would not be noticed.
-A file that gets a second name or a different name outside the sandbox during
-these milliseconds counts as a new file, and only its own name is judged.
+Folders can also be moved while the sandbox is prepared, and files can get
+further names, for example by a second command in the same project. Before a
+command starts, the sandbox therefore compares its finished mounts with the
+folders it scanned and looks through folders that have changed or are new. If a
+protected file might show, also under the name of a new hard link, it prepares
+the sandbox again, up to three times, and then refuses the command and names the
+folder or file. Two limits remain. A folder that is moved back and forth so
+quickly that the scan and up to 30 further listings all miss it can still show
+its files. In a folder created during the setup, and in folders next to the
+project, a new hard link counts only if it leads to a file the rules protect;
+installations consist of such links, and the next command judges them like all
+others.
 
 The program Bubblewrap starts is always the same small script in the sandbox,
 which then becomes the command. Penguin sends its content last, after the checks.

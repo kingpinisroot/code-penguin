@@ -1,9 +1,11 @@
 // PENGUIN: compares a prepared sandbox with what the scan saw, before its command may start. Runs in the scan worker.
 //
 // Bubblewrap mounts by path. A folder that another program, such as a second sandboxed command, moved after the scan
-// passed it would take its protected files along, away from their masks. Two checks close that gap:
-// - `checkFolders`: no folder has arrived that the scan does not know. A move changes the times of the folder it leads
-//   to, so only folders whose time differs are listed again, and only unknown folders are walked.
+// passed it would take its protected files along, away from their masks. A new hard link would show a protected file
+// under a name without a mask. Two checks close that gap:
+// - `checkFolders`: no folder has arrived that the scan does not know, and no further name of a protected file. Both
+//   change the times of the folder around them, so only folders whose time differs are listed again, and only unknown
+//   folders are walked.
 // - `checkMounts`: every mount below a host folder lies in the very folder the scan inspected. It stays there: a later
 //   move of that folder or of any folder above it takes the mount along.
 import { constants, type BigIntStats } from "node:fs";
@@ -12,7 +14,9 @@ import { isInside } from "../util/pathContainment.js";
 import { entryRules, treeRules, type DenyRules } from "./deny-rules.js";
 import { isGitFolder } from "./git-execution.js";
 import { nativeFsSync as fs } from "./native-fs.js";
+import type { HardlinkGroups } from "./link-masks.js";
 import { entryName, fsPath } from "./path-bytes.js";
+import { identity, ProtectedFiles, type ProtectedPaths } from "./protected-files.js";
 import { walkTree } from "./tree-walk.js";
 
 /** Every folder the scan walked: its host path, and in `stamps` its device, inode and change time. */
@@ -21,6 +25,9 @@ export interface WalkedFolders {
   stamps: BigUint64Array;
   /** When the scan began, in nanoseconds since the epoch. */
   since: bigint;
+  /** Files with several names that stay visible in the project and the linked repository: device, inode and number of names. */
+  linked: BigUint64Array;
+  protected: ProtectedPaths;
 }
 
 export interface FolderCheck {
@@ -32,6 +39,8 @@ export interface FolderCheck {
   protectGit: boolean;
   /** Host paths that are masked or not mounted. */
   hidden: string[];
+  /** Folders in which a file stays visible only if all of its names lie there: the project and the linked repository. */
+  own: string[];
   maxEntries: number;
 }
 
@@ -73,14 +82,21 @@ export class FolderRecord {
   private readonly since = nowNs();
   private readonly paths: string[] = [];
   private readonly stamps: bigint[] = [];
+  private readonly linked: bigint[] = [];
+
+  /** The files with several names below a folder the command may write to, without those that get a mask. */
+  addLinked(hardlinks: HardlinkGroups, hidden: ReadonlySet<string>): void {
+    for (const [key, { links }] of hardlinks) if (!hidden.has(key)) this.linked.push(...key.split(":").map(BigInt), BigInt(links));
+  }
 
   add(host: string, { dev, ino, ctimeNs }: BigIntStats): void {
     this.paths.push(host);
     this.stamps.push(dev, ino, recent(ctimeNs) ? 0n : ctimeNs);
   }
 
-  result(): WalkedFolders {
-    return { paths: this.paths, stamps: BigUint64Array.from(this.stamps), since: this.since };
+  result(protectedFiles: ProtectedFiles): WalkedFolders {
+    return { paths: this.paths, stamps: BigUint64Array.from(this.stamps), since: this.since,
+      linked: BigUint64Array.from(this.linked), protected: protectedFiles.paths() };
   }
 }
 
@@ -103,7 +119,7 @@ interface Known { host: string; dev: bigint; ino: bigint; time: bigint; gone?: b
 
 const code = (error: unknown) => (error as NodeJS.ErrnoException).code ?? "";
 
-function checkFolders({ walked: { paths, stamps, since }, workspace, rules, home, protectGit, hidden, maxEntries }: FolderCheck) {
+function checkFolders({ walked: { paths, stamps, since, linked, protected: denied }, workspace, rules, home, protectGit, hidden, own, maxEntries }: FolderCheck) {
   const known = paths.map((host, index): Known =>
     ({ host, dev: stamps[3 * index]!, ino: stamps[3 * index + 1]!, time: stamps[3 * index + 2]! }));
   const changedOf = (folders: Known[]) => folders.filter((folder) => {
@@ -117,6 +133,9 @@ function checkFolders({ walked: { paths, stamps, since }, workspace, rules, home
   const byPath = new Map(known.map((folder) => [folder.host, folder]));
   const hiddenPaths = new Set(hidden);
   const inProject = entryRules(rules, workspace, home), outside = treeRules(rules, home);
+  const protectedFiles = new ProtectedFiles(rules, denied);
+  const judged = new Map<string, bigint>();
+  for (let index = 0; index < linked.length; index += 3) judged.set(identity({ dev: linked[index]!, ino: linked[index + 1]! }), linked[index + 2]!);
   let entries = 0, listed = 0;
   /** The latest change that is too fresh to be sure of. */
   let youngest = 0n;
@@ -127,6 +146,20 @@ function checkFolders({ walked: { paths, stamps, since }, workspace, rules, home
     const denied = inProject(relative);
     return (name) => denied(name, relative ? `${relative}/${name}` : name);
   }
+
+  /**
+   * Whether the scan would hide this file because of its other names, or has hidden it under one of them. In a folder
+   * made since the scan began a link counts only if it leads to a protected file: installations consist of hard links.
+   */
+  function isAlias(host: string, info: BigIntStats, made: boolean): boolean {
+    const key = identity(info);
+    if (protectedFiles.isNamed(key)) return true;
+    if (info.nlink === 1n) return false;
+    if (!made && own.some((root) => isInside(root, host))) return judged.get(key) !== info.nlink;
+    return protectedFiles.hasName(key);
+  }
+
+  const isHidden = (host: string): boolean => hiddenPaths.has(host) || host !== path.dirname(host) && isHidden(path.dirname(host));
 
   function remember(host: string, { dev, ino, ctimeNs }: BigIntStats) {
     const fresh = recent(ctimeNs);
@@ -162,7 +195,7 @@ function checkFolders({ walked: { paths, stamps, since }, workspace, rules, home
         entry: (_folder, { host, fresh, denied }, name, _relative, info) => {
           const directory = info.isDirectory();
           const special = !directory && !info.isFile() && !info.isSymbolicLink();
-          if (denied(name) || special || !fresh && info.isFile() && info.nlink > 1n) throw new Moved(path.join(host, name));
+          if (denied(name) || special || info.isFile() && isAlias(path.join(host, name), info, fresh)) throw new Moved(path.join(host, name));
           return directory;
         },
         unreadable: (relative) => { throw new Moved(at(relative)); } });
@@ -187,21 +220,22 @@ function checkFolders({ walked: { paths, stamps, since }, workspace, rules, home
     try {
       const info = fs.fstatSync(fd, { bigint: true });
       if (info.dev !== folder.dev || info.ino !== folder.ino) return inspectNew(folder.host, info);
+      // Nothing in it shows, whatever arrives there.
+      if (isHidden(folder.host)) return remember(folder.host, info);
       const opened = `/proc/self/fd/${fd}`;
       const denied = deniedIn(folder.host);
       const names = list(opened);
       listed += names.length + 1;
       for (const { name, kind } of names) {
+        const host = path.join(folder.host, name);
         if (denied(name)) {
-          const host = path.join(folder.host, name);
           if (kind === "link" || !hiddenPaths.has(host)) throw new Moved(host);
-        } else if (kind !== "file" && kind !== "link") {
-          const host = path.join(folder.host, name);
-          if (hiddenPaths.has(host)) continue;
+        } else if (kind !== "link" && !hiddenPaths.has(host)) {
           const entry = fs.lstatSync(fsPath(`${opened}/${name}`), { bigint: true, throwIfNoEntry: false });
           const seen = byPath.get(host);
           // A folder that was here a moment ago and that nobody has looked into.
           if (kind === "special" || !entry && !seen && kind === "folder") throw new Moved(host);
+          if (entry?.isFile() && isAlias(host, entry, false)) throw new Moved(host);
           if (entry?.isDirectory() && (seen?.dev !== entry.dev || seen.ino !== entry.ino)) inspectNew(host, entry);
         }
       }

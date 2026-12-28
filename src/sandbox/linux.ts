@@ -333,7 +333,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     if (!walked) throw new Error("The sandbox's workspace inspection is incomplete.");
     record.mounts = mountsInHostFolders(args, views, walked);
     record.folders = { walked, workspace, rules: options.denyRules, home: homedir(), protectGit: writableGit, maxEntries: MAX_ENTRIES,
-      hidden: [...hostMasks.keys(), ...aroundPlugins, ...covered] };
+      hidden: [...hostMasks.keys(), ...aroundPlugins, ...covered], own: [workspace, ...(linked ? [linked.common.host] : [])] };
   }
   return args;
 }

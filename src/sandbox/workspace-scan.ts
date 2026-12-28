@@ -13,6 +13,7 @@ import { maskProjectLinks, type HardlinkGroups } from "./link-masks.js";
 import { MountBudget, type MountPlan } from "./mount-budget.js";
 import { nativeFsSync as fs } from "./native-fs.js";
 import { fsPath } from "./path-bytes.js";
+import { ProtectedFiles } from "./protected-files.js";
 import { walkTree, type OpenFolder } from "./tree-walk.js";
 
 /** Linux O_PATH: refers to a file without opening its contents. Node does not name it. */
@@ -71,8 +72,7 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
   const hardlinks = new Map<string, { links: number; paths: string[] }>();
   /** Names in every folder that was walked, each folder after the ones below it. */
   const listings = new Map<string, string[]>();
-  /** Inodes of files hidden by name although they have further names. */
-  const deniedLinks = new Set<string>();
+  const protectedFiles = new ProtectedFiles(request.rules);
   const rulesFor = entryRules(request.rules, workspace, request.home);
   const gitFolders = new Set<OpenFolder>();
   const walked = request.record ? new FolderRecord() : undefined;
@@ -114,7 +114,8 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
       holdFile(`${folder.opened}/${name}`);
       events.push({ kind: "git-file", relative, dev: info.dev, ino: info.ino });
     } else if (denied || !directory && !info.isFile()) {
-      if (!directory && info.nlink > 1n) deniedLinks.add(`${info.dev}:${info.ino}`);
+      if (!directory) protectedFiles.addFile(info);
+      else protectedFiles.addFolder(path.join(workspace, relative));
       events.push({ kind: "mask", relative, directory });
       budget.spendMask(directory, budget.projectViews);
     } else if (directory) return true;
@@ -140,8 +141,8 @@ export function scanWorkspace(request: ScanRequest, held: number[]): ScanReport 
     const project = { workspace, cwd, hardlinks, listings };
     budget.spendGitFolders(gitFolders.size + (request.exposed?.git ? 2 : 0));
     maskProjectLinks(project, budget, events);
-    if (request.exposed) scanExposedTrees(request, request.exposed, project, deniedLinks, budget, events, walked);
-    if (walked) events.push({ kind: "walked", folders: walked.result() });
+    if (request.exposed) scanExposedTrees(request, request.exposed, project, protectedFiles, budget, events, walked);
+    if (walked) events.push({ kind: "walked", folders: walked.result(protectedFiles) });
     return { events, hardlinks };
   } catch (error) {
     return { events, failure: describe(error) };
