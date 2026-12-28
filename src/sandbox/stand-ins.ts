@@ -4,7 +4,7 @@
 // to exist there while the command runs. It is removed when no sandbox needs it any more, and not before: removing a file
 // takes the mounts on it away in every sandbox. Several sandboxes can share a place, also those of other Penguin
 // processes, which is why a record in the user's runtime folder counts who uses it. The runtime folder is not visible to
-// any command. What an application that ended early left behind is put away by the next one.
+// any command. What an application that was killed left behind is put away when Penguin starts, or by the next command.
 import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import path from "node:path";
@@ -39,15 +39,20 @@ const infoOf = (file: string) => {
   }
 };
 
-/** The same folder for every process of this user, and for nobody else. */
-function recordFolder(): string {
+const isOwn = (folder: string) => {
+  const info = infoOf(folder);
+  return !!info?.isDirectory() && info.uid === BigInt(process.getuid!()) && !(info.mode & 0o077n);
+};
+
+/** The same folder for every process of this user, and for nobody else. It may not exist. */
+function recordPlace(): string {
   const user = process.getuid!();
-  const isOwn = (folder: string) => {
-    const info = infoOf(folder);
-    return !!info?.isDirectory() && info.uid === BigInt(user) && !(info.mode & 0o077n);
-  };
   const runtime = [process.env.XDG_RUNTIME_DIR, `/run/user/${user}`].find((folder) => folder && path.isAbsolute(folder) && isOwn(folder));
-  const folder = runtime ? path.join(runtime, "penguin-sandbox") : `/tmp/penguin-sandbox-${user}`;
+  return runtime ? path.join(runtime, "penguin-sandbox") : `/tmp/penguin-sandbox-${user}`;
+}
+
+function recordFolder(): string {
+  const folder = recordPlace();
   try { fs.mkdirSync(folder, { mode: 0o700 }); }
   catch (error) { if (code(error) !== "EEXIST") throw error; }
   if (!isOwn(folder)) throw new Error(`The sandbox keeps its records in ${folder}, but others can change that folder. Remove it and try again.`);
@@ -77,6 +82,8 @@ function writeRecords(folder: string, records: StandInRecords): void {
 let queue: Promise<unknown> = Promise.resolve();
 let self: ProcessOwner | undefined;
 const lockIn = (folder: string) => path.join(folder, "stand-ins.lock");
+/** An earlier process can have had the same number. */
+const isSelf = ({ pid, bootId, startTime }: ProcessOwner) => pid === process.pid && bootId === self?.bootId && startTime === self?.startTime;
 
 /** Change the records while no other process does. */
 function change<T>(action: (records: StandInRecords, save: () => void, folder: string) => T): Promise<T> {
@@ -86,7 +93,7 @@ function change<T>(action: (records: StandInRecords, save: () => void, folder: s
     let done: { value: T } | undefined;
     tryFileLockSync(lockIn(folder), self ??= { pid: process.pid, ...await processIdentity(process.pid) }, () => {
       const records = readRecords(folder);
-      if ([...records.values()].some(({ users }) => users.some(({ pid }) => pid !== process.pid))) return;
+      if (![...records.values()].every(({ users }) => users.every(isSelf))) return;
       done = { value: action(records, () => writeRecords(folder, records), folder) };
     });
     if (done) return done.value;
@@ -172,6 +179,15 @@ function clear(records: StandInRecords): void {
     } catch { continue; }
     records.delete(file);
   }
+}
+
+/** When the application starts: put away what one that was killed during a command left behind. Without a record this costs nothing. */
+export async function removeLeftovers(): Promise<void> {
+  if (process.platform !== "linux" || !infoOf(recordsIn(recordPlace()))) return;
+  await change((records, save) => {
+    clear(records);
+    save();
+  });
 }
 
 /** The stand-ins of one sandbox. */

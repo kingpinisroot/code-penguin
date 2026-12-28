@@ -12,6 +12,7 @@ import { checkTrust, type TrustCheck, type TrustReview, type TrustSubject } from
 import { DictationService } from "../dictation/service.js";
 import { PluginRegistry } from "../plugins/index.js";
 import { hookSources, type HookSource } from "../runtime/capabilities.js";
+import { removeLeftovers } from "../sandbox/stand-ins.js";
 import { DEFAULT_SESSIONS_DIR_NAME, loadSession } from "../sessions/index.js";
 import { migrateSkillActivation, readSkillActivation } from "../skills/activation.js";
 import { SubagentTranscriptStore } from "../subagents/transcript.js";
@@ -73,6 +74,7 @@ export async function createDesktopWindow(settings: DesktopOptions) {
   await migrateSkillActivation(penguinHome).catch(() => undefined);
   // Expired pasted images (src/desktop/pasted-images.ts); never blocks startup.
   void prunePastedImages().catch(() => undefined);
+  void removeLeftovers().catch(() => undefined);
   const scope = { workspace, penguinHome };
   const sharedFlags = ["--json"];
   if (settings.profile) sharedFlags.push(`--profile=${settings.profile}`);
