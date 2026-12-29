@@ -31,8 +31,11 @@ When delegation is requested, use the agreed roles when available.
 
 - Astra coordinates work and owns frontend, architecture and integration.
 - Opus handles complex backend implementation and can take over coordination.
-- SubQ Savant handles analysis, tests, long logs and reviews.
+- Particle-1 (free) handles analysis, tests, long logs and reviews, with Muse Ember 1.1 as fallback.
+- INTELLECT-4 (free) and Nemotron 3 Ultra (free) handle deep research and source-grounded synthesis.
+- Mistral 5 Flash is the security reviewer, for changes to permissions, the sandbox, credentials and other trust boundaries.
 - DeepSeek Flash handles small fixes and checks selectively because usage is billed.
+- Muse Ember 1.1 takes bounded, high-volume steps after a stronger model has fixed the plan: filtering long logs and diffs, repetitive edits across files, build and test loops. Run it on low reasoning effort, give it the sources it needs and verify its output. Usage is billed.
 
 ### Shared work and handoffs
 
