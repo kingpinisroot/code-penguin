@@ -12,7 +12,11 @@ const DESKTOP_TOP_LEVEL = [
   "geist-mono.woff2", "geist.woff2", "index.html", "server.mjs", "style.css",
 ];
 const LOGO_DIRS = ["provider-logos", "plugin-logos"];
-const INTERNAL_DOCS = ["docs/ASTRA_HANDOFF_SLICE_A.md", "docs/BACKEND_0.2.4.md"];
+const INTERNAL_DOCS = [
+  "docs/ASTRA_HANDOFF_SLICE_A.md",
+  "docs/BACKEND_0.2.4.md",
+  "docs/research/feature-matrix.md",
+];
 
 test("the npm package contains no source maps, stale desktop files or internal notes", { timeout: 60_000 }, () => {
   const packed = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
@@ -45,7 +49,7 @@ test("the npm package contains no source maps, stale desktop files or internal n
     assert.ok(paths.includes(forbidden), `${forbidden} is missing from the package`);
   }
   for (const path of paths) {
-    assert.doesNotMatch(path, /^(site|\.local|\.github)\//, `must not be published: ${path}`);
+    assert.doesNotMatch(path, /^(site|\.local|\.github|docs\/research)\/|HANDOFF/i, `must not be published: ${path}`);
   }
 });
 

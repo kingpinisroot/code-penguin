@@ -1,6 +1,6 @@
 // PENGUIN: desktop HTTP routes for thread primitives, usage and context
-// previews. See docs/ASTRA_HANDOFF_SLICE_A.md for the contract. The existing
-// /api/sessions routes are unchanged; these routes are additive.
+// previews. The existing /api/sessions routes are unchanged; these routes are
+// additive.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
