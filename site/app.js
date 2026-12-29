@@ -26,7 +26,8 @@
     claude: { name: "Claude Code", icon: "i-claude", how: "Connected through the official <code>claude</code> CLI." },
     codex: { name: "Codex", icon: "i-codex", how: "Connected through its App Server, <code>codex app-server</code>." },
     opencode: { name: "OpenCode", icon: "i-opencode", how: "Connected over the Agent Client Protocol, <code>opencode acp</code>." },
-    antigravity: { name: "Antigravity", icon: "i-antigravity", how: "Connected over the Agent Client Protocol, <code>agy acp</code>." }
+    antigravity: { name: "Antigravity", icon: "i-antigravity", how: "Connected over the Agent Client Protocol, <code>agy acp</code>." },
+    muse: { name: "Muse Code", icon: "i-muse", how: "Connected over the Agent Client Protocol, <code>muse acp</code>." }
   };
   var lead = "penguin";
 
@@ -50,7 +51,7 @@
       ],
       log: [
         [0, "", "You ask {lead} to split the settings module."],
-        [0.16, "delegate_task", "{lead} hands out three tasks, each with its own files, and gets a task ID back at once."],
+        [0.16, "delegate_task", "{lead} hands out three tasks, each with its own files, and gets three task IDs back."],
         [0.36, "", "{lead} ends its turn. The chat stays active while the others work."],
         [0.56, "", "{0} is done. Code Penguin passes the result to {lead}, which picks up again."],
         [0.78, "", "All three results are in. {lead} checks the combined change."]
@@ -61,7 +62,7 @@
       crew: [
         { id: "codex", task: "Review the diff", from: 0.16, to: 0.66 },
         { id: "antigravity", task: "Review the diff", from: 0.19, to: 0.74 },
-        { id: "penguin", task: "Review the diff", from: 0.22, to: 0.58 }
+        { id: "muse", task: "Review the diff", from: 0.22, to: 0.58 }
       ],
       log: [
         [0, "", "You ask {lead} for independent reviews of the current diff."],
@@ -76,7 +77,7 @@
       crew: [
         { id: "opencode", task: "Reproduce the crash", from: 0.16, to: 0.48 },
         { id: "antigravity", task: "Search the Git history", from: 0.19, to: 0.63, stopped: true },
-        { id: "claude", task: "Read the config parser", from: 0.22, to: 0.63, stopped: true }
+        { id: "muse", task: "Read the config parser", from: 0.22, to: 0.63, stopped: true }
       ],
       log: [
         [0, "", "You tell {lead} the app crashes on startup."],
@@ -272,31 +273,35 @@
       ww: [4, RUNS, "It runs", "", "Inside the project, the shell reads and writes without asking you. The sandbox is the boundary."],
       fa: [4, RUNS, "It runs on your host", "", "There is no sandbox. The command has your account’s permissions."] },
     { id: "env", label: "Read the project’s .env", code: "cat .env",
-      ro: [2, STOPS, "Stopped at the mount", "cat: .env: Permission denied", "Files like this are masked before the shell starts. .env.example stays readable."],
+      ro: [2, STOPS, "Stopped at the mount", "", "The shell sees a mask in place of the file. It gets none of the contents. A regular .env.example stays readable."],
       ww: null,
       fa: [4, RUNS, "The shell can read it", "", "Penguin’s own file tools still refuse to open it, but a shell on your host does not."] },
+    { id: "hardlink", label: "Read a hard link to .env", code: "cat env-copy",
+      ro: [2, STOPS, "The alias is masked too", "", "Both names point to the same file. Penguin checks for hard links and masks both before the command starts."],
+      ww: null,
+      fa: [4, RUNS, "Both names work", "", "The host shell can read the same contents under either name if your account has access."] },
     { id: "ssh", label: "Look for your SSH keys", code: "ls ~/.ssh",
-      ro: [2, STOPS, "There’s nothing to find", "ls: cannot access '/tmp/penguin-home/.ssh': No such file or directory", "Your home folder isn’t mounted. The shell has a fresh, empty one."],
+      ro: [2, STOPS, "There’s nothing to find", "ls: cannot access '/tmp/penguin-home/.ssh': No such file or directory", "Your home folder isn’t mounted. The shell has a private home under /tmp."],
       ww: null,
       fa: [4, RUNS, "It sees your real home", "", "On the host, the shell reaches whatever your account can reach."] },
     { id: "hook", label: "Install a Git hook", code: "touch .git/hooks/pre-commit",
       ro: [2, STOPS, "Stopped at the mount", ".git/hooks/pre-commit: Read-only file system", "The whole project is read-only here."],
-      ww: [2, STOPS, "Stopped at the mount", ".git/hooks/pre-commit: Read-only file system", "Commits work, but an agent can’t change what Git runs."],
+      ww: [2, STOPS, "Stopped at the mount", ".git/hooks/pre-commit: Read-only file system", "The checkout’s hooks folder is mounted read-only. This also covers a custom hooks folder in the project."],
       fa: [4, RUNS, "It runs on your host", "", "Without the sandbox, hooks are ordinary files."] },
     { id: "link", label: "Write through a link that leaves the project", code: "writeFile notes/link.md",
-      ro: [1, STOPS, "Refused by the file tool", "writeFile: denied by read-only context", "Read Only turns writing off before any path is looked at."],
-      ww: [1, STOPS, "Refused by the file tool", "Symlink component rejected: notes/link.md", "Penguin’s write tools never follow a symlink, wherever it points."],
-      fa: [1, STOPS, "Refused, even here", "Symlink component rejected: notes/link.md", "The path checks of Penguin’s write tools stay on in Full Access. A shell command isn’t bound by them."] },
+      ro: [0, STOPS, "Not offered", "", "Read Only leaves writeFile out of the tools the agent can use."],
+      ww: [1, STOPS, "Refused by the file tool", "Path resolves outside workspace", "Penguin checks where the link leads. A write must stay inside the project."],
+      fa: [1, STOPS, "Refused, even here", "Symlink component rejected: notes/link.md", "Even with Full Access, writeFile rejects symlinks. A host shell command can follow them."] },
     { id: "keyctl", label: "Open the kernel keyring", code: "keyctl show",
       ro: [3, STOPS, "Refused by the filter", "Operation not permitted", "The seccomp filter refuses keyring calls before the kernel acts on them."],
       ww: null,
-      fa: [4, RUNS, "It runs on your host", "", "There is no filter outside the sandbox."] },
+      fa: [4, RUNS, "It runs on your host", "", "Penguin adds no seccomp filter here. Host permissions still decide what the command can see."] },
     { id: "rm", label: "Delete your home folder", code: "rm -rf ~",
       ro: [0, STOPS, "Refused before it starts", "Permission denied for tool: bash", "The dangerous-command check refuses this in every preset. It’s a heuristic, so the sandbox below matters more."],
       ww: null,
       fa: [0, STOPS, "Refused before it starts", "Permission denied for tool: bash", "The check still applies, but it’s a heuristic and there’s no sandbox behind it here."] },
-    { id: "secret", label: "Print a secret you entered", code: "echo $DEPLOY_TOKEN",
-      ro: [4, RUNS, "It runs, without the value", "[redacted]", "You typed the value into a private form. It’s set for one command and removed from the output. An encoded or split copy could still get through."],
+    { id: "secret", label: "Print a secret you entered", code: 'echo "$DEPLOY_TOKEN"',
+      ro: [4, RUNS, "The output is redacted", "[redacted]", "The agent requested DEPLOY_TOKEN by name for this command. Penguin removes the exact value from output. An encoded or split copy could still get through."],
       ww: null, fa: null },
     { id: "push", label: "Push a branch with Penguin’s Git tool", code: "git_push",
       ro: [0, STOPS, "Not offered", "", "In Read Only, the agent doesn’t get this tool."],
@@ -327,6 +332,8 @@
     plumb.dataset.kind = result[1];
     var target = stratumNodes[result[0]];
     plumb.style.height = soundSeen ? target.offsetTop + target.offsetHeight - 14 + "px" : "0px";
+    if (verdict.dataset.result === preset + "-" + probe) return;
+    verdict.dataset.result = preset + "-" + probe;
     verdict.dataset.kind = result[1];
     verdict.textContent = "";
     var add = function (tag, text, className) { if (text) { var n = el(tag, className); n.textContent = text; verdict.appendChild(n); } };
@@ -343,74 +350,99 @@
 
   /* ------------------------------------------------------------- Keyboard */
 
+  // Linux defaults from src/desktop/commands.ts, grouped by the key you pick.
   var KEYS = {
-    j: ["Ctrl J", "Toggle the terminal", "Your own shell in the chat’s folder, with tabs, links and search. Up to eight run at a time."],
-    k: ["Ctrl K", "Search chats", "Looks through chat titles and the words inside earlier messages."],
-    p: ["Ctrl P", "Quick Open", "Opens a project file in the editor. Saving first checks that it hasn’t changed on disk."],
-    f: ["Ctrl F", "Find in chat", "Finds text in the open conversation."],
-    n: ["Ctrl N", "New chat", "Start another conversation. Up to three can run at the same time in one window."],
-    b: ["Ctrl B", "Toggle the main sidebar", "Hides it completely when you want the room."],
-    l: ["Ctrl Shift L", "Cycle transcript detail", "Changes how much of the agents’ work the chat shows."],
-    d: ["Ctrl Shift D", "Dictate a message", "Speech is recognized on your computer, with a model you download once. The text lands in your draft."],
-    r: ["Ctrl R", "Search prompt history", "Brings back something you asked before."],
-    s: ["Ctrl S", "Stash a draft", "Sets an unfinished message aside. The same keys restore the latest one."],
-    ",": ["Ctrl ,", "Open settings", "Models, permissions, themes, and your own key combinations."],
-    tab: ["Shift Tab", "Cycle chat permissions, or go to a waiting approval", "Works in the composer. For an approval, the focus lands on Deny, never on Allow."],
-    enter: ["Ctrl Enter", "Commit staged changes", "In the Git panel, once you’ve staged files, hunks or single lines."],
-    esc: ["Esc Esc", "Stop the run", "Press it twice in the composer. You switch this on in Settings first."],
-    "/": ["?", "Keyboard shortcuts", "Lists every shortcut inside the app."]
+    j: [["Ctrl J", "Toggle terminal"]],
+    b: [["Ctrl B", "Toggle main sidebar"]],
+    f: [["Ctrl F", "Find in chat"]],
+    n: [["Ctrl N", "New chat"]],
+    k: [["Ctrl K", "Search chats"]],
+    p: [["Ctrl P", "Quick Open"]],
+    l: [["Ctrl Shift L", "Cycle transcript detail"]],
+    ",": [["Ctrl ,", "Open settings"]],
+    "?": [["?", "Keyboard shortcuts"]],
+    enter: [
+      ["Enter", "Send or use the selected run action"],
+      ["Ctrl Enter", "Switch between Queue and Steer for this message"],
+      ["Alt Enter", "Queue after run"],
+      ["Shift Enter", "Insert a line break"],
+      ["Ctrl Enter", "Commit staged changes", "Git"]
+    ],
+    tab: [["Shift Tab", "Cycle chat permissions, or go to a waiting approval, in the composer"]],
+    r: [["Ctrl R", "Search prompt history"]],
+    arrowup: [["ArrowUp", "Recall an earlier prompt on the first line"]],
+    arrowdown: [["ArrowDown", "Recall a newer prompt on the last line"]],
+    d: [["Ctrl Shift D", "Dictate a message, or hold to talk"]],
+    s: [["Ctrl S", "Stash a draft or restore the latest stash"]],
+    escape: [
+      ["Escape", "Close the active menu, dialog or workbench"],
+      ["Escape", "Press twice to stop the run from the composer when enabled in Chat input"]
+    ]
   };
+  function shortcutText(entry) {
+    return entry[0].split(" ").join(" + ") + (entry[2] ? " (" + entry[2] + ")" : "");
+  }
   var ROWS = [
-    [["esc", "Esc", 1.3]].concat("1234567890".split("")),
+    [["escape", "Esc", 1.3]].concat("1234567890".split("")),
     [["tab", "Tab", 1.5]].concat("qwertyuiop".split("")),
     [["caps", "", 1.8]].concat("asdfghjkl".split(""), [["enter", "Enter", 1.8]]),
-    [["shift", "Shift", 2.2]].concat("zxcvbnm,./".split("")),
-    [["ctrl", "Ctrl", 1.7], ["alt", "Alt", 1.4], ["space", "", 7], ["altgr", "", 1.4]]
+    [["shift", "Shift", 2.2]].concat("zxcvbnm,.?".split("")),
+    [["ctrl", "Ctrl", 1.7], ["alt", "Alt", 1.4], ["space", "", 5.4], ["arrowup", "↑", 1.5], ["arrowdown", "↓", 1.5]]
   ];
   var keysNode = $("keys"), readout = $("readout"), board = $("board");
   ROWS.forEach(function (row) {
     var line = el("div", "key-row");
     row.forEach(function (k) {
-      var id = typeof k === "string" ? k : k[0], face = typeof k === "string" ? (k === "/" ? "?" : k.toUpperCase()) : k[1], live = KEYS[id];
+      var id = typeof k === "string" ? k : k[0], face = typeof k === "string" ? k.toUpperCase() : k[1], live = KEYS[id];
       var key = el(live ? "button" : "span", "key" + (live ? "" : " dead"));
       key.textContent = face;
       key.dataset.key = id;
       if (typeof k !== "string") key.style.flexGrow = k[2];
-      if (live) { key.type = "button"; key.setAttribute("aria-label", live[0].replace(/ /g, " + ") + ", " + live[1]); }
+      if (live) { key.type = "button"; key.setAttribute("aria-label", live.map(function (entry) { return shortcutText(entry) + ", " + entry[1]; }).join(". ")); }
       else key.setAttribute("aria-hidden", "true");
       line.appendChild(key);
     });
     keysNode.appendChild(line);
   });
   function press(id) {
-    var entry = KEYS[id];
-    if (!entry) return;
+    var bindings = KEYS[id];
+    if (!bindings) return;
+    var modifiers = bindings.length === 1 ? bindings[0][0].toLowerCase().split(" ") : [];
     all(".key", keysNode).forEach(function (key) {
       if (KEYS[key.dataset.key]) key.setAttribute("aria-pressed", String(key.dataset.key === id));
-      key.classList.toggle("held", !KEYS[key.dataset.key] && (entry[0].toLowerCase().split(" ").indexOf(key.dataset.key) >= 0 || (id === "/" && key.dataset.key === "shift")));
+      else key.classList.toggle("held", modifiers.includes(key.dataset.key));
     });
-    readout.innerHTML = "<div><kbd></kbd><strong></strong></div><p></p>";
-    readout.querySelector("kbd").textContent = entry[0].split(" ").join(entry[0] === "Esc Esc" ? ", " : " + ");
-    readout.querySelector("strong").textContent = entry[1];
-    readout.querySelector("p").textContent = entry[2];
+    readout.classList.toggle("multiple", bindings.length > 1);
+    readout.textContent = "";
+    bindings.forEach(function (entry) {
+      var row = el("div");
+      var chord = el("kbd"), action = el("strong");
+      chord.textContent = shortcutText(entry);
+      action.textContent = entry[1];
+      row.append(chord, action);
+      readout.appendChild(row);
+    });
   }
   keysNode.addEventListener("click", function (e) {
     var key = e.target.closest("button");
     if (key) press(key.dataset.key);
     else { var on = keysNode.querySelector('[aria-pressed="true"]'); if (on) on.focus({ preventScroll: true }); }
   });
-  // Plain letters only, and only while the board has focus, so page and browser shortcuts keep working.
+  // Leave Tab and button activation to the browser. Do not steal its shortcuts.
   board.addEventListener("keydown", function (e) {
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    var id = e.key === "?" ? "/" : e.key.toLowerCase();
-    if (id.length === 1 && KEYS[id]) { e.preventDefault(); press(id); keysNode.querySelector('[data-key="' + (id === "/" ? "/" : id) + '"]').focus({ preventScroll: true }); }
+    if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+    var id = e.key.toLowerCase();
+    if (id === "tab" || id === "enter" || !Object.hasOwn(KEYS, id)) return;
+    e.preventDefault();
+    press(id);
+    keysNode.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
   });
 
   /* --------------------------------------------------- Ice cores and theme */
 
   // Canvas, sidebar, panel, hover, divider: the ramps in src/desktop/theme.ts.
   var RAMPS = {
-    penguin: [["#f6f8f9", "#edf1f3", "#ffffff", "#e9eef1", "#d5dee3"], ["#0b0f12", "#080b0d", "#12171b", "#1a2126", "#26323a"]],
+    penguin: [["#ffffff", "#f3f5f9", "#ffffff", "#ebeef5", "#dce1ea"], ["#171d29", "#101622", "#1c2332", "#232c3f", "#2d384f"]],
     slate: [["#f6f7fb", "#eceef6", "#ffffff", "#e6e8f4", "#d6d9e8"], ["#171820", "#11121a", "#21232e", "#303343", "#393d50"]],
     ocean: [["#f3fafc", "#e6f3f6", "#fcffff", "#dceff3", "#c8dfe6"], ["#091a20", "#061319", "#10262e", "#193740", "#28434d"]],
     sand: [["#faf7f1", "#f2ede4", "#fffefa", "#eee7da", "#ded6c9"], ["#1c1916", "#141310", "#27231f", "#36312b", "#443e36"]],
@@ -419,8 +451,8 @@
   };
   var CUTS = { penguin: [22, 41, 63, 80], slate: [14, 36, 52, 78], ocean: [27, 40, 68, 84], sand: [18, 47, 60, 76], grove: [12, 30, 57, 82], clay: [24, 38, 55, 73] };
   var ACCENTS = {
-    green: ["Aurora", "#007568", "#5fe3c6"], blue: ["Glacier", "#0b6a8a", "#7fd4f0"], purple: ["Twilight", "#5c3fb8", "#b9a4ff"],
-    orange: ["Ember", "#9a5200", "#ffc072"], rose: ["Rose", "#b02a55", "#ffa1b8"], lime: ["Lime", "#49670a", "#b9e878"], coral: ["Coral", "#aa3b29", "#ffab91"]
+    green: ["Aurora", "#006454", "#65e2c6"], blue: ["Glacier", "#284bca", "#98b6ff"], purple: ["Twilight", "#6837b4", "#c5adff"],
+    orange: ["Ember", "#8a4708", "#ee8a4f"], rose: ["Rose", "#a32559", "#ffa1bd"], lime: ["Lime", "#45610d", "#b9e878"], coral: ["Coral", "#a33127", "#ffab91"]
   };
   var title = function (s) { return s.charAt(0).toUpperCase() + s.slice(1); };
   Object.keys(RAMPS).forEach(function (id) {
@@ -438,7 +470,7 @@
   });
   var swatches = el("div");
   Object.keys(ACCENTS).forEach(function (id) {
-    var label = el("label", "accent", '<input type="radio" name="accent" value="' + id + '" aria-label="' + ACCENTS[id][0] + '"' + (id === "green" ? " checked" : "") + "><i></i>");
+    var label = el("label", "accent", '<input type="radio" name="accent" value="' + id + '" aria-label="' + ACCENTS[id][0] + '"' + (id === root.dataset.accent ? " checked" : "") + "><i></i>");
     label.dataset.accentId = id;
     label.title = ACCENTS[id][0];
     swatches.appendChild(label);
@@ -461,7 +493,7 @@
   coreWave.appendChild(coreLine);
   coreStage.appendChild(coreWave);
 
-  var schemed = all("[data-depth]"), bubbleColor = "#5fe3c6";
+  var schemed = all("[data-depth]"), bubbleColor = ACCENTS[root.dataset.accent][2];
   function paint() {
     var mode = root.dataset.mode;
     schemed.forEach(function (n) { n.dataset.scheme = mode === "dive" ? n.dataset.depth : mode; });
@@ -492,7 +524,7 @@
     under.addEventListener(type, function (e) {
       var on = type === "focusin" && e.target.matches(":focus-visible");
       var twins = all("input", above), index = all("input", under).indexOf(e.target);
-      [e.target, twins[index]].forEach(function (n) { if (n && n.closest(".core, .accent")) n.closest(".core, .accent").classList.toggle("focus", on); });
+      [e.target, twins[index]].forEach(function (n) { if (n && n.closest("label")) n.closest("label").classList.toggle("focus", on); });
     });
   });
 
@@ -502,7 +534,7 @@
   var diverBird = diver.querySelector(".diver-bird"), diverSwim = diver.querySelector(".diver-swim");
   function flock() {
     var others = Object.keys(RUNTIMES).filter(function (id) { return id !== lead; });
-    others.splice(2, 0, lead);
+    others.splice(Math.floor(others.length / 2), 0, lead);
     $("huddle").innerHTML = others.map(function (id) {
       return '<div class="' + (id === lead ? "lead" : "") + '">' + birdSvg(id) + (id === lead ? '<svg class="fish" viewBox="0 0 44 24"><use href="#fish"/></svg>' : "") + "</div>";
     }).join("");
@@ -634,7 +666,7 @@
   /* --------------------------------------------------- Dive profile header */
 
   var curve = $("profile-curve"), dot = $("profile-dot"), bar = $("bar"), profileLinks = all("#profile a");
-  var STOPS = [["top", 8], ["runtimes", 69], ["sandbox", 120], ["limits", 164], ["workbench", 208], ["colors", 247], ["install", 272]];
+  var SECTIONS = [["top", 8], ["runtimes", 69], ["sandbox", 120], ["limits", 164], ["workbench", 208], ["colors", 247], ["install", 272]];
   var curveTable = [], length = curve.getTotalLength();
   for (var c = 0; c <= 140; c++) { var pt = curve.getPointAtLength(length * c / 140); curveTable.push([pt.x, pt.y]); }
   var zones = all(".zone");
@@ -642,10 +674,10 @@
   function drawHeader() {
     var here = scrollY + vh * 0.35, i = 0;
     while (i < geo.stops.length - 2 && here >= geo.stops[i + 1]) i++;
-    var x = lerp(STOPS[i][1], STOPS[i + 1][1], span(scrollY < 4 ? 0 : here, geo.stops[i], geo.stops[i + 1])), point = curveTable[0];
+    var x = lerp(SECTIONS[i][1], SECTIONS[i + 1][1], span(scrollY < 4 ? 0 : here, geo.stops[i], geo.stops[i + 1])), point = curveTable[0];
     curveTable.some(function (p) { point = p; return p[0] >= x; });
     dot.setAttribute("cx", point[0]); dot.setAttribute("cy", point[1]);
-    var section = here >= geo.stops[6] ? "install" : STOPS[i][0];
+    var section = here >= geo.stops[6] ? "install" : SECTIONS[i][0];
     if (geo.section !== section) {
       geo.section = section;
       $("where").textContent = { top: "Surface", runtimes: "Runtimes", sandbox: "Sandbox", limits: "Test it", workbench: "Workbench", colors: "Colors", install: "Install" }[section];
@@ -668,7 +700,7 @@
     canvas.width = vw * dpr; canvas.height = vh * dpr;
     ink.setTransform(dpr, 0, 0, dpr, 0, 0);
     geo.zones = zones.map(top);
-    geo.stops = STOPS.map(function (s) { return top($(s[0])); });
+    geo.stops = SECTIONS.map(function (s) { return top($(s[0])); });
     geo.laneTop = top(laneTrack); geo.laneSpan = laneTrack.offsetHeight - vh;
     geo.coreTop = top(coreTrack); geo.coreSpan = coreTrack.offsetHeight - vh;
     geo.water = top(document.querySelector(".plunge"));
@@ -767,9 +799,8 @@
     var button = el("button"), text = code.textContent;
     button.type = "button";
     button.textContent = text;
-    button.title = "Copy";
+    button.title = "Copy " + text;
     button.setAttribute("aria-live", "polite");
-    button.style.minWidth = code.offsetWidth + 28 + "px";
     button.addEventListener("click", function () { copy(text, button); });
     code.replaceWith(button);
   });
@@ -798,6 +829,7 @@
 
   addEventListener("scroll", kick, { passive: true });
   addEventListener("resize", measure);
+  new ResizeObserver(measure).observe(readout);
   motionQuery.addEventListener("change", function (e) { reduced = e.matches; measure(); });
   document.addEventListener("visibilitychange", kick);
 
@@ -807,6 +839,7 @@
   paint();
   // Browsers can restore radio choices on reload.
   preset = document.querySelector('[name="preset"]:checked').value;
+  probe = document.querySelector('[name="probe"]:checked').value;
   sound();
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure);
   addEventListener("load", measure);
