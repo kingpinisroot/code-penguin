@@ -1,6 +1,8 @@
 import { screenshotReasons } from "./chat-turns.js";
 import type { BrowserActivity, BrowserAgentState } from "../browser/agent.js";
+import { createLayoutClock } from "./browser-layout.js";
 import type { BrowserPoolState, BrowserSlotSummary } from "../browser/pool.js";
+import type { BrowserBounds, BrowserLayoutToken } from "./browser-layout.js";
 import type { BrowserBridge, DomQuery, RendererDeps, StatePanelFn } from "./renderer-types.js";
 
 /** The state the panel shows. It starts with an empty page, before the pool has reported its tabs. */
@@ -191,6 +193,11 @@ export function mountBrowser($: DomQuery, menus: readonly (HTMLElement & { open:
   }
 
   let showing = false, visibilityGeneration = 0;
+  // Tags every layout call, so the main process and this panel can tell a late one from the current one.
+  const clock = createLayoutClock();
+  const token = () => clock.next({ width: innerWidth, height: innerHeight });
+  let shown: BrowserLayoutToken | undefined; // the last show call
+  let measured: BrowserBounds | undefined; // the previous frame's bounds while a show waits for the layout to settle
   // Another project's slot is active in the pool: its view stays hidden behind an empty browser.
   let foreignActive = false, restoring: string | undefined, known = false;
   let nativeMenus = 0;
@@ -312,9 +319,14 @@ export function mountBrowser($: DomQuery, menus: readonly (HTMLElement & { open:
     const b = viewport.getBoundingClientRect();
     return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
   }
+  // The browser belongs to the upper slot. Another dock's own viewport element keeps its place.
+  function outsideSlot() {
+    const slot = viewport.id === "browser-viewport" ? viewport.closest<HTMLElement>("[data-slot]") : null;
+    return slot !== null && slot.dataset.slot !== "upper";
+  }
   function covered() {
-    return foreignActive || nativeMenus || document.hidden || !host.visible() || !viewport.isConnected ||
-      viewport.closest("[hidden], [inert], .resizing") || Boolean(document.querySelector("dialog[open], :popover-open")) || $("sidebar").classList.contains("open") ||
+    return foreignActive || outsideSlot() || nativeMenus || document.hidden || !host.visible() || !viewport.isConnected ||
+      !$("runs").hidden || viewport.closest("[hidden], [inert], .resizing") || Boolean(document.querySelector("dialog[open], :popover-open")) || $("sidebar").classList.contains("open") ||
       menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], details.artifact-menu[open], #alert:not([hidden])") ||
       document.querySelector("#toasts:not([hidden]) > :not([hidden])") ||
       ((overlay.matches || host.fullscreen()) && ($("approval")?.childElementCount ?? 0) > 0);
@@ -322,10 +334,11 @@ export function mountBrowser($: DomQuery, menus: readonly (HTMLElement & { open:
   function hide() {
     cancelAnimationFrame(frame);
     frame = 0;
+    measured = undefined;
     if (!showing) return;
     showing = false;
     visibilityGeneration++;
-    return invoke("hide");
+    return invoke("hide", token());
   }
   // Native contents paint above the entire DOM. Hide synchronously on overlay
   // changes, but coalesce geometry reads until the next layout frame.
@@ -337,23 +350,31 @@ export function mountBrowser($: DomQuery, menus: readonly (HTMLElement & { open:
       const { x, y, width, height } = viewport.getBoundingClientRect();
       if (covered() || !width || !height || !viewport.checkVisibility({ visibilityProperty: true })) return hide();
       const bounds = { x, y, width, height };
-      if (showing) return invoke("setBounds", bounds);
+      if (showing) return invoke("setBounds", bounds, token());
       // After a reload the pool may still show another project's page. Ask before revealing it.
       if (!known) {
         known = true;
         await invoke("getState");
         return layout();
       }
+      // A slot that opens or a width that is still being restored moves the viewport for some frames.
+      const settled = measured && measured.x === x && measured.y === y && measured.width === width && measured.height === height;
+      measured = settled ? undefined : bounds;
+      if (!settled) return layout();
       visibilityGeneration++;
       showing = true;
-      if (await invoke("show", bounds) && showing) await invoke("getState");
+      shown = token();
+      if (await invoke("show", bounds, shown) && showing) await invoke("getState");
     });
   }
 
   const unsubscribe = bridge.onState((state) => {
     update(state);
-    // The main process also hides the view on renderer/project changes.
-    if (!state.visible && showing) {
+    // The main process also hides the view on renderer/project changes. A state from before the last
+    // show still reports the hide that came first; showing again for it would make the view flicker.
+    const { layoutToken: from } = state;
+    const late = from && shown && from.epoch === shown.epoch && from.seq < shown.seq;
+    if (!state.visible && showing && !late) {
       showing = false;
       layout();
     }
@@ -365,13 +386,15 @@ export function mountBrowser($: DomQuery, menus: readonly (HTMLElement & { open:
     observer.observe(node, { attributes: true, attributeFilter: ["hidden", "inert", "class", "style"] });
     node.addEventListener("scroll", layout, { passive: true });
   }
-  for (const node of [...menus, $("dialog"), $("onboarding"), $("onboarding-checklist"), $("approval-inbox"), $("quick-dialog"), $("command-palette"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
-    if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
+  for (const node of [...menus, $("dialog"), $("onboarding"), $("onboarding-checklist"), $("approval-inbox"), $("quick-dialog"), $("command-palette"), $("skill-picker"), $("model-inspector"), $("subagent-chat"), $("sidebar"), $("runs"), $("settings-rail"), $("appearance-drawer"), $("setting-popover"), $("settings-filter-menu"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
+    if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class", "data-open"] });
   }
   if ($("composer")?.parentElement) observer.observe($("composer").parentElement!, { subtree: true, childList: true });
   observer.observe($<HTMLElement>("scroll"), { subtree: true, attributes: true, attributeFilter: ["open"] });
   observer.observe($<HTMLElement>("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
   $("run-cockpit").addEventListener("toggle", layout);
+  $("setting-popover")?.addEventListener("toggle", layout);
+  $("settings-filter-menu")?.addEventListener("toggle", layout);
   $("workbench-tabs").addEventListener("toggle", layout);
   document.addEventListener("visibilitychange", layout);
   window.addEventListener("pagehide", () => {

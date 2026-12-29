@@ -494,7 +494,14 @@ export class StdioMcpClient extends BaseMcpClient {
     });
     this.watchCancellation();
     options.signal?.throwIfAborted();
-    return super.initialize();
+    try {
+      await super.initialize();
+    } catch (error) {
+      // Files the sandbox hides are a likely cause, which the server itself cannot name.
+      const hints = [...execution.warnings ?? [], ...execution.failureWarnings ?? []];
+      if (!hints.length || !(error instanceof McpProtocolError)) throw error;
+      throw new McpProtocolError([error.message, ...hints].join("\n"), error.code, error.data);
+    }
   }
 
   protected sendRequest(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {

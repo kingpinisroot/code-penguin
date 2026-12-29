@@ -47,7 +47,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       "danger-full-access": "dangerFullAccess" }[params.sandbox] } });
   } else if (method === "session/new" || method === "session/resume") {
     assert.equal(params.sessionId ?? threadId, threadId);
-    reply({ sessionId: threadId });
+    const currentModeId = process.argv.includes("--disable-sandbox") ? "allowAll" : "promptUnmatched";
+    const modes = process.env.MUSE_LOGIN === "0" ? { currentModeId, availableModes: [{ id: currentModeId }] } : undefined;
+    reply({ sessionId: threadId, modes });
   } else if (method === "session/close") {
     appendFileSync("closed", "closed\n");
     reply({});

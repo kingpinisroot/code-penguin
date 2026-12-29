@@ -10,7 +10,7 @@ import { join } from "node:path";
 import type { Untrusted } from "../desktop/ipc-types.js";
 import type { McpPreferenceStore, StoredMcpServer } from "../desktop/mcp-preferences.js";
 import {
-  cleanProviderSelections, desktopMcpServers, grantMcpServers, isMcpCallLimit, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
+  cleanProviderSelections, DEFAULT_ACCENT, desktopMcpServers, grantMcpServers, isMcpCallLimit, isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences,
   migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, normalizePalette, RequestError, storedMcpOAuth, updateGlobalHooks,
   updateModelPreferences, updateProviderProfile, type DesktopOptions, type DesktopPreferences,
 } from "../desktop/server.js";
@@ -187,7 +187,7 @@ export async function createPreferencesStore({
         defaults: prefs.defaults,
         appearance: {
           theme: prefs.appearance?.theme ?? "system",
-          accent: prefs.appearance?.accent ?? "green",
+          accent: prefs.appearance?.accent ?? DEFAULT_ACCENT,
           systemColor: prefs.appearance?.systemColor ?? "penguin",
           density: prefs.appearance?.density === "compact" ? "compact" : "normal",
           palette: normalizePalette(prefs.appearance?.palette),
@@ -285,7 +285,7 @@ export async function createPreferencesStore({
           return () => setStartAtLogin(before);
         }
       } else if (update.kind === "appearance") {
-        const previous = next.appearance ?? { theme: "system", accent: "green", systemColor: "penguin" };
+        const previous = next.appearance ?? { theme: "system", accent: DEFAULT_ACCENT, systemColor: "penguin" };
         const theme = update.theme === undefined ? previous.theme : field(update.theme);
         const accent = update.accent === undefined ? previous.accent : field(update.accent);
         const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);
@@ -405,6 +405,28 @@ export async function createPreferencesStore({
           return { provider, model };
         });
         next.defaults = { ...next.defaults, fallbacks };
+      } else if (update.kind === "utilityModel") {
+        const provider = field(update.provider ?? "", 63);
+        const model = field(update.model ?? "", 200);
+        if (!provider) {
+          if (next.defaults) {
+            const { utilityModel: _removed, ...rest } = next.defaults;
+            next.defaults = rest;
+          }
+        } else {
+          if (!prefs.providers?.some((item) => item.id === provider && item.models.includes(model))) {
+            throw bad("Choose a saved provider and model.");
+          }
+          if (update.autoTitle !== undefined && typeof update.autoTitle !== "boolean") {
+            throw bad("Choose on or off for automatic chat titles.");
+          }
+          if (update.handoffSummary !== undefined && typeof update.handoffSummary !== "boolean") {
+            throw bad("Choose on or off for runtime handoff summaries.");
+          }
+          next.defaults = { ...next.defaults, utilityModel: {
+            provider, model, autoTitle: update.autoTitle !== false, handoffSummary: update.handoffSummary !== false,
+          } };
+        }
       } else if (isOneOf(["provider", "removeProvider", "providerModelList", "providerModelSettings"], update.kind)) {
         const id = field(update.id, 63);
         if (!/^profile-[a-z0-9-]+$/.test(id)) throw bad("Invalid provider ID.");
@@ -490,20 +512,23 @@ export async function createPreferencesStore({
             serverConfig.timeoutMs = update.timeoutMs;
           }
           // Shared ACP runtimes: an explicit `shareWithRuntimes` list wins; otherwise the
-          // per-runtime checkboxes, keeping an earlier OpenCode choice the form did not show.
-          const shareable = ["antigravity", "opencode"];
+          // per-runtime checkboxes, keeping earlier choices the legacy form did not show.
+          const shareable = ["antigravity", "opencode", "muse"];
           const sharedBefore = servers[name]?.shareWithRuntimes;
+          const sameEndpoint = transport === "stdio"
+            ? servers[name]?.transport === "stdio" && servers[name]?.command === command
+            : servers[name]?.url === url;
+          const keepShare = (id: string) => sameEndpoint && (Array.isArray(sharedBefore)
+            ? sharedBefore.includes(id) : typeof sharedBefore === "string" && sharedBefore.split(",").some((item) => item.trim() === id));
           const requested = update.shareWithRuntimes !== undefined
             ? (Array.isArray(update.shareWithRuntimes) ? update.shareWithRuntimes : String(update.shareWithRuntimes).split(","))
               .map((item) => String(item).trim()).filter(Boolean)
             : [
               ...(update.shareWithAntigravity === "on" ? ["antigravity"] : []),
-              ...(update.shareWithOpenCode === "on" || (update.shareWithOpenCode === undefined &&
-                (Array.isArray(sharedBefore) || typeof sharedBefore === "string") && sharedBefore.includes("opencode") && (transport === "stdio"
-                  ? servers[name]?.transport === "stdio" && servers[name]?.command === command
-                  : servers[name]?.url === url)) ? ["opencode"] : []),
+              ...(update.shareWithOpenCode === "on" || (update.shareWithOpenCode === undefined && keepShare("opencode")) ? ["opencode"] : []),
+              ...(keepShare("muse") ? ["muse"] : []),
             ];
-          if (requested.some((item) => !shareable.includes(item))) throw bad("Choose Antigravity or OpenCode to share this server with.");
+          if (requested.some((item) => !shareable.includes(item))) throw bad("Choose Antigravity, OpenCode or Muse Code to share this server with.");
           const shareWith = shareable.filter((item) => requested.includes(item));
           if (shareWith.length) {
             if (isReservedOrchestratorName(name)) {

@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -6,7 +6,8 @@ import { join } from "node:path";
 
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 
-const workspace = "/home/leon211/project";
+const workspace = realpathSync(mkdtempSync(join(tmpdir(), "penguin-manager-")));
+after(() => rmSync(workspace, { recursive: true, force: true }));
 
 test("workspace modes constrain writes while reads may leave the workspace", () => {
   const sandbox = new SandboxManager("workspace-write", [], workspace);
@@ -34,7 +35,8 @@ test("the sign-ins of the agent CLIs are denied to file tools in every mode, but
   for (const mode of ["read-only", "workspace-write", "off"]) {
     const sandbox = new SandboxManager(mode, [], workspace);
     for (const file of [".claude/.credentials.json", ".claude.json", ".codex/auth.json", ".gemini/oauth_creds.json",
-      ".gemini/antigravity/state.json", ".local/share/opencode/auth.json", ".config/gcloud/credentials.db"]) {
+      ".gemini/antigravity/state.json", ".local/share/opencode/auth.json", ".config/gcloud/credentials.db",
+      ".config/muse/auth.json", ".local/share/muse/session.json"]) {
       assert.ok(sandbox.isPathDenied(join(homedir(), file)), `${mode}: ${file}`);
     }
     assert.equal(sandbox.isPathDenied(join(workspace, ".claude/settings.json")), false, mode);

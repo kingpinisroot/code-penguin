@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import type { PenguinConfig } from "../config/index.js";
 import { createCheckpointStore } from "../checkpoints/index.js";
+import { requireHostGit } from "../sandbox/host-git.js";
 import { boolFlag, jsonLine, line, messageOf, stringFlag, type Ctx } from "./args.js";
 import { askLine, buildSecurity, readConfig } from "./runtime.js";
 
@@ -80,7 +81,7 @@ export async function runDoctor(ctx: Ctx): Promise<number> {
     status: process.platform === "linux" && process.arch === "x64" ? "ok" : "fail",
     detail: `${process.platform}/${process.arch} (linux/x64 supported)`,
   });
-  for (const tool of ["node", "npm", "git"]) {
+  for (const tool of ["node", "npm"]) {
     checks.push({
       name: `tool:${tool}`,
       status: commandExists(tool, ctx.env.PATH ?? "") ? "ok" : "warn",
@@ -119,6 +120,12 @@ export async function runDoctor(ctx: Ctx): Promise<number> {
         : "no credential env var set; local endpoints can run without one",
     });
     const { sandbox } = await buildSecurity(ctx, config);
+    try {
+      const { version, executable } = requireHostGit(ctx.env.PATH);
+      checks.push({ name: "tool:git", status: "ok", detail: `Git ${version} (${executable}) enforces safe.bareRepository=explicit` });
+    } catch (error) {
+      checks.push({ name: "tool:git", status: sandbox.getMode() === "off" ? "warn" : "fail", detail: messageOf(error) });
+    }
     const diagnostic = await sandbox.diagnose();
     checks.push({
       name: "sandbox",

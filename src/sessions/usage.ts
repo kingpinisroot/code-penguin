@@ -17,6 +17,7 @@ export function chatSettings(events: readonly SessionEvent[]): ChatSettings {
 
 const LEGACY_RUNTIME_LABELS: Record<ExternalRuntimeId, string> = {
   codex: "Codex", antigravity: "Antigravity", opencode: "OpenCode", claude: "Claude Code",
+  muse: "Muse Code",
 };
 
 /** Event indexes exclude the JSONL file header. Legacy links never split a transcript. */

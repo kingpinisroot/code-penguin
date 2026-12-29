@@ -163,3 +163,18 @@ test("a background helper takes its outcome from the message that delivered it, 
   const fromStatus = conversationActivity(chatTimeline("s1", read), read).subagents.find(({ id }) => id === "delegate-b");
   assert.deepEqual([fromStatus.status, fromStatus.error, fromStatus.durationMs, fromStatus.finishedAt], ["failed", "Tests broke.", 5000, at(21)]);
 });
+
+test("a helper whose result had to wait for an earlier call keeps the time it really ended", () => {
+  const result = (agent) => JSON.stringify({ agent, success: true, output: "Done", toolsUsed: [], turns: 1, durationMs: 4000 });
+  const events = [
+    { type: "user", role: "user", content: "Look", timestamp: at(0) },
+    { type: "assistant", role: "assistant", content: "", timestamp: at(1), tool_calls: ["a", "b", "c", "d"].map((id) => ({ id, name: "task", args: { agent: "explore", prompt: id } })) },
+    { type: "tool", role: "tool", tool_call_id: "a", timestamp: at(20), content: result("explore"), completedAt: at(20) },
+    { type: "tool", role: "tool", tool_call_id: "b", timestamp: at(20), content: result("explore"), completedAt: at(6) },
+    { type: "tool", role: "tool", tool_call_id: "c", timestamp: at(20), content: result("explore"), completedAt: "soon" },
+    // The earliest date there is: valid, but no helper can have started before it.
+    { type: "tool", role: "tool", tool_call_id: "d", timestamp: at(20), content: result("explore"), completedAt: "-271821-04-20T00:00:00.000Z" },
+  ];
+  const { subagents } = conversationActivity(chatTimeline("s1", events), events);
+  assert.deepEqual(subagents.map(({ id, startedAt, finishedAt }) => [id, startedAt, finishedAt]), [["a", at(16), at(20)], ["b", at(2), at(6)], ["c", at(16), at(20)], ["d", at(16), at(20)]]);
+});

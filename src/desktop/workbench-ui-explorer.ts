@@ -1,3 +1,4 @@
+import { diffBanners } from "./workbench-diff-banner.js";
 import { editFile } from "./workbench-editor.js";
 import { gitControls } from "./workbench-git.js";
 import { patchExcerpt } from "./review-findings.js";
@@ -9,6 +10,7 @@ import protobuf from "highlight.js/lib/languages/protobuf";
 import scala from "highlight.js/lib/languages/scala";
 import type { Finding } from "../review/findings.js";
 import type { ActivityPanel } from "./activity-panel.js";
+import type { AIReview } from "./workbench-ai-review.js";
 import type { GitDiffResponse, GitStatusEntry, GitStatusResponse } from "./git-read.js";
 import type { ApiError, StatePanelFn, StatePanelKind } from "./renderer-types.js";
 import type { FileEditor } from "./workbench-editor.js";
@@ -191,11 +193,25 @@ export function mountViewers({ $, el, button, statePanel, request, hljs }: Workb
     }
     let index = -1, offset!: number, action!: HTMLButtonElement, selected!: Set<number>;
     let inHunk = false;
+    // Line numbers for the gutter. CSS draws them, so the text of a row stays the patch line.
+    let columns = 0, oldLine = 0, newLine = 0;
     for (const line of lines) {
       if (line.startsWith("@@")) inHunk = true;
       const style = !inHunk || line.startsWith("@@") ? "wb-hunk"
         : line.startsWith("+") ? "wb-plus" : line.startsWith("-") ? "wb-minus" : "";
       const row = el("span", line, style);
+      const header = /^(@@+) -(\d+)(?:,\d+)?(?: -\d+(?:,\d+)?)? \+(\d+)/.exec(line);
+      if (header) {
+        columns = header[1].length - 1;
+        oldLine = Number(header[2]);
+        newLine = Number(header[3]);
+      } else if (columns && /^[ +-]/.test(line)) {
+        const prefix = line.slice(0, columns);
+        // A removed line has its old number. A combined diff has two old sides and numbers neither.
+        if (!prefix.includes("-")) row.dataset.ln = String(newLine++);
+        else if (columns === 1) row.dataset.ln = String(oldLine);
+        if (columns === 1 && prefix !== "+") oldLine++;
+      }
       if (writable && inHunk) {
         if (line.startsWith("@@")) {
           offset = 0;
@@ -230,6 +246,7 @@ export function mountViewers({ $, el, button, statePanel, request, hljs }: Workb
 /** What the two tabs use of the rest of the workbench. */
 interface ExplorerNeighbors {
   activity: Pick<ActivityPanel, "git">;
+  ai: Pick<AIReview, "findingsFor" | "applyFix" | "busy">;
   review: Pick<ReviewViews, "page">;
   fileActions: Workbench["fileActions"];
   lastTab: WorkbenchTabs["lastTab"];
@@ -239,7 +256,7 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
   { reveal, openFile, notifyNavigation }: StageActions): Record<"files" | "diffs", Explorer> {
   const { $, el, button, icon, request, modal, markdown, notice, documents } = deps;
   const { workbenchState, loadInto, loadPreview, source, patch } = viewers;
-  const { activity, review, fileActions, lastTab } = neighbors;
+  const { activity, ai, review, fileActions, lastTab } = neighbors;
   const panel = $("workbench");
 
   function explorer(name: "files" | "diffs"): Explorer {
@@ -251,8 +268,12 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
     const content = root.querySelector<HTMLElement>(".wb-content")!;
     const expand = $(`${name}-expand`);
     const files = name === "files";
-    const actions = el("div", undefined, "wb-actions");
-    content.before(actions);
+    const actions = viewer.querySelector<HTMLElement>(".wb-actions") ?? el("div", undefined, "wb-actions");
+    if (!actions.parentElement) content.before(actions);
+    const banners = files ? undefined : diffBanners({ el, button, icon, notice, ai,
+      bar: viewer.querySelector<HTMLElement>(".git-findings-bar")!, openReview: () => reveal("review") });
+    /** The loaded patch of the diff on screen. */
+    let diff: GitDiffResponse | undefined;
     const expanded = new Set<string>();
     let current: ExplorerView | undefined, dirty = false, blobUrl: string | undefined, editor: FileEditor | undefined;
     function leaveEditor() {
@@ -285,9 +306,13 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
         }
       }
       release();
+      diff = undefined;
+      banners?.clear();
       dirty = false;
       actions.replaceChildren();
       viewer.hidden = false;
+      viewer.dataset.view = kind;
+      root.dataset.viewing = "true";
       const title = ({ log: "History", blame: "Blame", changes: "Changeset", turn: "Turn diff" } as Partial<Record<ExplorerView["kind"], string>>)[kind];
       pathLabel.textContent = pathLabel.title = [title, path, view.revision?.slice(0, 8)].filter(Boolean).join(" · ");
       if (kind === "changes" && !view.expanded) view.expanded = new Set();
@@ -310,17 +335,20 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
         for (const part of view.patches) snapshot.append(patch(part));
         content.append(snapshot);
       } else if (kind === "diff") {
-        void loadInto<GitDiffResponse>(content, "git/diff", { path, staged }, data => patch(data, view.finding, async hunks => {
-          try {
-            await request("/api/git/stage-hunks", "POST", { projectId: data.projectId, path, staged: Boolean(staged), diffHash: data.hash, hunks });
-          } catch (error) {
-            if ((error as ApiError).code !== "diff_changed") throw error;
-          }
-          if (current === view) {
-            void activity.git(state.project);
-            refresh();
-          }
-        }));
+        void loadInto<GitDiffResponse>(content, "git/diff", { path, staged }, data => {
+          diff = data;
+          return patch(data, view.finding, async hunks => {
+            try {
+              await request("/api/git/stage-hunks", "POST", { projectId: data.projectId, path, staged: Boolean(staged), diffHash: data.hash, hunks });
+            } catch (error) {
+              if ((error as ApiError).code !== "diff_changed") throw error;
+            }
+            if (current === view) {
+              void activity.git(state.project);
+              refresh();
+            }
+          });
+        }).then(() => { if (current === view) annotate(); });
       } else if (kind !== "file") {
         review.page(content, view, navigate);
       } else if (/\.pdf$/i.test(path)) {
@@ -354,6 +382,10 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
         });
       }
     }
+    function annotate() {
+      if (current?.kind !== "diff" || !diff) return;
+      void banners?.show(content, { path: current.path, staged: Boolean(current.staged), patch: diff.patch, marked: Boolean(current.finding) });
+    }
     if (!files) {
       $("review-all").onclick = () => { navigate({ kind: "changes" }); showList(false); };
       $("git-history").onclick = () => { navigate({ kind: "log" }); showList(false); };
@@ -369,9 +401,13 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
       current = undefined;
       if (name === state.active && !panel.hidden) notifyNavigation(false);
       release();
+      diff = undefined;
+      banners?.clear();
       actions.replaceChildren();
       list.querySelector("[aria-current]")?.removeAttribute("aria-current");
       viewer.hidden = true;
+      delete viewer.dataset.view;
+      root.dataset.viewing = "false";
       showList(true);
     }
     $(`${name}-close`).onclick = close;
@@ -435,20 +471,21 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
     function loadChanges() {
       if (!git && state.project) {
         const controls: GitControls = gitControls({ $, el, button, request, modal: documents.modal, field: documents.field,
-          projectId: state.project.id, current: () => git === controls, list,
+          projectId: state.project.id, current: () => git === controls, list, dock: $("git-dock"),
+          bulk: root.querySelector<HTMLElement>(".wb-git-bulk")!,
           refresh() {
             void activity.git(state.project);
             refresh();
           },
         });
         git = controls;
-        list.append(git.box, rows);
+        list.append(rows);
       }
       void loadInto<GitStatusResponse>(git ? rows : list, "git/status", {}, changes);
     }
 
     function changes({ repository, branch, counts, files, truncated, limits }: GitStatusResponse) {
-      git?.status(repository ? files : null);
+      git?.status(repository ? files : null, branch);
       if (!repository) {
         return workbenchState("empty", "This workspace is not a Git repository.",
           "Open a folder that uses Git to review changes.", "Show files", () => $("tab-files")?.click());
@@ -501,6 +538,10 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
     function reset() {
       close(true);
       git = undefined;
+      for (const area of files ? [] : [$("git-dock"), root.querySelector<HTMLElement>(".wb-git-bulk")!]) {
+        area.hidden = true;
+        area.replaceChildren();
+      }
       expanded.clear();
       list.replaceChildren();
       dirty = false;
@@ -530,7 +571,7 @@ export function mountExplorers(deps: WorkbenchDeps, state: WorkbenchState, viewe
       navigate(current);
     }
     $(`${name}-refresh`).onclick = () => refresh();
-    return { load, reset, leaveEditor, navigate, refresh, release, close, get path() { return current?.path; }, get kind() { return current?.kind; }, invalidate() { dirty = true; } };
+    return { load, reset, leaveEditor, navigate, refresh, release, close, annotate, get path() { return current?.path; }, get kind() { return current?.kind; }, invalidate() { dirty = true; } };
   }
 
   const views = { files: explorer("files"), diffs: explorer("diffs") };

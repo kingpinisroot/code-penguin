@@ -1,5 +1,6 @@
+import { approvalCacheClient, dockOf } from "./run-cockpit-dock.js";
 import { backgroundWait, backoffRetry, isBackoff, keepsRetry, liveHelpers, requestRetry } from "./run-cockpit-status.js";
-import { applyStreamUpdate } from "./run-cockpit-transcript.js";
+import { AnswerPreview, RENDER_INTERVAL_MS, rememberTranscriptPosition } from "./chat-stream-preview.js";
 import type { InboxItem, RunSummary, RuntimeId, SavedSessionDetail, StreamListener } from "./renderer-types.js";
 import type { RunStatusUi } from "./run-cockpit-status.js";
 import type { CockpitView, RunApiError, RunCockpitDeps, RunState, RunStreamEvent, Timer } from "./run-cockpit-types.js";
@@ -57,7 +58,8 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     return [project?.name, title].filter(Boolean).join(" / ");
   }
 
-  async function focusRun(target: RunTarget, permissions = false) {
+  /** `stay` keeps the current view, for the lanes. */
+  async function focusRun(target: RunTarget, permissions = false, stay = false) {
     if ($<HTMLDialogElement>("approval-inbox").open) $<HTMLDialogElement>("approval-inbox").close();
     if ($("run-cockpit").matches(":popover-open")) $("run-cockpit").hidePopover();
     deps.workbench.exitBrowserFullscreen();
@@ -74,7 +76,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
         await changeProject("/api/projects/active", "PUT", { id: projectId });
         if (projectId !== activeProject()?.id) return notice("Could not switch to the run’s project.");
       }
-      await openSession(sessionId);
+      await openSession(sessionId, undefined, { stay });
       if (state.session?.id !== sessionId) return;
       if (permissions) return openChatPermissions();
       deps.workbench.activity.dismissOverlay();
@@ -97,6 +99,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     const list = $("run-list");
     updateRunCount("run-count", deps.runSummaries.length);
     $("run-cockpit-open").setAttribute("aria-label", "Running conversations · " + deps.runSummaries.length);
+    deps.onCockpitUpdate?.();
     for (const card of list.querySelectorAll<HTMLElement>(".run-card")) {
       if (deps.runSummaries.some(run => run.id === card.dataset.runId)) continue;
       if (card.contains(document.activeElement)) $("run-cockpit-close").focus();
@@ -152,6 +155,37 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     updateTimers();
   }
 
+  // ---- Lanes without the focus --------------------------------------------------
+  // They stand beside the focused chat. `state.session` and the controls below the chat belong to that one, so nothing here
+  // touches them. Contract: CONCURRENT_RUNS_CONTRACT.md, "Lanes".
+  const inLane = (view: CockpitView) => view !== deps.currentView && Boolean(view.scroll);
+
+  /** Numbers the reads of a view's saved chat, so that a slow answer never replaces a newer one. */
+  const transcriptReads = new WeakMap<CockpitView, number>();
+  async function readTranscript(view: CockpitView) {
+    const read = (transcriptReads.get(view) ?? 0) + 1;
+    transcriptReads.set(view, read);
+    const session = await request<SavedSessionDetail>("/api/sessions/" + encodeURIComponent(view.sessionId!));
+    return transcriptReads.get(view) === read ? session : null;
+  }
+
+  function drawLane(view: CockpitView, session: SavedSessionDetail) {
+    const scroll = view.scroll!;
+    const restore = rememberTranscriptPosition(scroll, view.messages, deps.followingChat(scroll));
+    view.session = session;
+    view.drawTranscript?.(session);
+    restore();
+  }
+
+  /** Reads and draws the saved chat of a lane, for a lane that was just mounted and for one whose run ended. */
+  async function refreshLane(view: CockpitView) {
+    if (!inLane(view) || !view.sessionId) return;
+    try {
+      const session = await readTranscript(view);
+      if (session && inLane(view) && view.sessionId === session.id) drawLane(view, session);
+    } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
+  }
+
   // ---- Restored runs ----------------------------------------------------------
   function restoredView(run: RunSummary) {
     const view = deps.newConversationView();
@@ -160,9 +194,10 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     Object.assign(view, { id: run.id, restored: true, running: true, runtime: run.runtime as RuntimeId | null,
       projectId: run.projectId, kind: run.kind, startedAt: run.startedAt,
       lastSeq: Number.isSafeInteger(after) && after! >= 0 && after! <= run.lastSeq ? after : run.lastSeq ?? 0,
-      runModelLabel: run.model?.model || run.model?.label, runReasoning: run.reasoning } satisfies Partial<CockpitView>);
+      runModelLabel: run.model?.model || run.model?.label, runReasoning: run.reasoning, runPolicy: run.policy } satisfies Partial<CockpitView>);
     view.guidance.start(run.id, run.steering);
     view.guidance.bind(run.sessionId);
+    dockOf(view).bindSession(run.sessionId, run.projectId);
     for (const item of run.guidance?.items ?? []) view.guidance.event(item);
     runs.set(run.id, view);
     return view;
@@ -193,10 +228,10 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     view.stopping = false;
     view.guidance.end(stopped);
     view.approvals.clear();
+    dockOf(view).endRun();
     view.approval.replaceChildren();
     view.pendingApprovals = 0;
-    view.preview?.remove();
-    view.preview = null;
+    view.drawPreview = undefined;
     const deleting = view.sessionId === state.stopDeleting;
     const id = view.id;
     if (view === deps.currentView) {
@@ -212,14 +247,14 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
         try {
           const session = await request<SavedSessionDetail>("/api/sessions/" + encodeURIComponent(view.sessionId));
           if (view === deps.currentView && view.id === id && !view.running && state.session?.id === session.id) {
-            const follow = deps.followingChat($("scroll"));
+            const restore = rememberTranscriptPosition($("scroll"), view.messages, deps.followingChat($("scroll")));
             state.session = session;
             deps.restoreTerminalState(view, session);
             deps.renderMessages();
             renderRunNote();
             renderModel();
             renderSources();
-            if (follow) $("scroll").scrollTop = $("scroll").scrollHeight;
+            restore();
             if (state.view === "chat") {
               updateRoute();
               void deps.threads.shown();
@@ -227,6 +262,10 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
           }
         } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
       }
+    } else if (inLane(view)) {
+      view.status.textContent = view.info = "";
+      delete view.status.dataset.state;
+      if (!deleting) await refreshLane(view);
     }
     const waiting = deps.followUps.peekFollowUp(view.sessionId);
     if (view.id !== id || !waiting) return;
@@ -262,7 +301,10 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
         if (known?.sessionId !== info.sessionId && info.sessionId) refreshList = true;
         const view = known ?? restoredView(info);
         if (!known || view.helpers?.length !== (info.subagents?.length ?? 0) || view.pendingApprovals !== info.pendingApprovals || view.steer !== Boolean(info.steering)) changed = true;
-        if (view.sessionId !== info.sessionId) view.guidance.bind(info.sessionId);
+        if (view.sessionId !== info.sessionId) {
+          view.guidance.bind(info.sessionId);
+          dockOf(view).bindSession(info.sessionId);
+        }
         Object.assign(view, {
           sessionId: info.sessionId, pendingApprovals: info.pendingApprovals, steer: Boolean(info.steering),
           phase: runPhase(info), helpers: liveHelpers(info), canPause: Boolean(info.canPause), pauseRequested: Boolean(info.pauseRequested || view.pausePending),
@@ -276,7 +318,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
           if (view !== deps.currentView) deps.mountConversation(state.session);
           state.steer = view.steer;
           restoredStatus(view);
-        }
+        } else if (inLane(view)) restoredStatus(view);
       }
       for (const [id, view] of runs) {
         if (!view.restored || active.some(run => run.id === id)) continue;
@@ -311,7 +353,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
   // ---- Attached streams -------------------------------------------------------
   // A lost transport must never resubmit a prompt. Resume from the last
   // processed sequence and use the server's outcome if it finished offline.
-  async function reattachRun(view: CockpitView, event: StreamListener) {
+  async function reattachRun(view: CockpitView, event: StreamListener, onGap?: () => void) {
     const id = view.id;
     const path = "/api/runs/" + encodeURIComponent(id!);
     const activeView = () => view.id === id && view.running && !view.finished;
@@ -346,6 +388,8 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
           if (line.type === "attached") {
             view.reconnecting = false;
             const { run, replay } = line.data as AttachedEvent;
+            // The missed events may have closed requests. Those that are open are sent again.
+            if (replay?.gap && run.approvalIds) dockOf(view).retain(run.approvalIds);
             if (replay?.gap && run.approvalIds && !view.restored) {
               for (const id of view.approvals.keys()) {
                 if (!run.approvalIds.includes(id)) event({ type: "approval_closed", data: { id, allow: null } });
@@ -361,6 +405,7 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
             view.status.textContent = run.pendingApprovals ? "Waiting for approval" : runPhase(run);
             view.status.dataset.state = run.pendingApprovals ? "approval" : "active";
             if (replay?.gap) {
+              onGap?.();
               view.gap = true;
               if (view === deps.currentView) renderRunNote();
             }
@@ -373,7 +418,9 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
       } catch (error) {
         if (!activeView() || (error as RunApiError).code === "run_not_found") return;
         if ((error as RunApiError).code === "run_ended" && (error as RunApiError).details?.run?.outcome) {
-          event({ type: "finished", data: (error as RunApiError).details!.run!.outcome, at: (error as RunApiError).details!.run!.endedAt });
+          const outcome = (error as RunApiError).details!.run!.outcome!;
+          if (outcome.error) event({ type: "error", data: outcome.error });
+          event({ type: "finished", data: outcome, at: (error as RunApiError).details!.run!.endedAt });
           return;
         }
         const transient = error instanceof TypeError || ["AbortError", "TimeoutError"].includes((error as RunApiError).name) ||
@@ -391,23 +438,43 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
   // On reload the saved conversation already contains committed messages.
   // Listen from the registry snapshot, keeping uncommitted text separate.
   async function watchRestored(view: CockpitView) {
-    const preview = el("div", undefined, "chat-text restored-response");
-    view.preview = preview;
-    let text = "";
-    let frame: number | null | undefined;
-    let transcriptGeneration = 0;
+    const preview = el("div", undefined, "restored-response");
+    let answer = new AnswerPreview();
+    let hasStart = false;
+    let paint: Timer | undefined;
+    function paintPreview() {
+      clearTimeout(paint);
+      paint = undefined;
+      if (!view.running || !view.restored) return;
+      const scroll = view.scroll ?? (view === deps.currentView ? $("scroll") : null);
+      if (!scroll) return;
+      const follow = deps.followingChat(scroll) ? scroll : null;
+      if (answer.text.trim()) {
+        if (!preview.isConnected) view.messages.append(preview);
+        // A restored run simplifies wherever the reader is: staying formatted costs far more than its plain preview did.
+        answer.draw(preview, deps.renderChatContent, scroll, !hasStart);
+      } else {
+        preview.replaceChildren();
+        preview.remove();
+      }
+      if (follow) follow.scrollTop = follow.scrollHeight;
+    }
     function refreshTranscript() {
-      if (view !== deps.currentView || !view.sessionId || view.transcriptTimer) return;
+      if ((view !== deps.currentView && !inLane(view)) || !view.sessionId || view.transcriptTimer) return;
       view.transcriptTimer = setTimeout(async () => {
         view.transcriptTimer = null;
-        const generation = ++transcriptGeneration;
         try {
-          const session = await request<SavedSessionDetail>("/api/sessions/" + encodeURIComponent(view.sessionId!));
-          if (generation !== transcriptGeneration || view !== deps.currentView || !view.running || view.finished || !view.restored) return;
-          const follow = deps.followingChat($("scroll"));
+          const session = await readTranscript(view);
+          if (!session || !view.running || view.finished || !view.restored) return;
+          // The focus may have moved while the chat was read.
+          if (view !== deps.currentView) {
+            if (inLane(view)) drawLane(view, session);
+            return;
+          }
+          const restore = rememberTranscriptPosition($("scroll"), view.messages, deps.followingChat($("scroll")));
           state.session = session;
           deps.renderMessages();
-          if (follow) $("scroll").scrollTop = $("scroll").scrollHeight;
+          restore();
         } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
       }, 350);
     }
@@ -425,8 +492,11 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
         } else if (type === "session") {
           view.sessionId = data;
           view.guidance.bind(data);
+          dockOf(view).bindSession(data);
           void restoreRuns();
         } else if (type === "approval" || type === "approval_closed") {
+          if (type === "approval") dockOf(view).open(data);
+          else dockOf(view).close(data);
           void deps.refreshInbox();
           void restoreRuns();
         } else if (type === "guidance") view.guidance.event(data);
@@ -436,32 +506,42 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
             state.steer = view.steer;
             syncControls();
           }
+        } else if (type === "message_start") {
+          hasStart = true;
+          answer = new AnswerPreview();
         } else if (type === "message_delta" || type === "delta") {
-          text = type === "delta" ? text + data : applyStreamUpdate(text, data).value;
-          if (!frame) frame = requestAnimationFrame(() => {
-            frame = null;
-            if (!text || !view.running || !view.restored) return;
-            preview.textContent = text;
-            if (view !== deps.currentView) return;
-            const follow = deps.followingChat($("scroll"));
-            if (!preview.isConnected) view.messages.append(preview);
-            if (follow) $("scroll").scrollTop = $("scroll").scrollHeight;
-          });
+          if (type === "message_delta" && typeof data.text === "string") hasStart = true;
+          answer.update(type === "delta" ? { delta: data } : data);
+          // A background chat needs the source only. Draw on mount, even
+          // when the next event is still a long way off.
+          view.drawPreview = paintPreview;
+          if (view === deps.currentView || inLane(view)) paint ??= setTimeout(paintPreview, RENDER_INTERVAL_MS);
         } else if (type === "message") {
           if (data.role === "assistant") {
-            text = preview.textContent = "";
-            preview.remove();
+            clearTimeout(paint);
+            paint = undefined;
+            // Removing a long answer before the saved transcript arrives
+            // would clamp scrollTop to the end of the preceding turn. Leave
+            // it in place but do not append it again during the redraw.
+            if (preview.isConnected) {
+              if (data.content !== answer.text) answer.update({ text: data.content ?? "" });
+              paintPreview();
+            }
+            view.drawPreview = undefined;
+            answer = new AnswerPreview();
+            hasStart = false;
           }
           if (data.guidance?.id) view.guidance.delivered(data.guidance.id);
           refreshTranscript();
         } else if (type === "finished") {
           view.finished = true;
           view.outcome = data;
+          dockOf(view).endRun();
         }
-      }) as StreamListener);
+      }) as StreamListener, () => { hasStart = false; });
     } catch (error) { deps.runNotice(view, (error as RunApiError).message); }
     finally {
-      cancelAnimationFrame(frame!);
+      clearTimeout(paint);
       if (view.running) void restoreRuns();
     }
   }
@@ -481,5 +561,5 @@ export function mountRunRegistry(deps: RunCockpitDeps, status: RunStatusUi, runF
     void restoreRuns();
   }
 
-  return { runTitle, focusRun, updateRunCount, restoreRuns, reattachRun };
+  return { runTitle, focusRun, updateRunCount, restoreRuns, refreshLane, reattachRun, approvalCache: approvalCacheClient(request) };
 }

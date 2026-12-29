@@ -25,7 +25,10 @@ import type {
   ProviderProfile, ReasoningMode, RuntimeDescriptor, RuntimeId, SessionDetail, ShortcutBindings, SourceKind,
 } from "./renderer-types.js";
 import type { mountRunCockpit } from "./run-cockpit-ui.js";
+import type { mountRunLanes } from "./run-lanes-ui.js";
+import type { mountRunSlots } from "./run-slots-ui.js";
 import type { mountRuntimePicker } from "./runtime-picker-ui.js";
+import type { mountSettingsRail } from "./settings-rail-ui.js";
 import type { mountSettings } from "./settings-ui.js";
 import type { mountSidebar } from "./sidebar-ui.js";
 import type { mountSkills } from "./skills-ui.js";
@@ -159,8 +162,9 @@ interface SettingsPart {
   loadRuntimeSettings(): Promise<void>;
   syncRuntimeProject(): void;
   renderRunDefaults(draft?: Partial<Record<string, string>>): void;
+  renderUtilityModel(draft?: { provider?: string; model?: string; autoTitle?: boolean; handoffSummary?: boolean }): void;
   renderBackground(prefs?: Partial<NonNullable<BootPayload["background"]>>): void;
-  wallpaper(method: HttpMethod, data?: object): Promise<void>;
+  wallpaper(method: HttpMethod, data?: object): Promise<boolean | void>;
 }
 
 /** app-models.ts */
@@ -266,6 +270,9 @@ export interface AppContext extends Pick<ApiClient<LiveView>, "request" | "strea
   readonly dictation: ReturnType<typeof mountDictation>;
   readonly mcp: ReturnType<typeof mountMcpProviders>;
   readonly approvals: ReturnType<typeof mountApprovals>;
+  readonly runSlots: ReturnType<typeof mountRunSlots>;
+  readonly runLanes: ReturnType<typeof mountRunLanes>;
+  readonly settingsRail: ReturnType<typeof mountSettingsRail>;
   readonly skills: ReturnType<typeof mountSkills>;
   readonly openCommandPalette: ReturnType<typeof mountCommandPalette>;
   readonly threads: ReturnType<typeof mountThreads>;

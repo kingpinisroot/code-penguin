@@ -24,8 +24,11 @@ export function createIntegrations(desktop: DesktopWindow) {
   const { settings, penguinHome, pluginRegistry, settingsTrusted, hooksFor, skillActivation, chatConfig } = desktop;
   const oauthPending = new Map<string, PendingOAuth>();
   const devicePending = new Map<string, PendingDevice>();
+  const oauthFailures = new Map<string, { kind: "storage" | "refresh"; message: string }>();
+  const oauthKey = (serverName: string, targetWorkspace: string) => `${targetWorkspace}\0${serverName}`;
   /** Drop expired sign-ins and any earlier one for this server. */
   const dropOAuthFlows = (name: string, targetWorkspace: string) => {
+    oauthFailures.delete(oauthKey(name, targetWorkspace));
     for (const flows of [oauthPending, devicePending]) for (const [key, flow] of flows) {
       if (flow.expires < Date.now() || (flow.name === name && flow.workspace === targetWorkspace)) flows.delete(key);
     }
@@ -61,6 +64,7 @@ export function createIntegrations(desktop: DesktopWindow) {
     // Disconnecting or restarting meanwhile cancels this sign-in.
     if (!devicePending.delete(key)) return;
     await settings.preferences!.saveMcpOAuth!(name, result, targetWorkspace);
+    oauthFailures.delete(oauthKey(name, targetWorkspace));
   };
   // Refresh tokens can be single-use (GitHub), so concurrent runs share one refresh.
   const oauthRefreshes = new Map<string, Promise<string | undefined>>();
@@ -71,23 +75,49 @@ export function createIntegrations(desktop: DesktopWindow) {
   const oauthCredential = async (serverName: string, targetWorkspace: string, url?: string): Promise<string | undefined> => {
     const preferences = settings.preferences;
     if (!preferences?.mcpOAuth) return undefined;
+    const key = oauthKey(serverName, targetWorkspace);
     let stored: OAuthTokens | undefined;
     try { stored = await preferences.mcpOAuth(serverName, targetWorkspace); }
-    catch { return undefined; }
-    if (!stored || !matchesResource(stored, url)) return undefined;
+    catch {
+      oauthFailures.set(key, { kind: "storage", message: "Could not read the saved OAuth credential. Unlock the credential store or reconnect." });
+      return undefined;
+    }
+    if (!stored || !matchesResource(stored, url)) {
+      oauthFailures.delete(key);
+      return undefined;
+    }
     const valid = validAccessToken(stored);
-    if (valid) return valid;
-    if (!stored.refreshToken || !preferences.saveMcpOAuth) return undefined;
+    if (valid) {
+      oauthFailures.delete(key);
+      return valid;
+    }
+    if (!stored.refreshToken || !preferences.saveMcpOAuth) {
+      oauthFailures.set(key, { kind: "refresh", message: "OAuth sign-in expired and could not be refreshed. Reconnect this server." });
+      return undefined;
+    }
     const { refreshToken } = stored;
     const running = oauthRefreshes.get(refreshToken);
     if (running) return running;
     const refresh = (async () => {
+      let refreshed: OAuthTokens | undefined;
       try {
-        const refreshed = await refreshOAuthTokens(fetch, stored);
-        if (!refreshed) return undefined;
+        refreshed = await refreshOAuthTokens(fetch, stored);
+      } catch {
+        oauthFailures.set(key, { kind: "refresh", message: "OAuth sign-in expired and could not be refreshed. Reconnect this server." });
+        return undefined;
+      }
+      if (!refreshed) {
+        oauthFailures.set(key, { kind: "refresh", message: "OAuth sign-in expired and could not be refreshed. Reconnect this server." });
+        return undefined;
+      }
+      try {
         await preferences.saveMcpOAuth!(serverName, refreshed, targetWorkspace);
-        return refreshed.accessToken;
-      } catch { return undefined; }
+      } catch {
+        oauthFailures.set(key, { kind: "storage", message: "Refreshed OAuth token could not be saved to the credential store. Check your keyring or reconnect." });
+        return undefined;
+      }
+      oauthFailures.delete(key);
+      return refreshed.accessToken;
     })();
     oauthRefreshes.set(refreshToken, refresh);
     try { return await refresh; } finally { oauthRefreshes.delete(refreshToken); }
@@ -115,6 +145,7 @@ export function createIntegrations(desktop: DesktopWindow) {
       });
       if (!settings.preferences?.saveMcpOAuth) throw new Error("The desktop credential store is unavailable.");
       await settings.preferences.saveMcpOAuth(pending.name, tokens, pending.workspace);
+      oauthFailures.delete(oauthKey(pending.name, pending.workspace));
       oauthPage(response, 200, `Code Penguin is connected to ${pending.name}. You can close this window.`);
     } catch (error) {
       oauthPage(response, 400, `Could not finish authorization: ${error instanceof Error ? error.message : "unknown error"}`);
@@ -183,6 +214,9 @@ export function createIntegrations(desktop: DesktopWindow) {
           refreshable = Boolean(stored.refreshToken);
         }
       } catch { status = "unavailable"; }
+      const failure = oauthFailures.get(oauthKey(name, runWorkspace));
+      if (failure?.kind === "storage") { status = "unavailable"; refreshable = false; }
+      else if (failure?.kind === "refresh") { status = "expired"; refreshable = false; }
       oauthInfo.set(name, status);
       // Only servers configured for OAuth need a sign-in; an expired token with a refresh token renews on use.
       if (server.oauth !== undefined && !server.authType && !setup.has(name)) {
@@ -202,9 +236,11 @@ export function createIntegrations(desktop: DesktopWindow) {
     return { model: integrationsModel(defaultRuntime.id, resolvedByRuntime, setup), resolvedByRuntime, activeByRuntime };
   };
   const runtimeMcp = (runtime: AgentRuntime, ids: Set<string>, cwd: string, servers: PenguinConfig["mcpServers"],
-    unavailable: (name: string) => void) => prepareRuntimeMcp(runtime, ids, servers, {
+    unavailable: (name: string, reason?: string) => void) => prepareRuntimeMcp(runtime, ids, servers, {
       token: settings.preferences && ((name) => settings.preferences!.mcpAuthToken(name, cwd)),
-      oauth: (name) => oauthCredential(name, cwd, servers?.[name]?.url), unavailable,
+      oauth: (name) => oauthCredential(name, cwd, servers?.[name]?.url),
+      oauthError: (name) => oauthFailures.get(oauthKey(name, cwd))?.message,
+      unavailable,
     });
   const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences, projectId?: string) => {
     const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);

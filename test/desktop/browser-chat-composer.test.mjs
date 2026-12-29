@@ -93,7 +93,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.deepEqual(await pending(), []);
     assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`),
       ["runtime", "codex-model", "codex-effort", "antigravity-model", "antigravity-effort",
-        "opencode-model", "opencode-effort", "claude-model", "claude-effort", "provider", "model", "reasoning-mode"]);
+        "opencode-model", "opencode-effort", "claude-model", "claude-effort", "muse-model", "muse-effort", "provider", "model", "reasoning-mode"]);
     // No configured profile means no pseudo-provider entry (the old DeepSeek leak).
     assert.deepEqual(await evaluate(`[...${get("#provider")}.options].map(({ textContent, disabled }) => [textContent, disabled])`),
       [["No provider configured", true]]);
@@ -107,7 +107,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#runtime")}.disabled`), false);
     await click("#model-picker summary");
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("#runtime-tabs [data-runtime]")].map((item) => item.dataset.runtime)`),
-      ["penguin", "codex", "antigravity", "opencode", "claude"]);
+      ["penguin", "codex", "antigravity", "opencode", "claude", "muse"]);
     await click("#model-picker summary");
     const mention = async (value, label) => {
       await evaluate(`(() => {
@@ -256,7 +256,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await waitFor(ready, "reloaded permissions");
     await open("First chat");
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
-    await click(".brand #new");
+    await click(".new-chat-row #new");
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
     await click("#permission-picker summary");
     await click(".permission-configure");
@@ -285,7 +285,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await waitFor(() => evaluate(`!${get("#dialog")}.open && ${preset}.value === "full-access"`), "saved default");
     assert.deepEqual(presetWrites, [{ kind: "permissionPreset", preset: "full-access", confirmFullAccess: true }]);
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Full Access");
-    await click(".brand #new");
+    await click(".new-chat-row #new");
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Full Access");
     assert.equal(await evaluate(`${get(".permission-note")}.textContent`),
       "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.");
@@ -505,7 +505,7 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
   assert.match(await evaluate('tool("shell").innerText'), /npm test && echo <ok>/);
   assert.ok(await evaluate('tool("shell").querySelector(".hljs-built_in") && !tool("shell").querySelector("ok")'));
   await evaluate('emit("approval",{id:"ask",callId:"shell",tool:"bash",args:{command:"npm test"}})');
-  await until('q(".assistant #approval form") && tool("shell").innerText.includes("Waiting for approval")');
+  await until('q("#approval form") && tool("shell").innerText.includes("Waiting for approval")');
   assert.equal(await evaluate('tool("browser").dataset.state'), "running");
   assert.ok(await evaluate('activity.classList.contains("waiting") && heading().startsWith("Waiting for approval")'));
   await evaluate('emit("approval_closed",{id:"ask",allow:true})');
@@ -1409,7 +1409,7 @@ test("chat menu entries are unified between the titlebar and session rows", thre
   });
   await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.textContent.includes("First chat")).click()`);
   await until('q("#breadcrumb").textContent === "First chat" && !q("#chat-actions").hidden');
-  await evaluate('if (!q("#sidebar").classList.contains("open")) q("#menu").click()');
+  await evaluate('if (q(".shell").dataset.sidebar !== "expanded") q("#menu").click()');
   const entries = selector => evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)} + " .action-menu [data-chat-action]")].map(button => ({
     id: button.dataset.chatAction,
     label: button.textContent.trim(),
@@ -1649,6 +1649,8 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('q("#approval form") && q("#messages").textContent.includes("Work on first")');
   assert.ok(await evaluate('q("#guidance").hidden && !q("#messages").innerText.includes("second")'));
   assert.ok(await evaluate('q(".pending-stage .chat-text") && !q(".run-actions")'));
+  // Allow stays locked briefly while a newly shown card settles.
+  await delay(550);
   await evaluate('q("#approval .primary").click()');
   await until('!q("#approval form")');
   await evaluate('switchTo(1)');
@@ -1972,30 +1974,37 @@ test("approval inbox shows countdown, batch, risk and shortcuts with deny instru
   assert.ok(await evaluate(`document.activeElement === document.querySelector('[data-request-id="approval-a"] [data-action="deny"]')`));
   const firstPanel = await evaluate(`(() => {
     const panel = document.querySelector('[data-request-id="approval-a"]');
+    const shortcut = node => [node.querySelector("span")?.textContent ?? node.textContent,
+      node.querySelector("kbd")?.textContent ?? null, node.getAttribute("aria-keyshortcuts")];
     return {
-      title: panel.querySelector("strong").textContent,
+      title: panel.querySelector(".inbox-title").textContent,
+      owner: panel.querySelector(".inbox-owner").textContent,
       batch: panel.querySelector(".approval-batch").textContent,
       countdown: panel.querySelector(".approval-countdown").textContent,
       risk: panel.querySelector(".approval-risk").textContent,
       level: panel.querySelector(".approval-risk").dataset.level,
       command: panel.querySelector("pre").textContent,
-      small: [...panel.querySelectorAll(":scope > small.muted")].map(node => node.textContent),
+      small: [...panel.querySelectorAll("small.muted")].map(node => node.textContent),
       instruction: panel.querySelector(".approval-instruction")?.placeholder,
-      shortcuts: [...panel.querySelectorAll("[aria-keyshortcuts]")].map(node => [node.textContent, node.getAttribute("aria-keyshortcuts")]),
+      nav: [...panel.querySelectorAll(".shortcut-pair-nav button")].map(shortcut),
+      shortcuts: [...panel.querySelectorAll(".shortcut-pair-decide button[data-action]")].map(shortcut),
+      jump: panel.querySelector(".inbox-jump")?.textContent,
       links: [...panel.querySelectorAll(".approval-links button")].map(node => node.textContent),
     };
   })()`);
   assert.equal(firstPanel.title, "First chat");
+  assert.equal(firstPanel.owner, "Other chat", "no chat is open yet in this test");
   assert.equal(firstPanel.batch.trim(), "1 of 3");
   assert.match(firstPanel.countdown, /^Auto-deny in \d+:\d{2}$/);
   assert.equal(firstPanel.risk, "High risk · Delete build directory");
   assert.equal(firstPanel.level, "high");
   assert.equal(firstPanel.command, "/workspace\n$ rm -rf build");
   assert.ok(firstPanel.small.includes("Sensitive values are redacted."));
-  assert.ok(firstPanel.small.some(text => text.includes("D · Deny") && text.includes("A · Allow once") && text.includes("Shift+A · Allow for this run")));
   assert.equal(firstPanel.instruction, "Deny with instruction (optional)");
-  assert.deepEqual(firstPanel.shortcuts, [["Deny", "D"], ["Allow for this run", "Shift+A"], ["Allow once", "A"]]);
-  assert.deepEqual(firstPanel.links, ["Open chat", "Change permissions for this chat"]);
+  assert.deepEqual(firstPanel.nav, [["Skip", "S", "s"], ["Next", "N", "n"]]);
+  assert.deepEqual(firstPanel.shortcuts, [["Deny", "D", "d"], ["Allow for this run", "Shift+A", "Shift+A"], ["Allow", "A", "a"]]);
+  assert.equal(firstPanel.jump, "Jump to chat");
+  assert.deepEqual(firstPanel.links, ["Change permissions for this chat"]);
   await waitFor(() => evaluate(`document.querySelector('[data-request-id="approval-a"] .approval-countdown').textContent !== ${JSON.stringify(firstPanel.countdown)}`),
     "approval countdown to tick");
   const richRisk = await evaluate(`document.querySelector('[data-request-id="approval-b"]').textContent`);
@@ -2059,8 +2068,9 @@ test("approval inbox shows countdown, batch, risk and shortcuts with deny instru
   await until('q("#breadcrumb").textContent === "First chat"');
   await evaluate('q("#approval-inbox-open").click()');
   await until(`q("#approval-inbox").open && document.querySelector('[data-request-id="approval-d"]')`);
-  await evaluate(`[...document.querySelectorAll('[data-request-id="approval-d"] .approval-links button')]
-    .find(node => node.textContent === "Open chat").click()`);
+  assert.equal(await evaluate('q(\'[data-request-id="approval-d"] .inbox-jump\').disabled'), false,
+    "an expired approval still allows jumping to its chat");
+  await evaluate('q(\'[data-request-id="approval-d"] .inbox-jump\').click()');
   await until(`!q("#approval-inbox").open && q("#breadcrumb").textContent === "Second chat"`);
 });
 
@@ -2209,26 +2219,59 @@ test("reloaded run reconnects, streams uncommitted text and resumes after its la
   await evaluate(`emitRecovered("attached", { run: { id: "recovered-run", steering: "queued", pendingApprovals: 0,
     phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 5, to: 4, gap: false } })`);
   await until('q("#run-status").textContent === "Responding" && q("#run-status").dataset.state === "active"');
-  await evaluate('emitRecovered("message_delta", { delta: "Working" }, 5)');
+  await evaluate('q("#new").click()');
+  await until('q("#stop").hidden');
+  await evaluate(`const replace = Element.prototype.replaceChildren;
+    let restoredDraws = 0;
+    Element.prototype.replaceChildren = function (...children) {
+      if (this.matches(".restored-response")) restoredDraws++;
+      return replace.apply(this, children);
+    };
+    emitRecovered("message_delta", { delta: "Working" }, 5);
+    setTimeout(() => { window.afterPaint = true; }, 160)`);
+  await until('window.afterPaint');
+  assert.equal(await evaluate('restoredDraws'), 0);
+  await evaluate('Element.prototype.replaceChildren = replace; q(".session").click()');
   await until('q(".restored-response")?.textContent === "Working"');
-  await evaluate('emitRecovered("message_delta", { delta: " on it" }, 6)');
-  await until('q(".restored-response")?.textContent === "Working on it"');
-  await appendSessionEvent(saved, { type: "assistant", role: "assistant", content: "Committed while reloaded" });
-  await evaluate('emitRecovered("message", { role: "assistant", content: "Committed while reloaded" }, 7)');
+  // There was no message_start or cumulative snapshot. The first fence
+  // could be the end of code that started before the replay cursor.
+  await evaluate('emitRecovered("message_delta", { delta: " on it\\n```\\n\\nRead **more**" }, 6)');
+  await until('q(".restored-response")?.textContent === "Working on it\\n```\\n\\nRead **more**"');
+  assert.ok(await evaluate(`q(".restored-response").textContent.startsWith("Working on it")
+    && !q(".restored-response .code-block, .restored-response strong")`));
+  await evaluate('emitRecovered("message_delta", { text: " " }, 7)');
+  await until('!q(".restored-response")');
+  const content = "**Reading** [guide](https://example.test/hidden) ![alt](private.png)\n\n" +
+    Array.from({ length: 60 }, (_, i) => "**Line " + i + "**\n\n").join("") + "Committed while reloaded";
+  await evaluate(`const recoveredAnswer = ${JSON.stringify(content)};
+    emitRecovered("message_delta", { text: recoveredAnswer }, 8)`);
+  await until('q(".restored-response strong")?.textContent === "Reading"');
+  assert.ok(await evaluate(`q(".restored-response a")?.rel.includes("noopener") &&
+    !/hidden|private/.test(q(".restored-response").textContent) && !q(".restored-response img")`));
+  await evaluate(`const line = q(".restored-response").querySelectorAll("strong")[25];
+    line.scrollIntoView({block:"center"});
+    const readingTop = line.getBoundingClientRect().top;
+    getSelection().setBaseAndExtent(line.firstChild, 0, line.firstChild, 7)`);
+  await appendSessionEvent(saved, { type: "assistant", role: "assistant", content });
+  await evaluate('emitRecovered("message", { role: "assistant", content: recoveredAnswer }, 9)');
   await until('!q(".restored-response") && q("#messages").innerText.includes("Committed while reloaded") && !q("#stop").hidden');
+  const keptPosition = `Math.abs(q(".assistant-response").querySelectorAll("strong")[25].getBoundingClientRect().top - readingTop) <= 1
+    && getSelection().toString() === "Line 24"`;
+  assert.ok(await evaluate(keptPosition));
   // A lost stream reconnects from the last cursor instead of submitting the prompt again.
   await evaluate("closeRecovered()");
   await until('eventPaths.length === 2 && q("#run-status").textContent === "Reconnecting…"');
-  assert.equal(await evaluate("eventPaths[1]"), "/api/runs/recovered-run/events?after=7");
+  assert.equal(await evaluate("eventPaths[1]"), "/api/runs/recovered-run/events?after=9");
   assert.equal(await evaluate("Boolean(window.reloadedRunPost)"), false);
   await evaluate(`emitRecovered("attached", { run: { id: "recovered-run", steering: "queued", pendingApprovals: 0,
-    phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 8, to: 7, gap: false } })`);
+    phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 10, to: 9, gap: false } })`);
   await until('q("#run-status").textContent === "Responding"');
   await evaluate(`window.active = false;
-    emitRecovered("finished", { code: 0, stopped: false }, 8);
+    emitRecovered("finished", { code: 0, stopped: false }, 10);
     closeRecovered();`);
   await until('!q(".session-row.running") && q("#stop").hidden');
   assert.equal(await evaluate("Boolean(window.reloadedRunPost)"), false);
+  assert.ok(await evaluate(keptPosition));
 });
 
 test("the response menu skips agent artifacts and saves only the chosen Markdown block", threadBrowser, async t => {
@@ -2395,6 +2438,18 @@ test("tool cards track lifecycle, elapsed time and separate stdout from stderr",
   const stop = await state("stop");
   assert.equal(stop.state, "stopped");
   assert.equal(stop.text, "Stopped · exit 130");
+  // Calls that ran side by side are saved one by one: the model's turn comes after the last of them.
+  await evaluate(`emit("message", { turnId: "s:0", role: "assistant", responseId: "r2", content: "", toolCalls:
+      ["a", "b"].map(id => ({ id, name: "task", args: { prompt: "Look at " + id } })) });
+    for (const id of ["a", "b"]) emit("tool_start", { turnId: "s:0", id, name: "task", args: { prompt: "Look at " + id } });
+    emit("tool_end", { turnId: "s:0", id: "a", tool: "task", result: { result: "Found a" } });
+    emit("message", { turnId: "s:0", role: "tool", toolCallId: "a", name: "task", content: "Found a" })`);
+  await until('q(\'[data-call-id="a"]\').dataset.lifecycle === "success"');
+  assert.equal(await evaluate('q(\'[data-call-id="b"]\').dataset.lifecycle'), "running");
+  assert.notEqual(await evaluate('q("#run-status").textContent'), "Waiting for the model…");
+  await evaluate(`emit("tool_end", { turnId: "s:0", id: "b", tool: "task", result: { result: "Found b" } });
+    emit("message", { turnId: "s:0", role: "tool", toolCallId: "b", name: "task", content: "Found b" })`);
+  await until('q("#run-status").textContent === "Waiting for the model…"');
   await evaluate("finish()");
 });
 
@@ -3120,6 +3175,7 @@ test("secret answers stay masked in place and leave no copy after a decision", t
   assert.equal(await evaluate("submits"), 0, "the eye never submits the form");
 
   // Submit masks at once; the answer goes in the request and nowhere else.
+  await delay(550);
   await evaluate(`q('${form("secret-1")} .primary').click()`);
   await until("requests.length === 1");
   const pending = await evaluate(`(() => {

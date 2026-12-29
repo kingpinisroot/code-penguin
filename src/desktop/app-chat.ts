@@ -30,7 +30,7 @@ type WorkbenchDeps = Parameters<typeof mountWorkbench>[0];
 type AppChatDeps = Pick<AppContext,
   "state" | "request" | "stream" | "readEvents" | "notice" | "modal" | "prependPluginIcon" | "chatFind" | "activeProject" | "settings" | "modelSave" |
   "permissionSave" | "pluginChange" | "catalogRequest" | "navigation" | "models" | "keyboard" | "sources" | "composer" | "sidebar" |
-  "runtimePicker" | "permissions" | "plugins" | "palettes" | "dictation" | "mcp" | "approvals" | "threads" | "workbench" | "onboarding">;
+  "runtimePicker" | "permissions" | "plugins" | "palettes" | "dictation" | "mcp" | "approvals" | "runSlots" | "runLanes" | "threads" | "workbench" | "onboarding">;
 
 export function mountAppChat(deps: AppChatDeps) {
   const { state, request, stream, readEvents, notice, modal, prependPluginIcon, chatFind, activeProject } = deps;
@@ -164,7 +164,7 @@ export function mountAppChat(deps: AppChatDeps) {
       helperActivity: helperActivity as CockpitDeps["helperActivity"], formatDuration, updateActivityTimers, settleActivity,
       startActivity, appendActivity, openActivity, appendReasoning, formatModelName, desktopModelName,
       $, icon, request, readEvents: readEvents as CockpitDeps["readEvents"], stream: stream as CockpitDeps["stream"], state, el,
-      button, pretty, notice, updateRoute, show,
+      button, pretty, notice, updateRoute, show, openSettings: section => { show("settings"); deps.settings.selectSettings(section); },
       activeProject, runtimeNames, handoffs, pendingHandoff, activeRuntime, runtimeInfo, vendorDrafts,
       vendorKey, catalog, providerRuntime, sessionRuntime, composerKey, contextFiles,
       pendingAttachments, attachedSkills: attachedSkills as CockpitDeps["attachedSkills"], snapshotPrompt, unsentPastes,
@@ -246,6 +246,10 @@ export function mountAppChat(deps: AppChatDeps) {
       get onboardingDetectedSet() { return deps.onboarding.onboardingDetectedSet; },
       get onboardingUi() { return deps.onboarding.onboardingUi; },
       get syncOnboarding() { return deps.onboarding.syncOnboarding; },
+      onCockpitUpdate() {
+        deps.runSlots.sync();
+        deps.runLanes.sync();
+      },
     });
     renderer = mountChatRenderer({
       $, el, button, icon, state: state as ChatDeps["state"], request, notice, mountTurnRail,

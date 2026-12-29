@@ -5,6 +5,7 @@ import path from "node:path";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { historyPaths } from "../context/rules.js";
 import type { PriorCompaction } from "../core/loop.js";
+import { INTERRUPTED_RESULT } from "../core/recovery.js";
 import { compactedMessages } from "../sessions/threads.js";
 import type { ChatMessage } from "../llm/provider.js";
 import type { SourceReference } from "../sources.js";
@@ -49,11 +50,7 @@ export function sessionHistory(messages: ReadonlyArray<{
       result.push({
         role: "tool",
         toolCallId: call.id,
-        content: JSON.stringify({
-          error: "interrupted before the result was saved; the tool may already have run",
-          interrupted: true,
-          guidance: "Verify the workspace before repeating this call. Do not assume it had no effect.",
-        }),
+        content: INTERRUPTED_RESULT,
       });
     }
     pending = [];

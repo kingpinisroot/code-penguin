@@ -104,11 +104,11 @@ export interface OrchestratorOptions {
   sharedMcp?(runtime: AgentRuntime, signal: AbortSignal): Promise<{ servers: RuntimeMcpHttpServer[]; secrets: string[];
     cleanup?(): Promise<void> }>;
   /**
-   * Penguin's sandboxed shell for a delegate on Claude Code, OpenCode or Antigravity, served on a loopback MCP
+   * Penguin's sandboxed shell for a delegate on Claude Code, OpenCode, Muse Code or Antigravity, served on a loopback MCP
    * token of its own (an OrchestratorEndpoint without delegation), or undefined when the runtime
    * keeps its own shell. `approve` is the delegate's labelled approval; `revoke` runs when it ends.
    */
-  penguinShell?(runtime: AgentRuntime, signal: AbortSignal, approve: (request: ToolApprovalRequest) => Promise<boolean>):
+  penguinShell?(runtime: AgentRuntime, signal: AbortSignal, approve: (request: ToolApprovalRequest) => Promise<boolean>, trusted: boolean):
     Promise<{ mcp: RuntimeOrchestratorMcp; revoke(): void } | undefined>;
   /** The lead run's saved settings, for delegates of an external lead (a native lead passes its own). */
   context?: Pick<HostToolParent, "agentSettings" | "projectContext" | "penguinHome">;

@@ -495,7 +495,7 @@ export function mountThreads(ui: ThreadsDeps) {
         for (const provider of providers) {
           const card = el("section", undefined, "limit-provider");
           const title = el("h3");
-          const glyph = ["codex", "claude", "antigravity", "opencode"].includes(provider.id) ? provider.id : "plugin";
+          const glyph = ["codex", "claude", "antigravity", "opencode", "muse"].includes(provider.id) ? provider.id : "plugin";
           title.append(icon(glyph), displayText(provider.name));
           card.append(title);
           if (!provider.windows.length) card.append(hint(displayText(provider.unavailable || "Not reported")));

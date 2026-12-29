@@ -1,8 +1,24 @@
 import { marked } from "marked";
 import type { HLJSApi } from "highlight.js";
 import type { Token, Tokens } from "marked";
+import { formattedBlock, isMarkdownFence, type AnswerPreview } from "./chat-stream-preview.js";
 import { linkify } from "./chat-links.js";
 import type { ButtonFn, DesktopState, DomQuery, ElFn, IconFn, ModalFn, Notice, PermissionPreset, ProjectRecord } from "./renderer-types.js";
+
+/** Forward vertical wheel events at a scroll container's edge to the nearest outer scroller. */
+export function chainEdgeWheel(target: HTMLElement): void {
+  target.addEventListener("wheel", event => {
+    if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    const dy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * target.clientHeight : event.deltaY;
+    const max = target.scrollHeight - target.clientHeight;
+    const atEdge = max <= 1 || (dy < 0 && target.scrollTop <= 0) || (dy > 0 && target.scrollTop >= max - 1);
+    if (!atEdge) return;
+    const outer = target.closest(".chat-scroll, .document-scroll, #sidechat-history, .review-scroll, .settings-detail");
+    if (!outer || outer.scrollHeight <= outer.clientHeight + 1) return;
+    event.preventDefault();
+    outer.scrollTop += dy;
+  }, { passive: false });
+}
 
 /** Numbers the fences of one message, so that each keeps its own view settings. */
 interface FenceScope { messageKey: string; index: number }
@@ -147,25 +163,13 @@ export function createChatMarkdown(deps: ChatMarkdownDeps) {
   // implicit URL links do not count.
   function markdownKind(tokens: Token[]) {
     if (codeOnly(tokens)) return "code";
-    const formatted = tokens.some(token => {
-      if (token.type === "space") return false;
-      if (token.type !== "paragraph") return true;
-      return token.tokens!.some(part => part.type === "link"
-        ? part.raw.startsWith("[") || part.raw.startsWith("<")
-        : ["strong", "em", "del", "codespan", "br", "image"].includes(part.type));
-    });
-    return formatted ? "markdown" : "plain";
+    return tokens.some(formattedBlock) ? "markdown" : "plain";
   }
 
   function proseBody(tokens: Token[], text: string, streaming: boolean, scope?: FenceScope) {
     const kind = markdownKind(tokens);
     if (kind === "code") return standaloneCode(tokens, streaming, scope);
     return linkify(kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens, streaming, scope), icon);
-  }
-
-  /** Only an explicit ```markdown or ```md fence is a document; nothing else is. */
-  function isMarkdownFence(token: Token): token is Tokens.Code {
-    return token.type === "code" && /^(md|markdown)$/i.test(token.lang?.trim().split(/\s+/)[0] ?? "");
   }
 
   /** Split assistant tokens into prose runs and Markdown fences, in order. */
@@ -186,13 +190,17 @@ export function createChatMarkdown(deps: ChatMarkdownDeps) {
     return segments;
   }
 
-  function renderChatContent(container: Element, text: string, assistant: boolean, streaming = false, messageKey?: string | null) {
+  function renderChatContent(container: Element, text: string, assistant: boolean, live: boolean | AnswerPreview = false, messageKey?: string | null) {
+    const preview = typeof live === "boolean" ? null : live;
+    const streaming = Boolean(live);
+    if (preview?.patch(container, text, tokens => linkify(renderMarkdown(tokens, true), icon))) return;
     // All segments of one message share a fence counter, including embedded documents.
     const scope = (messageKey && { messageKey, index: 0 }) as FenceScope | undefined;
     const tokens = marked.lexer(text);
     const segments = assistant ? chatSegments(tokens) : [];
     if (!segments.some(segment => segment.fence)) {
       const body = proseBody(tokens, assistant ? text.trimEnd() : text, streaming, scope);
+      preview?.remember(body, text, tokens);
       if (streaming) container.replaceChildren(body);
       else container.append(body);
       return;
@@ -342,17 +350,7 @@ export function createChatMarkdown(deps: ChatMarkdownDeps) {
     pre.tabIndex = 0;
     pre.setAttribute("role", "region");
     pre.ariaLabel = filename || language || kind;
-    pre.addEventListener("wheel", event => {
-      if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
-      const dy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * pre.clientHeight : event.deltaY;
-      const max = pre.scrollHeight - pre.clientHeight;
-      const atEdge = max <= 1 || (dy < 0 && pre.scrollTop <= 0) || (dy > 0 && pre.scrollTop >= max - 1);
-      if (!atEdge) return;
-      const outer = pre.closest(".chat-scroll, .document-scroll, #sidechat-history, .review-scroll, .settings-detail");
-      if (!outer || outer.scrollHeight <= outer.clientHeight + 1) return;
-      event.preventDefault();
-      outer.scrollTop += dy;
-    }, { passive: false });
+    chainEdgeWheel(pre);
     block.append(head, pre);
     const copy = copyIcon(() => raw, "Copy code");
     copy.dataset.codeAction = "copy";

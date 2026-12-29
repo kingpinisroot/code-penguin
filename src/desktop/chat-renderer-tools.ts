@@ -5,6 +5,7 @@ import type {
   ChatContent, ChatRendererDeps, SavedActivitiesItem, StreamedItem, TimelineItem, ToolCall, ToolRow, ToolStreams, Turn,
 } from "./chat-renderer-types.js";
 import type { ActivityModel as ConversationActivity } from "./run-cockpit-ui.js";
+import { setLabel, setToolIcon, showExit, toolCells, type LabelOptions } from "./tool-ledger.js";
 
 // What the agent did between its answers: one row for each tool call with its arguments, output
 // and test results, for each subagent, and for the activity that other runtimes saved.
@@ -97,6 +98,7 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
   function helperWorker(row: HTMLDetailsElement, elapsed: HTMLElement, output: HTMLElement) {
     row.className = "helper-worker";
     const heading = row.firstElementChild!;
+    heading.removeAttribute("class");
     const title = el("strong");
     const target = el("span", "", "worker-target");
     const background = el("small", "Background", "worker-background");
@@ -158,7 +160,6 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
     row.open = deps.transcriptDetail === "Verbose";
     row.dataset.lifecycle = "pending";
     const output = el("div", undefined, "tool-output");
-    const label = el("span", screenshot ? "Browser screenshot" : bash ? "Bash" : name, "tool-label");
     const badge = el("small", undefined, "tool-server");
     // Draft results carry no title, so a saved call supplies it.
     let documentTitle = documentTool && typeof call.args?.title === "string" ? call.args.title : undefined;
@@ -169,8 +170,16 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
         : name === "task" || name === "delegate_task" ? "agent" : "other";
     row.dataset.state = "queued";
     row.dataset.category = row.dataset.repeat = fallback;
-    row.append(el("summary"), output);
-    row.firstElementChild!.append(icon(activityIcons[fallback]), label, badge, tests, status, elapsed, icon("right"));
+    const cells = toolCells(el, icon, activityIcons[fallback], status, elapsed, [badge, tests]);
+    const { label } = cells;
+    row.append(cells.summary, output);
+    function relabel(text: string, options: Partial<LabelOptions> = {}) {
+      const category = row.dataset.category!;
+      setLabel(el, cells, text, { category, ...(category === "command" ? { action: commandName, render: shellTarget } : {}), ...options });
+    }
+    const shellTarget = (command: string) => [toolText("code", command, "bash")];
+    let commandName = "Bash";
+    relabel(screenshot ? "Browser screenshot" : bash ? "Bash" : name, bash ? { action: "Bash", render: undefined } : {});
 
     // The assistant proposes calls before tool_start. Wait for the safe display
     // before showing arguments. Legacy events without one still have a fallback.
@@ -183,10 +192,10 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
       output.replaceChildren();
       if (!input || screenshot) return;
       if (bash && input.command) {
-        label.replaceChildren(toolText("code", displayText(input.command), "bash"));
+        relabel(displayText(input.command), { action: "Bash", literal: true, render: shellTarget });
       } else {
         const safe = name === "browserFill" ? { ...input, value: "[hidden]" } : input;
-        if (name === "grep") label.textContent = ["grep", input.pattern, input.path].filter(Boolean).join(" ");
+        if (name === "grep") relabel(["grep", input.pattern, input.path].filter(Boolean).join(" "));
         output.append(el("h3", "Arguments"), toolText("pre", pretty(safe), "json"));
       }
     }
@@ -241,9 +250,8 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
       const { lifecycle } = row.dataset;
       // "Ran npm test" only once it has. A label changes with the state, not on every update.
       const active = ["pending", "running"].includes(lifecycle!);
-      if (summary && (active || ["pending", "running"].includes(before!))) {
-        label.textContent = label.title = active ? presentTense(summary) : summary;
-      }
+      if (summary && (active || ["pending", "running"].includes(before!))) relabel(active ? presentTense(summary) : summary);
+      showExit(el, cells, detail, active);
       delete elapsed.dataset.elapsedMs;
       if (lifecycle === "running") elapsed.dataset.startedAt ??= String(Date.now() - (spent ?? 0));
       else delete elapsed.dataset.startedAt;
@@ -273,11 +281,11 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
       if (worker) return;
       row.dataset.category = display.category ?? fallback;
       row.dataset.repeat = display.mcp ? "mcp" : row.dataset.category;
-      row.firstElementChild!.firstElementChild!.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
+      setToolIcon(row, icon, activityIcons[row.dataset.category] ?? "plugin");
       summary = display.summary;
-      if (display.command && !display.summary) label.replaceChildren(toolText("code", display.command, "bash"));
-      else label.textContent = display.summary || display.title;
-      label.title = label.textContent;
+      if (display.kind === "command") commandName = display.title || "Bash";
+      if (display.command && !display.summary) relabel(display.command, { action: commandName, literal: true, render: shellTarget });
+      else relabel(display.summary || display.title);
       badge.textContent = display.mcp?.server ?? "";
       badge.title = display.mcp ? display.mcp.server + " / " + display.mcp.tool : "";
       output.replaceChildren();
@@ -308,7 +316,8 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
     }
     function showCapture(content: unknown, outcome?: string) {
       const note = screenshotInfo(content, outcome);
-      if (note) label.replaceChildren("Browser screenshot", el("small", note));
+      // Keeps the row's action, with the size of the picture behind its name.
+      if (note) relabel("Browser screenshot", { render: target => [target, el("small", note)] });
     }
     function documentResult(content: unknown) {
       if (!documentTool && name !== "git_pull_request") return;
@@ -328,7 +337,7 @@ export function mountToolRows(deps: ChatRendererDeps, { codeWindow, standaloneCo
       const change = result.draftId ? undefined : ["updated", "unchanged"].includes(result.action!) ? result.action : "created";
       const title = result.draftId ? "Suggested a memory note: " : { updated: "Updated artifact ", unchanged: "Kept artifact ", created: "Created artifact " }[change!];
       const documentName = (documentTitle || result.draftId || result.artifactId)!;
-      label.textContent = label.title || title + documentName;
+      relabel(summary || title + documentName);
       const card = el("div", undefined, "document-card");
       const text = el("div");
       text.append(el("strong", documentName), el("small", result.draftId ? "Suggested memory note" : "Artifact " + change));

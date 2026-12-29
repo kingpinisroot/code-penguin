@@ -45,6 +45,7 @@ interface RecordedTurn {
   saved: boolean;
   dirty: boolean;
   writing: boolean;
+  warnedSaveError?: boolean;
 }
 
 interface PendingFile {
@@ -95,6 +96,8 @@ export class TurnCheckpointRecorder {
     sessionId(): string | undefined;
     /** The turn a run without a new user message continues (continue, regenerate). */
     turn?: CheckpointTurn;
+    /** Notified once per turn when saving its checkpoint fails. */
+    onSaveError?: (turnId: string, error: unknown) => void;
   }) {
     this.boundary = options.turn;
     try { this.root = realpathSync(options.workspace); } catch { this.root = undefined; }
@@ -344,7 +347,13 @@ export class TurnCheckpointRecorder {
           turn.dirty = false;
           await this.save(turn);
         }
-      } catch { /* disk full or no access: the run continues, the previous version stays */ }
+      } catch (error) {
+        // disk full or no access: the run continues, the previous version stays
+        if (!turn.warnedSaveError) {
+          turn.warnedSaveError = true;
+          try { this.options.onSaveError?.(turn.id, error); } catch { /* never break the run */ }
+        }
+      }
       finally { turn.writing = false; }
     });
   }

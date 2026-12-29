@@ -51,6 +51,8 @@ export interface ActivityPanelDeps extends ReviewDeps, Omit<Parameters<typeof mo
   reveal(tab: string): void;
   closeDetails(): void;
   repositoryChanged?(projectId: string, repository: boolean): void;
+  /** Number of changed files, or 0 without any or outside a repository. */
+  changesCounted?(count: number): void;
 }
 
 export interface ActivityPanel {
@@ -197,6 +199,7 @@ export function mountActivityPanel(options: ActivityPanelDeps): ActivityPanel {
     if (projectId !== id) {
       projectId = id;
       changes.node.hidden = true;
+      options.changesCounted?.(0);
       layout();
     }
     if (!id) return;
@@ -204,6 +207,7 @@ export function mountActivityPanel(options: ActivityPanelDeps): ActivityPanel {
       const status = await request<GitStatusResponse>("/api/git/status?" + new URLSearchParams({ projectId: id }));
       if (check !== generation) return;
       options.repositoryChanged?.(id, status.repository);
+      options.changesCounted?.(status.repository ? status.files.length : 0);
       changes.node.hidden = !status.repository || !status.files.length;
       if (!changes.node.hidden) {
         repo.textContent = status.repoName || project!.name || project!.workspace;
@@ -216,7 +220,10 @@ export function mountActivityPanel(options: ActivityPanelDeps): ActivityPanel {
         changes.heading.title = "Project-wide Git changes";
       }
     } catch {
-      if (check === generation) changes.node.hidden = true;
+      if (check === generation) {
+        changes.node.hidden = true;
+        options.changesCounted?.(0);
+      }
     }
     layout();
   }

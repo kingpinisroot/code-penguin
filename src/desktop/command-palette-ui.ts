@@ -1,4 +1,5 @@
 import type { ApiRequest } from "./api-client.js";
+import { isTitleHit, keepSelection, orderGroups, type PaletteGroupKind } from "./command-ranking.js";
 import type { ButtonFn, DomQuery, ElFn, IconFn, NoticeFn } from "./renderer-types.js";
 import type { PendingApproval, RunSummary } from "./run-registry.js";
 import type { SearchGroup, SearchItem, SearchKind } from "./search.js";
@@ -17,6 +18,9 @@ interface PaletteItem {
   /** Mode rows switch the query prefix instead of running. */
   prefix?: string;
   chatId?: string;
+  projectId?: string;
+  projectName?: string;
+  crossProject?: boolean;
   eventIndex?: number;
   filePath?: string;
   command?: string;
@@ -121,7 +125,7 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
   const status = $("command-status");
   const modes = [...$("command-modes").children] as HTMLButtonElement[];
   const storageKey = () => "penguin-palette:" + activeProject()?.id;
-  let timer: ReturnType<typeof setTimeout> | undefined, controller: AbortController | undefined, selected: number, options: PaletteOption[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined, controller: AbortController | undefined, selected = -1, moved = false, options: PaletteOption[] = [];
   function cancel() {
     clearTimeout(timer);
     controller?.abort();
@@ -257,7 +261,7 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
     const noLink = () => { status.textContent = "No link for this item."; };
     if (typeof id !== "string") return noLink();
     const project = activeProject();
-    const projectId = id.startsWith("project:") ? id.slice(8) : project?.id;
+    const projectId = id.startsWith("project:") ? id.slice(8) : item.crossProject ? item.projectId : project?.id;
     if (projectId !== undefined) {
       if (typeof projectId !== "string" || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(projectId)) return noLink();
       params.set("projectId", projectId);
@@ -301,11 +305,16 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
     if (!item) return;
     if (item.prefix) return setQuery(item.prefix);
     const id = item.kind === "message" ? "chat:" + item.chatId : item.id;
-    if (!/^(run|approval):/.test(id)) {
+    // Never save cross-project hits or ephemeral run/approval actions into this project's recents.
+    if (!item.crossProject && !/^(run|approval):/.test(id)) {
       const record = item.kind === "project" || item.kind === "message" ? { id, label: item.label } : recentRecord(item);
       saveRecent(storageKey(), [record, ...recentItems(storageKey()).filter(entry => entry?.id !== id)]);
     }
     dialog.close();
+    if (item.crossProject && item.chatId && item.projectId) {
+      void focusRun({ sessionId: item.chatId, projectId: item.projectId });
+      return;
+    }
     if (secondary && id.startsWith("chat:")) return deps.threads.manage(id.slice(5));
     if (secondary && id.startsWith("file:")) return deps.workbench.openFile(id.slice(5), true);
     if (item.kind === "message") void openSession(item.chatId!, item.eventIndex, { findQuery: input.value.trim() });
@@ -323,7 +332,7 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
     node.scrollIntoView({ block: "nearest" });
   }
   function render(groups: PaletteGroup[], query: string, message?: string, preserve = false) {
-    const previous = preserve && options[selected]?.item.id;
+    const previousId = preserve ? (options[selected]?.item.id ?? null) : null;
     input.removeAttribute("aria-activedescendant");
     results.replaceChildren();
     options = [];
@@ -349,6 +358,9 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
         node.append(icon(item.symbol || "search"), highlightMatch(item.label, query));
         if (item.sublabel) node.append(highlightMatch(item.sublabel, query));
         if (item.snippet) node.append(highlightMatch(item.snippet, query));
+        if (item.projectName) {
+          node.append(el("span", item.projectName, "command-project-tag"));
+        }
         if (item.statusLabel) {
           const chip = el("small", item.statusLabel, "status-chip");
           chip.dataset.status = item.status ?? "";
@@ -362,7 +374,8 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
       }
       if (group.childElementCount > 1) results.append(group);
     }
-    select(Math.max(0, options.findIndex(option => option.item.id === previous)));
+    const nextIndex = keepSelection(previousId, preserve && moved, options.map(option => option.item.id));
+    if (nextIndex >= 0) select(nextIndex);
     input.setAttribute("aria-expanded", String(options.length > 0));
     status.textContent = message || (options.length ? options.length + (options.length === 1 ? " result" : " results") : "No results found.");
     if (!options.length) {
@@ -373,13 +386,32 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
       empty.hidden = true;
     }
   }
+  function crossProjectHit(item: SearchItem, currentProjectId: string): PaletteItem | null {
+    const payload = item.payload as { chatId?: unknown; projectId?: unknown } | undefined;
+    const chatId = typeof payload?.chatId === "string" ? payload.chatId : "";
+    const hitProjectId = typeof payload?.projectId === "string" ? payload.projectId : "";
+    if (!chatId || !routeChatId.test(chatId) || !hitProjectId || hitProjectId === currentProjectId) return null;
+    const project = state.boot?.projects.find(entry => entry.id === hitProjectId);
+    return {
+      id: "chat:" + chatId,
+      kind: "chat",
+      chatId,
+      projectId: hitProjectId,
+      projectName: displayText(project?.name ?? hitProjectId),
+      crossProject: true,
+      label: displayText(item.label),
+      sublabel: displayText(item.sublabel),
+      symbol: "chat",
+      run: () => focusRun({ sessionId: chatId, projectId: hitProjectId }),
+    };
+  }
   function update() {
     cancel();
+    moved = false;
     const prefix = modes.find(mode => input.value.startsWith(mode.dataset.prefix!))?.dataset.prefix ?? "";
     const query = input.value.slice(prefix.length).trim().toLowerCase();
     for (const mode of modes) mode.ariaPressed = String(prefix === mode.dataset.prefix);
     const rank = (rows: PaletteItem[]) => rankedMatches(rows, query, item => [item.label, item.sublabel]);
-    const groups: PaletteGroup[] = [];
     if (prefix === "~" || prefix === "!") {
       results.ariaBusy = "false";
       return render([[prefix === "~" ? "Projects" : "Runs and approvals", rank(prefix === "~" ? projects() : liveActions())]], query);
@@ -398,26 +430,47 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
         symbol: "chat", sublabel: displayText(item.tags?.join(" · ")), status,
         statusLabel: ({ running: "Running", approval: "Approval", unread: "Unread", error: "Failed", done: "Completed" } as Record<string, string | undefined>)[status] };
     });
-    if (!prefix && !query) {
-      const available = new Map<unknown, PaletteItem>([...commands, ...chats, ...projects(), ...liveActions()].map((item): [string, PaletteItem] => [item.id, item]));
-      const recent = storedRecents().map(entry => available.get(entry?.id) ?? recentPaletteItem(entry)).filter(Boolean) as PaletteItem[];
-      groups.push(["Recent", recent]);
-    }
     const actions = rank(commands);
-    if (prefix === "/") groups.push(["Skills and commands", actions.filter(item => item.id.startsWith("action:/"))]);
-    if (prefix === ":") groups.push(["Settings", actions.filter(item => item.id.startsWith("action:settings:"))]);
-    if (!prefix || prefix === ">") groups.push(["Commands", prefix ? actions : actions.slice(0, 6)]);
-    if (!prefix && query) {
-      // A waiting approval runs out after a few minutes, so it comes first. Otherwise commands stay on top.
-      const live = rank(liveActions());
-      const waiting = live.some(item => item.id.startsWith("approval:"));
-      groups.splice(waiting ? 0 : groups.length, 0, ["Runs and approvals", live]);
+    const groups: PaletteGroup[] = [];
+    const unprefixed = new Map<PaletteGroupKind, PaletteItem[]>();
+    const addToKind = (kind: PaletteGroupKind, rows: readonly PaletteItem[]) => {
+      if (!rows.length) return;
+      const list = unprefixed.get(kind);
+      if (list) list.push(...rows);
+      else unprefixed.set(kind, [...rows]);
+    };
+    const buildUnprefixed = (recent: PaletteItem[]): PaletteGroup[] => [
+      ...(recent.length ? [["Recent", recent] as PaletteGroup] : []),
+      ...orderGroups(unprefixed, { emptyQuery: !query }).map(group => [group.heading, group.items] as PaletteGroup),
+    ];
+
+    let recent: PaletteItem[] = [];
+    if (!prefix) {
+      if (!query) {
+        const available = new Map<unknown, PaletteItem>([...commands, ...chats, ...projects(), ...liveActions()].map((item): [string, PaletteItem] => [item.id, item]));
+        recent = storedRecents().map(entry => available.get(entry?.id) ?? recentPaletteItem(entry)).filter(Boolean) as PaletteItem[];
+        addToKind("commands", actions.slice(0, 6));
+        addToKind("chats", rank(chats).slice(0, 6));
+      } else {
+        const titleHits = rank(chats.filter(item => isTitleHit(item.label, query))).slice(0, 6);
+        const otherChats = rank(chats.filter(item => !isTitleHit(item.label, query))).slice(0, 6);
+        addToKind("chat-titles", titleHits);
+        addToKind("live", rank(liveActions()));
+        addToKind("commands", actions.slice(0, 6));
+        addToKind("chats", otherChats);
+        addToKind("projects", rank(projects()));
+      }
+    } else {
+      if (prefix === "/") groups.push(["Skills and commands", actions.filter(item => item.id.startsWith("action:/"))]);
+      if (prefix === ":") groups.push(["Settings", actions.filter(item => item.id.startsWith("action:settings:"))]);
+      if (prefix === ">") groups.push(["Commands", actions]);
+      if (prefix === "#") groups.push(["Chats", rank(chats).slice(0, 40)]);
     }
-    if (!prefix || prefix === "#") groups.push(["Chats", rank(chats).slice(0, prefix ? 40 : 6)]);
+
     const projectId = activeProject()?.id;
     const kinds: Record<string, string> = { "@": "files", "#": "threads", ">": "commands", "/": "commands,integrations", ":": "settings" };
     const load = projectId && (query || (prefix && prefix !== "@"));
-    render(groups, query, load ? "Searching…" : prefix === "@" ? "Type a file name or path." : "");
+    render(prefix ? groups : buildUnprefixed(recent), query, load ? "Searching…" : prefix === "@" ? "Type a file name or path." : "");
     results.ariaBusy = String(Boolean(load));
     if (!load) return;
     controller = new AbortController();
@@ -426,8 +479,12 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
       const params = new URLSearchParams({ q: query, projectId, limit: prefix ? "40" : "10" });
       if (prefix) params.set("kinds", kinds[prefix]);
       const search = () => request<SearchResponse>("/api/search?" + params, "GET", undefined, false, signal);
+      const crossParams = new URLSearchParams({ q: query, projectId, kinds: "threads", allProjects: "1", limit: "10" });
+      const crossSearch = !prefix && query
+        ? request<SearchResponse>("/api/search?" + crossParams, "GET", undefined, false, signal).catch(() => null)
+        : Promise.resolve(null);
       try {
-        const data = await search();
+        const [data, crossData] = await Promise.all([search(), crossSearch]);
         if (signal.aborted || projectId !== activeProject()?.id) return;
         const headings = { files: "Files", threads: "Chats", messages: "Messages", commands: "Commands", settings: "Settings", integrations: "Integrations" };
         for (const group of data.groups) {
@@ -445,19 +502,35 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
             items = rankedMatches(files.map(item => paletteHit("files", item, commands)).filter(Boolean) as PaletteItem[],
               query, item => [item.label, item.id.slice(5)]);
           }
-          const existing = groups.find(([name]) => name === heading);
-          if (existing) existing[1].push(...items);
-          else groups.push([heading, items]);
+          if (!prefix) {
+            if (group.kind === "threads") {
+              addToKind("chat-titles", items.filter(item => isTitleHit(item.label, query)));
+              addToKind("chats", items.filter(item => !isTitleHit(item.label, query)));
+            } else {
+              addToKind(group.kind, items);
+            }
+          } else {
+            const existing = groups.find(([name]) => name === heading);
+            if (existing) existing[1].push(...items);
+            else groups.push([heading, items]);
+          }
+        }
+        if (!prefix && crossData) {
+          const crossGroup = crossData.groups.find(group => group.kind === "threads" && !group.error);
+          const crossItems = (crossGroup?.items ?? [])
+            .map(item => crossProjectHit(item, projectId))
+            .filter((item): item is PaletteItem => Boolean(item));
+          addToKind("chat-titles", crossItems);
         }
         const partial = data.groups.some(group => group.error);
         results.ariaBusy = "false";
-        render(groups, query, partial ? "Some sources unavailable" : data.truncated ? "More results available · Refine your search" : "", true);
+        render(prefix ? groups : buildUnprefixed(recent), query, partial ? "Some sources unavailable" : data.truncated ? "More results available · Refine your search" : "", true);
       } catch {
         if (signal.aborted) return;
         if (prefix === "@") groups.push(["Files", [{ id: "action:quick", label: "Find a file with Quick Open",
           symbol: "file", run: () => $("quick-open").click() }]]);
         results.ariaBusy = "false";
-        render(groups, query, "Project search unavailable · Showing local matches", true);
+        render(prefix ? groups : buildUnprefixed(recent), query, "Project search unavailable · Showing local matches", true);
       }
     }, 120);
   }
@@ -470,7 +543,7 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
   input.onkeydown = event => {
     if (event.isComposing || event.keyCode === 229) return;
     const next = ({ ArrowDown: selected + 1, ArrowUp: selected - 1 } as Record<string, number | undefined>)[event.key];
-    if (next !== undefined) { event.preventDefault(); select(next); }
+    if (next !== undefined) { event.preventDefault(); moved = true; select(next); }
     if (event.key === "Enter") {
       event.preventDefault();
       if (!event.repeat) choose(options[selected]?.item, event.ctrlKey || event.metaKey);
@@ -490,10 +563,22 @@ export function mountCommandPalette(deps: CommandPaletteDeps): (prefix?: string)
       if (input.value) setQuery("");
       else dialog.close();
     }
-    if (matchesKey(event, "quickOpen") || matchesKey(event, "search")) {
+    if (matchesKey(event, "quickOpen")) {
       event.preventDefault();
       event.stopPropagation();
-      setQuery(matchesKey(event, "quickOpen") ? "@" : "");
+      const quickOpenAction = layoutActions.find(item => item.id === "quick-open");
+      if (quickOpenAction?.available()) {
+        dialog.close();
+        quickOpenAction.run();
+      } else {
+        setQuery("@");
+      }
+      return;
+    }
+    if (matchesKey(event, "search")) {
+      event.preventDefault();
+      event.stopPropagation();
+      setQuery("");
     }
   };
   dialog.oncancel = event => {

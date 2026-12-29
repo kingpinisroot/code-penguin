@@ -44,7 +44,11 @@ function createRunMcp(run: ActiveRun) {
   const delegateMcp = delegateMcpLoader<McpManager>(run.signal);
   const ensureDelegateMcp = (security: NativeChildSecurity) => delegateMcp.ensure(async () => {
     const prepared = await runtimeMcp(defaultRuntime, capabilitiesOf(defaultRuntime), runWorkspace, config.mcpServers,
-      (name) => send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`));
+      (name, reason) => {
+        const text = `MCP unavailable: ${name}. ${reason ?? "Its saved credential could not be unlocked."}`;
+        send("log", text);
+        send("warning", text);
+      });
     run.addSecrets(prepared.secrets);
     const defs: Record<string, McpServerDef> = Object.fromEntries(Object.entries(prepared.local ?? {})
       .map(([name, entry]) => [name, { ...entry, name }]));
@@ -118,9 +122,11 @@ function createRunMcp(run: ActiveRun) {
       // Penguin can authenticate harness-configured servers too. Vendor sharing
       // remains limited to explicit desktop assignments.
       const servers = runtime.mcp === "local" ? config.mcpServers : runPrefs.mcp;
-      const mcp = await runtimeMcp(runtime, capabilityIds, runWorkspace, servers, (name) => {
+      const mcp = await runtimeMcp(runtime, capabilityIds, runWorkspace, servers, (name, reason) => {
         if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
-        send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
+        const text = `MCP unavailable: ${name}. ${reason ?? "Its saved credential could not be unlocked."}`;
+        send("log", text);
+        send("warning", text);
       });
       run.addSecrets(mcp.secrets);
       const proxied = await proxyStdioMcp(runtime, mcp.proxiedStdio, mcp.secrets, run.signal, (text) => send("log", text));
@@ -139,19 +145,16 @@ type RunMcp = ReturnType<typeof createRunMcp>;
 
 // ---- Shell ----------------------------------------------------------------------
 
-/**
- * Claude Code and OpenCode have no working OS sandbox of their own here, and Antigravity asks for
- * every command: in a chat and in its delegates their shell is replaced by Penguin's, which runs
- * in the same sandbox as a Penguin run. Without a fully enforced sandbox they keep their own
- * shell, which asks for every command.
- */
+/** Chats and delegates can replace the vendor shell only with a fully enforced Penguin sandbox. */
 function createRunShell({ ctx, plan }: ActiveRun, chatSecrets: ChatSecrets | undefined) {
   const { penguinHome } = ctx;
   const { runWorkspace, config } = plan;
   const { policy, permissionPreset, approval } = plan.turn;
   return {
-    async penguinShellFor(runtimeId: string, approveShell: ExternalShell["approve"]): Promise<ExternalShell | undefined> {
+    async penguinShellFor(runtimeId: string, approveShell: ExternalShell["approve"], trusted?: boolean): Promise<ExternalShell | undefined> {
       if (!PENGUIN_SHELL_RUNTIMES.has(runtimeId) || policy === "full-access") return undefined;
+      // Muse skips ACP-supplied MCP servers in folders it doesn't trust.
+      if (runtimeId === "muse" && trusted !== true) return undefined;
       const shellSandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, policy === "read-only", "workspace-write");
       // A workspace a Penguin run could not use (such as the home folder) keeps the runtime's own shell too.
       if (shellSandbox.enforcement().status !== "full" ||
@@ -212,8 +215,8 @@ function createDelegation(run: ActiveRun, { nativeSecurity, proxyStdioMcp }: Run
         cleanup: proxied.cleanup };
     },
     // A delegate's shell is served on its own token, without delegation (OrchestratorEndpoint).
-    penguinShell: async (item, signal, approveDelegate) => {
-      const shell = await penguinShellFor(item.id, approveDelegate);
+    penguinShell: async (item, signal, approveDelegate, trusted) => {
+      const shell = await penguinShellFor(item.id, approveDelegate, trusted);
       if (!shell) return undefined;
       const registration = orchestrators.register({ tools: externalShellTools(shell, shellPermissions(), signal),
         addSecrets: (secrets) => run.orchestrator?.addSecrets(secrets), scrub: (value) => run.orchestrator?.scrub(value) ?? value }, signal);
@@ -272,6 +275,9 @@ export function createRunTools(run: ActiveRun) {
     /** Sets up delegation and the desktop tools: `hostTools` for Penguin, `orchestratorMcp` for vendors that reach tools over MCP. */
     async open(approvals: RunApprovals, { chatSecrets, forms }: RunSecrets, canEdit: RuntimeTurn["canEdit"]): Promise<{
       hostTools?: HostToolProvider; orchestratorMcp?: RuntimeOrchestratorMcp }> {
+      const museChat = isChatRun && runtime.id === "muse";
+      const trusted = museChat && await ctx.assertReviewed(plan.runWorkspace);
+      if (museChat && trusted !== true) return {};
       const shell = createRunShell(run, chatSecrets);
       if (isChatRun) {
         run.orchestrator = createDelegation(run, mcp, shell, approvals, canEdit);
@@ -285,12 +291,12 @@ export function createRunTools(run: ActiveRun) {
         ? desktopTools({ ...toolBinding, orchestrator, ask: createAskUser(approvals), ...(git ? { git } : {}) }) : undefined;
       if (orchestrator && runtime.id !== defaultRuntime.id) {
         orchestrator.attachTools?.(externalDesktopTools(toolBinding, shell.shellPermissions(), run.signal,
-          await shell.penguinShellFor(runtime.id, approvals.approve)));
+          await shell.penguinShellFor(runtime.id, approvals.approve, trusted)));
       }
       // Vendor runtimes that reach tools over MCP get a loopback server with a
       // bearer token for this run only; Codex receives dynamic tools instead.
       let orchestratorMcp: RuntimeOrchestratorMcp | undefined;
-      if (orchestrator && (runtime.id === "antigravity" || runtime.id === "opencode" || runtime.id === "claude")) {
+      if (orchestrator && (runtime.mcp === "shared-https" || runtime.id === "claude")) {
         const registration = orchestrators.register(orchestrator, run.signal);
         revokeOrchestrator = registration.revoke;
         run.knownSecrets.push(registration.token, `Bearer ${registration.token}`);

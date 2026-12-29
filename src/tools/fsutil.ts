@@ -1,7 +1,9 @@
 import path from "node:path";
 import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
+import { realPath } from "../sandbox/path-bytes.js";
 import { descriptorPath } from "../util/fsx.js";
 import { isInside, relativeInside } from "../util/pathContainment.js";
 
@@ -38,10 +40,27 @@ export class PathSafetyError extends Error {
   }
 }
 
-function realpathOrSelf(target: string): Promise<string> {
-  return fs
-    .realpath(target)
-    .catch(() => target);
+/** Node would open the name with U+FFFD instead, which can be another file. */
+export function assertTextPath(target: string, input: string): void {
+  if (!target.isWellFormed()) {
+    throw new PathSafetyError(`File tools cannot use a path that is not valid UTF-8: ${JSON.stringify(input)}`);
+  }
+}
+
+async function realpathOrSelf(target: string): Promise<string> {
+  const real = await realPath(target).catch(() => target);
+  assertTextPath(real, target);
+  return real;
+}
+
+export interface TextEntry { name: string; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }
+
+/** The entries of a folder without those whose name is not valid UTF-8: a tool could neither show nor open them. */
+export async function readTextEntries(directory: string): Promise<TextEntry[]> {
+  assertTextPath(directory, directory);
+  const entries = await fs.readdir(directory, { withFileTypes: true, encoding: "buffer" });
+  return entries.filter(({ name }) => isUtf8(name)).map((entry) => ({ name: entry.name.toString(),
+    isFile: () => entry.isFile(), isDirectory: () => entry.isDirectory(), isSymbolicLink: () => entry.isSymbolicLink() }));
 }
 
 /** Reject symlinks in existing components, including the final one. */
@@ -87,6 +106,7 @@ export async function resolveToolPath(
   if (typeof inputPath !== "string" || inputPath.trim().length === 0) {
     throw new PathSafetyError("Path must be a non-empty string");
   }
+  assertTextPath(inputPath, inputPath);
   const wsReal = await realpathOrSelf(workspace);
   const resolved = path.resolve(wsReal, inputPath);
   if (!isInside(wsReal, resolved)) {
@@ -109,6 +129,7 @@ export async function resolveReadableToolPath(
   if (typeof inputPath !== "string" || inputPath.trim().length === 0) {
     throw new PathSafetyError("Path must be a non-empty string");
   }
+  assertTextPath(inputPath, inputPath);
   const wsReal = await realpathOrSelf(workspace);
   const requested = path.resolve(wsReal, inputPath);
   assertPathAllowed(requested, isPathDenied);
@@ -148,7 +169,7 @@ export async function ensureParentDir(filePath: string): Promise<string> {
     if (parent === existing) break;
     existing = parent;
   }
-  if (await fs.realpath(existing) !== existing) {
+  if (await realPath(existing) !== existing) {
     throw new PathSafetyError(`Symlink component rejected: ${existing}`);
   }
   for (const directory of missing.reverse()) {
@@ -205,7 +226,7 @@ export async function readCapped(
     if (!stat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
     if (options.isPathDenied || options.noFollow) {
       const real = await descriptorPath(handle.fd);
-      if (options.noFollow && (real ?? await fs.realpath(filePath)) !== path.resolve(filePath)) throw new PathSafetyError("File moved since validation");
+      if (options.noFollow && (real ?? await realPath(filePath)) !== path.resolve(filePath)) throw new PathSafetyError("File moved since validation");
       if (stat.nlink !== 1) throw new PathSafetyError("Access denied to multiply linked file");
       if (real) assertPathAllowed(real, options.isPathDenied);
     }
@@ -243,7 +264,7 @@ export async function withParent<T>(file: string, operation: (target: string) =>
   const parent = path.dirname(file);
   const moved = () => new PathSafetyError(`Write target moved outside its validated directory: ${file}`);
   if (process.platform !== "linux") {
-    if (await fs.realpath(parent) !== parent) throw moved();
+    if (await realPath(parent) !== parent) throw moved();
     return operation(file);
   }
   const dir = await fs.open(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)

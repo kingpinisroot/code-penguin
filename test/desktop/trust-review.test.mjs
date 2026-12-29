@@ -48,7 +48,7 @@ test("settings an agent's command changed start nothing until the user approves 
   }
   const switched = await request(`/api/sessions/${shell.sessionId}/runtime`, "POST", { runtime: "claude", permissionPreset: "workspace-write" });
   assert.equal(switched.body.code, "trust_review_required", "a handoff starts the CLI too");
-  for (const runtime of ["codex", "opencode", "antigravity"]) {
+  for (const runtime of ["codex", "opencode", "antigravity", "muse"]) {
     assert.equal((await start({ runtime })).body.code, "trust_review_required", runtime);
   }
   assert.equal((await request("/api/tool", "POST", { projectId, name: "readFile", args: { path: "a.txt" } })).body.code, "trust_review_required");
@@ -212,13 +212,17 @@ test("a worktree chat needs no review for the project's approved settings, and i
   await run(turn);
 });
 
-test("Antigravity model discovery stays closed before trust and during settings review", async (t) => {
+test("Antigravity and Muse model discovery stay closed before trust and during settings review", async (t) => {
   const { root, project, projectId, request, call } = await setup(t, { trust: false });
-  await writeFile(join(root, "bin", "agy"), "#!/bin/sh\necho started > agy-started\n", { mode: 0o700 });
+  for (const command of ["agy", "muse"]) {
+    await writeFile(join(root, "bin", command), "#!/bin/sh\necho started > acp-started\n", { mode: 0o700 });
+  }
   const list = async () => {
-    const { status, body } = await request(`/api/runtimes/antigravity/models?projectId=${projectId}`);
-    assert.deepEqual([status, body.code], [409, "project_trust_required"]);
-    await assert.rejects(readFile(join(project, "agy-started")), { code: "ENOENT" });
+    for (const runtime of ["antigravity", "muse"]) {
+      const { status, body } = await request(`/api/runtimes/${runtime}/models?projectId=${projectId}`);
+      assert.deepEqual([status, body.code], [409, "project_trust_required"]);
+    }
+    await assert.rejects(readFile(join(project, "acp-started")), { code: "ENOENT" });
   };
   await list();
   await call("/api/trust", "PATCH", { path: project, trusted: true, confirm: true });

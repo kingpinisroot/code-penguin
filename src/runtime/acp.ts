@@ -1,5 +1,5 @@
 // Shared Agent Client Protocol (ACP v1) client for external runtimes that
-// speak ACP over standard input and output (Antigravity, OpenCode).
+// speak ACP over standard input and output (Antigravity, OpenCode, Muse Code).
 //
 // Penguin never advertises the `fs` or `terminal` client capabilities: the
 // agent keeps its own file and process access, and Penguin's boundary is the
@@ -21,7 +21,9 @@ export { acpActivities } from "./acp-events.js";
 /** Run one ACP turn: open or reopen the session, apply settings, prompt, and stream updates. */
 export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promise<RuntimeTerminal | void> {
   turn.signal.throwIfAborted();
-  const rpc = await connect(profile, turn.cwd, turn.policy, profile.args(turn.policy), acpPenguinShell(turn), turn.trusted);
+  const penguinShell = acpPenguinShell(turn);
+  const args = profile.args(turn.policy, { penguinShell, trusted: turn.trusted, selection: turn.selection });
+  const rpc = await connect(profile, turn.cwd, turn.policy, args, penguinShell, turn.trusted);
   let sessionId: string | undefined;
   let model: string | undefined;
   let prompting = false;
@@ -295,14 +297,59 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
     const mode = profile.mode?.(turn.policy);
     if (mode) {
       // Modes are advertised either as a config option or through the legacy `modes` field.
+      const modeOption = configOption(advertised, "mode");
       const modes = object(opened.modes);
-      if (configOption(advertised, "mode").choices.some(({ id }) => id === mode)) await select("mode", mode, false);
-      else if (array(modes.availableModes).map(object).some(({ id }) => id === mode) && modes.currentModeId !== mode) {
+      const hasConfigChoice = Boolean(modeOption.id && modeOption.choices.some(({ id }) => id === mode));
+      const hasLegacyChoice = array(modes.availableModes).map(object).some(({ id }) => id === mode);
+      const modeEvidence = (reply: RpcObject, fallbackConfig?: unknown) => {
+        const option = configOption(reply.configOptions ?? fallbackConfig, "mode");
+        return [reply.currentModeId, object(reply.modes).currentModeId, option.id ? option.current : undefined]
+          .filter((value) => value !== undefined);
+      };
+      if (profile.requireMode) {
+        const initial = modeEvidence(opened, advertised);
+        if (new Set(initial).size > 1) {
+          throw new Error(`${profile.label} reported conflicting permission modes.`);
+        }
+        if ((modeOption.id && !hasConfigChoice) || (array(modes.availableModes).length > 0 && !hasLegacyChoice) ||
+            (!hasConfigChoice && !hasLegacyChoice)) {
+          throw new Error(`${profile.label} did not advertise the requested permission mode.`);
+        }
+        const alreadyConfirmed = initial.length > 0 && initial.every((value) => value === mode);
+        if (!alreadyConfirmed) {
+          if (hasConfigChoice) {
+            const updated = await rpc.request("session/set_config_option", { sessionId, configId: modeOption.id, value: mode });
+            configuration(updated.configOptions);
+            const confirmed = modeEvidence(updated, advertised);
+            if (!confirmed.length || configOption(advertised, "mode").current !== mode || confirmed.some((value) => value !== mode)) {
+              throw new Error(`${profile.label} did not confirm the requested permission mode.`);
+            }
+          } else {
+            const updated = await rpc.request("session/set_mode", { sessionId, modeId: mode });
+            const confirmed = modeEvidence(updated);
+            if (!confirmed.length || confirmed.some((value) => value !== mode)) {
+              throw new Error(`${profile.label} did not confirm the requested permission mode.`);
+            }
+            if (updated.configOptions) configuration(updated.configOptions);
+          }
+        }
+      } else if (hasConfigChoice) {
+        await select("mode", mode, false);
+      } else if (hasLegacyChoice && modes.currentModeId !== mode) {
         await rpc.request("session/set_mode", { sessionId, modeId: mode });
       }
     }
     await select("model", turn.selection?.model);
-    await select("thought_level", turn.selection?.effort === "default" ? undefined : turn.selection?.effort);
+    const requestedEffort = turn.selection?.effort === "default" ? undefined : turn.selection?.effort;
+    if (requestedEffort !== undefined) {
+      if (profile.effortViaArgs && !configOption(advertised, "thought_level").id) {
+        if (profile.validateEffort?.(model, requestedEffort) !== true) {
+          throw new Error(`${profile.label} did not advertise that reasoning level in this session.`);
+        }
+      } else {
+        await select("thought_level", requestedEffort, true);
+      }
+    }
     await turn.onThread(sessionId);
     turn.signal.throwIfAborted();
     const prompt: Array<Record<string, string>> = [{ type: "text", text: turn.prompt }];

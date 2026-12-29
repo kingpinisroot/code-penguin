@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { startDesktop } from "../../dist/desktop/server.mjs";
+import { createRunTools } from "../../src/desktop/runs-api-tools.ts";
 import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const peer = fileURLToPath(new URL("../runtime/claude-peer.mjs", import.meta.url));
@@ -18,6 +19,7 @@ async function setup(t) {
   const [workspace, bin, state] = ["project", "bin", "state"].map((name) => join(root, name));
   await Promise.all([workspace, bin, state].map((folder) => mkdir(folder)));
   await writeFile(join(bin, "claude"), nodeLauncher(peer), { mode: 0o700 });
+  await writeFile(join(bin, "muse"), nodeLauncher(fileURLToPath(new URL("../runtime/muse-peer.mjs", import.meta.url))), { mode: 0o700 });
   const saved = Object.fromEntries(["PATH", "PENGUIN_HOME", "PENGUIN_TRUST_PROJECT", "XDG_DATA_HOME"].map((name) => [name, process.env[name]]));
   Object.assign(process.env, { PATH: `${bin}:${saved.PATH}`, PENGUIN_HOME: state, XDG_DATA_HOME: join(root, "data") });
   delete process.env.PENGUIN_TRUST_PROJECT;
@@ -99,6 +101,38 @@ test("model list, turns, runtime switch and AI review use the project's current 
   process.env.PENGUIN_TRUST_PROJECT = "1";
   await send({ session });
   assert.deepEqual(await starts(), [true], "the environment override counts here too");
+});
+
+test("untrusted Muse chats skip orchestrator setup and loopback registration", async () => {
+  const run = {
+    ctx: { assertReviewed: async () => false, orchestrators: { register: () => assert.fail("unexpected registration") } },
+    plan: { isChatRun: true, runtime: { id: "muse", mcp: "shared-https" }, turn: { policy: "workspace-write" } },
+    signal: new AbortController().signal,
+  };
+  const tools = createRunTools(run);
+  assert.deepEqual(await tools.open({}, { forms: () => [] }), {});
+  assert.equal(run.orchestrator, undefined);
+  await tools.close();
+});
+
+test("untrusted Muse turns keep their workspace shell and never promise Penguin's replacement", async (t) => {
+  const { workspace, send, trust } = await setup(t);
+  const turn = { runtime: "muse", permissionPreset: "workspace-write" };
+  const session = await send(turn);
+  await trust(true);
+  await send({ ...turn, session });
+  await trust(false);
+  await send({ ...turn, session });
+  const log = (await readFile(join(workspace, ".muse-peer.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const starts = log.filter(({ args }) => args && !args.includes("--no-session-log")).map(({ args }) => args);
+  assert.deepEqual(starts.map((args) => args.includes("--trust-workspace")), [false, true, false]);
+  const prompts = log.filter(({ method }) => method === "session/prompt").map(({ params }) => JSON.stringify(params.prompt));
+  for (const i of [0, 2]) {
+    assert.deepEqual(starts[i], ["acp"]);
+    assert.doesNotMatch(prompts[i], /your built-in shell is turned off|Delegation is available/);
+  }
+  assert.match(prompts[1], /Delegation is available/);
+  assert.equal(starts[1].includes("--disable-shell"), prompts[1].includes("your built-in shell is turned off"));
 });
 
 test("a chat in its own worktree follows the trust of its project", { timeout: 60_000 }, async (t) => {

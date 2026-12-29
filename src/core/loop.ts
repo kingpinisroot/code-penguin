@@ -7,6 +7,7 @@
 //   loop-types.ts     contracts: options, result, reported metadata (types only)
 //   loop-context.ts   what a run works with: policy, instructions, rules, tools and the system prompt
 //   loop-requests.ts  the provider side of a turn: compaction, the request, its recovery, usage and cost
+//   parallel-calls.ts which calls of one response may run side by side
 //   loop-tools.ts     the tool side of a turn: calls, their results and the guard against repeated failures
 //   loop-run.ts       the turn loop: limits, truncation, guidance, background results, pause, stop and the result
 import { runMeasuredLoop } from "./loop-run.js";

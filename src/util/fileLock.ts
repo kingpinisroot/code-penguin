@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-interface ProcessOwner {
+export interface ProcessOwner {
   pid: number;
   bootId?: string;
   startTime?: string;
@@ -19,15 +20,16 @@ export class FileLockError extends Error {
   readonly code = "LOCKED";
 }
 
-export async function processIdentity(pid: number): Promise<{ bootId: string; startTime: string } | undefined> {
+export async function processIdentity(pid: number): Promise<{ bootId: string; startTime: string; zombie?: true } | undefined> {
   try {
     const [bootId, stat] = await Promise.all([
       fs.readFile("/proc/sys/kernel/random/boot_id", "utf8"),
       fs.readFile(`/proc/${pid}/stat`, "utf8"),
     ]);
     const close = stat.lastIndexOf(")");
-    const startTime = stat.slice(close + 2).trim().split(/\s+/)[19];
-    return startTime ? { bootId: bootId.trim(), startTime } : undefined;
+    const fields = stat.slice(close + 2).trim().split(/\s+/);
+    const startTime = fields[19];
+    return startTime ? { bootId: bootId.trim(), startTime, ...(fields[0] === "Z" ? { zombie: true } : {}) } : undefined;
   } catch {
     return undefined;
   }
@@ -36,6 +38,8 @@ export async function processIdentity(pid: number): Promise<{ bootId: string; st
 export async function ownerIsAlive(owner: ProcessOwner): Promise<boolean> {
   if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
   const identity = await processIdentity(owner.pid);
+  // A zombie still has its original start time and passes kill(pid, 0) until its parent reaps it.
+  if (identity?.zombie) return false;
   if (identity && owner.bootId && owner.startTime) {
     return identity.bootId === owner.bootId && identity.startTime === owner.startTime;
   }
@@ -259,4 +263,26 @@ export async function withFileLock<T>(lockPath: string, action: () => Promise<T>
   const owner = await acquire(lockPath, timeoutMs);
   try { return await action(); }
   finally { await release(lockPath, owner); }
+}
+
+/** Runs `action` at once if the lock is free, and says whether it was. `owner` is this process with its `processIdentity`. */
+export function tryFileLockSync(lockPath: string, owner: ProcessOwner, action: () => void): boolean {
+  const { dir, base } = path.parse(lockPath);
+  const isBlocked = () => fsSync.readdirSync(dir).some((entry) => entry.startsWith(`${base}.reap-`) || entry.startsWith(`${base}.stale-`));
+  const pending = fsSync.mkdtempSync(`${lockPath}.pending-`);
+  try {
+    fsSync.writeFileSync(path.join(pending, "owner.json"), JSON.stringify({ ...owner, token: randomUUID() }), { mode: 0o600 });
+    if (isBlocked()) return false;
+    try { fsSync.renameSync(pending, lockPath); }
+    catch { return false; }
+  } finally {
+    fsSync.rmSync(pending, { recursive: true, force: true });
+  }
+  try {
+    if (isBlocked()) return false;
+    action();
+    return true;
+  } finally {
+    fsSync.rmSync(lockPath, { recursive: true, force: true });
+  }
 }

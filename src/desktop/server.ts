@@ -27,6 +27,7 @@ export { migrateSkillActivation, readSkillActivation } from "../skills/activatio
 export { discoverCodexSkills } from "../skills/codex.js";
 export { ARTIFACT_LIMITS, ArtifactStore } from "./artifacts.js";
 export { browserProxy } from "./browser-network.js";
+export { acceptsLayout, parseLayoutToken, reprojectBounds } from "./browser-layout.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
 export { performFileAction } from "./file-actions.js";
 export { updateGlobalHooks } from "./hooks-api.js";
@@ -39,7 +40,7 @@ export { cleanProviderSelections, migrateProviderPreferences, updateModelPrefere
 export { RequestError } from "./request.js";
 export type { DesktopBrowser, DesktopBrowserHost, DesktopNotification, DesktopOptions, DesktopPreferences } from "./server-types.js";
 export { buildSkillCatalog, desktopSkills, migrateSkillPreferences } from "./skill-catalog.js";
-export { normalizePalette } from "./theme.js";
+export { DEFAULT_ACCENT, normalizePalette } from "./theme.js";
 
 /** Static files by request path. A logo is registered here and in build.js; the catalog tests look for its line in this file. */
 const assets = new Map([

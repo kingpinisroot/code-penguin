@@ -878,7 +878,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.focus();
   })()`);
-  await evaluate('if (!q("#sidebar").classList.contains("open")) q("#menu").click()');
+  await evaluate('if (q(".shell").dataset.sidebar !== "expanded") q("#menu").click()');
   await search("Deploy");
   await until('q("#sessions").textContent.includes("Deploy notes") && !q("#sessions").textContent.includes("Pinned chat")');
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });

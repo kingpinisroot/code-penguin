@@ -320,7 +320,7 @@ test("grep runs ripgrep through the sandbox execution contract", async () => {
 });
 
 /** A sandboxed manager whose Bubblewrap process fails with this message. */
-function failingBwrap(message) {
+function failingBwrap(message, code = 1) {
   const sandbox = new SandboxManager("workspace-write", [], tmpDir);
   sandbox.execute = async () => {
     const child = new EventEmitter();
@@ -330,7 +330,7 @@ function failingBwrap(message) {
     setImmediate(() => {
       child.stdout.end();
       child.stderr.end(message);
-      child.stderr.once("end", () => child.emit("close", 1));
+      child.stderr.once("end", () => child.emit("close", code));
     });
     return { child, enforcement: sandbox.enforcement(), completion: Promise.resolve({ status: "exited", code: 1, signal: null }) };
   };
@@ -341,14 +341,14 @@ const FALLBACK_RESULT = { matches: [{ path: "note.txt", line: 2, content: "needl
 
 test("grep falls back when the sandbox has no ripgrep", async () => {
   fs.writeFileSync(p("note.txt"), "hay\nneedle\n");
-  const sandbox = failingBwrap("bwrap: execvp rg: No such file or directory\n");
+  const sandbox = failingBwrap("/dev/.sandbox-start: 2: exec: rg: not found\n", 127);
   assert.deepEqual(await grep({ pattern: "needle" }, { workspace: tmpDir, sandbox }), FALLBACK_RESULT);
 });
 
 test("the grep fallback searches a single file", async () => {
   fs.writeFileSync(p("note.txt"), "hay\nneedle\n");
   fs.writeFileSync(p("other.txt"), "needle\n");
-  const sandbox = failingBwrap("bwrap: execvp rg: No such file or directory\n");
+  const sandbox = failingBwrap("/dev/.sandbox-start: 2: exec: rg: not found\n", 127);
   assert.deepEqual(await grep({ pattern: "needle", path: "note.txt" }, { workspace: tmpDir, sandbox }), FALLBACK_RESULT);
 });
 

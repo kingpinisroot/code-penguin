@@ -5,6 +5,7 @@ import type { RuntimeLink, RuntimeMount, SandboxPolicy } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { mountsPluginRoot } from "./linux.js";
 import { nativeFs as fs } from "./native-fs.js";
+import { fsPath, listNames, pathText, realPath } from "./path-bytes.js";
 import { isInside as inside } from "../util/pathContainment.js";
 
 const MAX_PACKAGE_DEPENDENCIES = 256;
@@ -28,12 +29,12 @@ function denied(policy: SandboxPolicy, value: string): void {
 async function findExecutable(command: string, env: NodeJS.ProcessEnv, cwd: string): Promise<string> {
   if (command.includes(path.sep)) {
     const candidate = path.resolve(cwd, command);
-    try { await fs.access(candidate, constants.X_OK); return candidate; }
+    try { await fs.access(fsPath(candidate), constants.X_OK); return candidate; }
     catch { throw new SandboxFailure("runtime-unavailable", `Configured executable is unavailable: ${candidate}`); }
   }
   for (const directory of (env.PATH ?? process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
     const candidate = path.resolve(directory, command);
-    try { await fs.access(candidate, constants.X_OK); return candidate; } catch { /* Continue through PATH. */ }
+    try { await fs.access(fsPath(candidate), constants.X_OK); return candidate; } catch { /* Continue through PATH. */ }
   }
   throw new SandboxFailure("runtime-unavailable", `Configured executable was not found on PATH: ${command}`);
 }
@@ -72,17 +73,19 @@ function envInterpreter(words: string[]): string | undefined {
 }
 
 async function shebang(file: string): Promise<string[] | undefined> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await fs.open(fsPath(file), constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const buffer = Buffer.alloc(4096);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    const firstLine = buffer.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0]!.replace(/\r$/, "");
-    return firstLine.startsWith("#!") ? splitWords(firstLine.slice(2).trim()) : undefined;
+    const data = buffer.subarray(0, bytesRead);
+    if (data.toString("latin1", 0, 2) !== "#!") return undefined;
+    const newline = data.indexOf("\n");
+    return splitWords(pathText(data.subarray(2, newline < 0 ? undefined : newline)).trim());
   } finally { await handle.close(); }
 }
 
 async function elfInterpreter(file: string): Promise<string | undefined> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await fs.open(fsPath(file), constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const header = Buffer.alloc(64);
     const { bytesRead } = await handle.read(header, 0, header.length, 0);
@@ -106,7 +109,7 @@ async function elfInterpreter(file: string): Promise<string | undefined> {
       if (!size || size > 4096) throw new SandboxFailure("runtime-unavailable", `Invalid ELF interpreter in ${file}.`);
       const contents = Buffer.alloc(size);
       await handle.read(contents, 0, size, fileOffset);
-      return contents.toString("utf8").replace(/\0.*$/, "");
+      return pathText(contents).replace(/\0.*$/, "");
     }
     return undefined;
   } finally { await handle.close(); }
@@ -116,8 +119,8 @@ async function packageRoot(file: string): Promise<string | undefined> {
   let current = path.dirname(file);
   for (;;) {
     try {
-      const info = await fs.stat(path.join(current, "package.json"));
-      if (info.isFile()) return await fs.realpath(current);
+      const info = await fs.stat(fsPath(path.join(current, "package.json")));
+      if (info.isFile()) return await realPath(current);
     } catch { /* Keep walking until the filesystem root. */ }
     const parent = path.dirname(current);
     if (parent === current) return undefined;
@@ -137,16 +140,16 @@ async function inspectRuntimeTree(root: string, policy: SandboxPolicy): Promise<
       denied(policy, current);
       if (++visited > 100_000) throw new SandboxFailure("runtime-unavailable", `Runtime package is too large to inspect: ${root}`);
     }
-    const infos = await Promise.all(batch.map((current) => fs.lstat(current)));
+    const infos = await Promise.all(batch.map((current) => fs.lstat(fsPath(current))));
     const directories: string[] = [];
     for (const [index, current] of batch.entries()) {
       const info = infos[index]!;
       if (info.isSymbolicLink()) {
-        const target = await fs.realpath(current).catch(() => current);
+        const target = await realPath(current).catch(() => current);
         denied(policy, target);
       } else if (info.isDirectory()) directories.push(current);
     }
-    const listings = await Promise.all(directories.map((directory) => fs.readdir(directory)));
+    const listings = await Promise.all(directories.map((directory) => listNames(directory)));
     for (const [index, entries] of listings.entries()) {
       for (const entry of entries) pending.push(path.join(directories[index]!, entry));
     }
@@ -168,12 +171,12 @@ export async function resolveRuntimeVisibility(
   const visitedExecutables = new Set<string>();
   const visitedPackages = new Set<string>();
   let dependencyCount = 0;
-  const workspace = await fs.realpath(policy.workspaceRoot).catch(() => policy.workspaceRoot);
+  const workspace = await realPath(policy.workspaceRoot).catch(() => policy.workspaceRoot);
   const pluginRoots = (policy.pluginReadRoots ?? []).filter((root) => mountsPluginRoot(root, workspace));
   const pluginRootOf = (file: string) => pluginRoots.find((root) => inside(root, file));
 
   const addMount = async (source: string, destination: string, directory: boolean): Promise<void> => {
-    const resolved = await fs.realpath(source);
+    const resolved = await realPath(source);
     denied(policy, resolved);
     denied(policy, destination);
     if (visibleSystemPath(resolved) && visibleSystemPath(destination)) return;
@@ -183,7 +186,7 @@ export async function resolveRuntimeVisibility(
     // read-only root, or put masked files back.
     const pluginRoot = pluginRootOf(destination);
     if (pluginRoot && inside(pluginRoot, resolved)) return;
-    const info = await fs.stat(resolved, { bigint: true });
+    const info = await fs.stat(fsPath(resolved), { bigint: true });
     const mount: RuntimeMount = {
       source: resolved, destination, dev: info.dev.toString(), ino: info.ino.toString(), directory,
     };
@@ -199,7 +202,7 @@ export async function resolveRuntimeVisibility(
   };
 
   const addPackage = async (root: string): Promise<void> => {
-    const resolved = await fs.realpath(root);
+    const resolved = await realPath(root);
     if (visitedPackages.has(resolved)) return;
     if (++dependencyCount > MAX_PACKAGE_DEPENDENCIES) {
       // shortcut: cap transitive package mounts at 256, raise after stress-testing larger MCP dependency graphs.
@@ -209,7 +212,7 @@ export async function resolveRuntimeVisibility(
     await inspectRuntimeTree(resolved, policy);
     await addMount(resolved, resolved, true);
     let metadata: Record<string, unknown>;
-    try { metadata = JSON.parse(await fs.readFile(path.join(resolved, "package.json"), "utf8")) as Record<string, unknown>; }
+    try { metadata = JSON.parse(pathText(await fs.readFile(fsPath(path.join(resolved, "package.json"))))) as Record<string, unknown>; }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw new SandboxFailure("runtime-unavailable", `Cannot inspect runtime package ${resolved}: ${error instanceof Error ? error.message : String(error)}`);
@@ -230,14 +233,14 @@ export async function resolveRuntimeVisibility(
       }
       let candidate: string | undefined;
       for (const possible of candidatePaths) {
-        try { await fs.access(possible); candidate = possible; break; } catch { /* Try the next Node lookup path. */ }
+        try { await fs.access(fsPath(possible)); candidate = possible; break; } catch { /* Try the next Node lookup path. */ }
       }
       const optional = Object.hasOwn(metadata.optionalDependencies as object ?? {}, name) || optionalPeers[name]?.optional;
       if (!candidate) {
         if (optional) continue;
         throw new SandboxFailure("runtime-unavailable", `Runtime package ${path.basename(resolved)} requires missing dependency "${name}".`);
       }
-      const dependencyRoot = await fs.realpath(candidate).catch((error) => {
+      const dependencyRoot = await realPath(candidate).catch((error) => {
         throw new SandboxFailure("runtime-unavailable", `Cannot resolve runtime dependency "${name}": ${error instanceof Error ? error.message : String(error)}`);
       });
       denied(policy, candidate);
@@ -249,11 +252,11 @@ export async function resolveRuntimeVisibility(
   const addExecutable = async (input: string): Promise<string> => {
     const lexical = path.resolve(input);
     denied(policy, lexical);
-    const real = await fs.realpath(lexical).catch((error) => {
+    const real = await realPath(lexical).catch((error) => {
       throw new SandboxFailure("runtime-unavailable", `Cannot resolve sandbox executable ${lexical}: ${error instanceof Error ? error.message : String(error)}`);
     });
     denied(policy, real);
-    const info = await fs.stat(real);
+    const info = await fs.stat(fsPath(real));
     if (!info.isFile() || !(info.mode & 0o111)) throw new SandboxFailure("runtime-unavailable", `Sandbox executable is not an executable file: ${real}`);
 
     const script = await shebang(real);
@@ -290,7 +293,7 @@ export async function resolveRuntimeVisibility(
 
   for (const executable of configuredExecutables) {
     const pathName = executable.startsWith("~") ? path.join(homedir(), executable.slice(1).replace(/^[/\\]+/, "")) : path.resolve(executable);
-    const resolved = await fs.realpath(pathName).catch((error) => {
+    const resolved = await realPath(pathName).catch((error) => {
       throw new SandboxFailure("runtime-unavailable", `Configured sandbox runtime is unavailable (${pathName}): ${error instanceof Error ? error.message : String(error)}`);
     });
     if (inside(policy.workspaceRoot, resolved)) continue;
@@ -304,7 +307,7 @@ export async function resolveRuntimeVisibility(
       for (const directory of ["/usr/bin", "/bin", "/usr/local/bin"]) {
         const candidate = path.join(directory, command);
         try {
-          const info = await fs.stat(candidate);
+          const info = await fs.stat(fsPath(candidate));
           if (info.isFile() && (info.mode & 0o111)) { defaultPath = candidate; break; }
         } catch { /* Continue through the sandbox's standard command paths. */ }
       }
@@ -316,7 +319,7 @@ export async function resolveRuntimeVisibility(
       const script = args.find((argument) => /\.(?:[cm]?js)$/.test(argument) && !argument.startsWith("-"));
       if (script) {
         const scriptPath = path.resolve(cwd, script);
-        try { await fs.access(scriptPath); await addExecutable(scriptPath); } catch { /* Node may receive a module name or inline code. */ }
+        try { await fs.access(fsPath(scriptPath)); await addExecutable(scriptPath); } catch { /* Node may receive a module name or inline code. */ }
       }
     }
   }

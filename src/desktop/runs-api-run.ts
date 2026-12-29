@@ -8,13 +8,14 @@ import { backgroundMarker, GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate }
 import type { AgentRuntime, RuntimeTerminal, RuntimeTurn } from "../runtime/agent.js";
 import { defaultRuntime } from "../runtime/registry.js";
 import { createRuntimeSandbox, type SandboxManager } from "../sandbox/manager.js";
-import { appendSessionEvent, loadSession, redactSecretsInString, runtimeLink, type Session } from "../sessions/index.js";
+import { appendSessionEvent, loadSession, redactSecretsInString, renameSession, runtimeLink, type Session } from "../sessions/index.js";
 import { describeRunEnd, runEndFields, terminalRunEnd } from "../sessions/run-end.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { priceFor } from "../usage/cost.js";
 import { ArtifactCapture } from "./artifact-capture.js";
-import { buildHandoff } from "./handoff.js";
+import { prepareHandoff } from "./handoff.js";
+import { generateConversationTitle, resolveUtilityTarget } from "./utility-model.js";
 import { responseSink } from "./http-core.js";
 import { backgroundOutcomes, backgroundResultsMessage, backgroundSource } from "./orchestrator.js";
 import { markPastedImagesUsed } from "./pasted-images.js";
@@ -47,6 +48,8 @@ function agentSources(project: SourceReference[], attachments: SourceReference[]
 function trackPhase(slot: RunSlot, type: string, data: unknown): void {
   const item = data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
   const name = typeof item.name === "string" ? item.name.slice(0, 120) : null;
+  // Read-only `task` helpers can work side by side: when one is done, the run still waits for the others.
+  if ((type === "tool_end" || type === "tool_error") && item.tool === "task" && slot.subagents.list().length) return;
   const next: [RunPhase, string | null] | undefined =
     type === "message_start" || type === "message_delta" || type === "delta" ? ["responding", null]
       : type === "message_reasoning" ? ["thinking", null]
@@ -85,6 +88,8 @@ function registerRun(plan: RunPlan, ctx: RunRouteContext): ActiveRun {
     send: (type, data, stored) => {
       slot.subagents.track(type, data);
       trackPhase(slot, type, data);
+      // Before the event goes out, so a request of this turn already names it.
+      if (type === "turn_start") slot.turnId = (data as { turnId: string }).turnId;
       // Per-run token, context and cost figures for GET /api/runs (prices only from user configuration).
       if (type === "model_usage") {
         const providerProfileId = (data as { providerProfileId?: unknown } | undefined)?.providerProfileId;
@@ -216,7 +221,7 @@ function createGuidance({ id, plan, slot, send }: ActiveRun): GuidanceQueue | un
 function startedEvent({ id, ctx, plan, slot }: ActiveRun, browser: RunBrowser, guidance: GuidanceQueue | undefined) {
   const { projectId, message, regenerateAt, runtime, handoffFrom } = plan;
   const { permissionPreset, policy, providerTarget, selected, runReasoning, runtimeSelection } = plan.turn;
-  return { id, sessionId: slot.sessionId ?? null, projectId: projectId ?? null, kind: slot.kind,
+  return { id, sessionId: slot.sessionId ?? null, projectId: projectId ?? null, kind: slot.kind, startedAt: slot.startedAt,
     command: message.command, regenerateAt, runtime: runtime.id, permissionPreset, policy,
     handoff: handoffFrom ? { from: handoffFrom, to: runtime.id } : null,
     browser: { available: Boolean(browser.host), reason: browser.host ? null : browser.reason },
@@ -234,7 +239,7 @@ function startedEvent({ id, ctx, plan, slot }: ActiveRun, browser: RunBrowser, g
 
 /** The runtime, watched for file changes and for documents worth keeping. */
 function observeRuntime(run: ActiveRun, sandbox: SandboxManager, runSession: Session | undefined): AgentRuntime {
-  const { id, ctx, plan, slot, scrub } = run;
+  const { id, ctx, plan, slot, send, scrub } = run;
   const { isChatRun, runtime, regenerateAt, runWorkspace } = plan;
   // Snapshots of the files each turn changes, for GET /api/sessions/:id/checkpoints. Native chat runs only:
   // external runtimes write files themselves and report no change artifacts.
@@ -243,6 +248,7 @@ function observeRuntime(run: ActiveRun, sandbox: SandboxManager, runSession: Ses
   const checkpoints = isChatRun && runtime.id === defaultRuntime.id ? new TurnCheckpointRecorder({
     store: ctx.turnCheckpoints, workspace: runWorkspace, isDenied: (file) => sandbox.isToolPathDenied(file), sessionId: () => slot.sessionId,
     turn: continuedAt >= 0 ? { eventIndex: continuedAt, timestamp: runSession!.events[continuedAt].timestamp } : undefined,
+    onSaveError: () => send("warning", "Could not save a file restore point for this turn. Earlier restore points remain available."),
   }) : undefined;
   // Substantial documents and code of every chat run are kept as artifacts, whichever runtime wrote them.
   const capture = isChatRun ? new ArtifactCapture({
@@ -309,12 +315,13 @@ function finishRun({ id, ctx, plan, slot, send, scrub }: ActiveRun, guidance: Gu
   const paused = terminal.stopReason === "paused" && terminal.state !== "cancelled";
   const stopped = terminal.state === "cancelled";
   const end = terminal.end ?? terminalRunEnd({ ...terminal, ...(terminal.error ? { error: scrub(terminal.error) } : {}) });
-  if (terminal.error) send("error", end.failure ? describeRunEnd(end).text : scrub(terminal.error));
+  const errorText = end.failure ? describeRunEnd(end).text : (terminal.error ? scrub(terminal.error) : end.error ? scrub(end.error) : "");
+  if (end.state === "failed" && errorText) send("error", errorText);
   // `code`, `stopped` and `paused` say all there is about the other ends.
   const failure = end.state === "failed" ? { end } : {};
   send("finished", { code: terminal.code, stopped, ...(paused ? { paused: true, stopReason: "paused" } : {}), ...failure });
   runs.setOutcome(id, { code: terminal.code, stopped, ...(paused ? { paused: true } : {}), ...failure,
-    ...(terminal.error ? { error: scrub(terminal.error).slice(0, 500) } : {}) });
+    ...(errorText ? { error: errorText.slice(0, 500) } : {}) });
   // Ends this stream and every reattached one.
   slot.events.close();
   runs.releaseLog(id);
@@ -398,10 +405,45 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
       .flatMap(({ profileId }) => savedPrefs.providers?.find(({ id }) => id === profileId) ?? []) : [];
     const runOverrides = { ...desktopOverrides(runPrefs), hooks: config.hooks, cost: { prices: desktopPrices(runProfiles) } };
     const mcp = await tools.connectMcp();
+    const shouldAutoTitle = plan.isChatRun && !continueSession && regenerateAt === undefined &&
+      prompt.trim().length > 0 && !prompt.trim().startsWith("/") &&
+      (!runSession || (!runSession.events.some((event) => event.type === "user" && !event.reverted) &&
+        runSession.titleSource !== "user" && runSession.titleSource !== "auto"));
+    const utilityForTitle = shouldAutoTitle ? resolveUtilityTarget(savedPrefs, settings.preferences?.key, "autoTitle") : undefined;
+    let titleStarted = false;
+    const maybeGenerateTitle = (sessionId: string) => {
+      if (!utilityForTitle || titleStarted) return;
+      titleStarted = true;
+      const secretsSnapshot = [...run.knownSecrets];
+      void (async () => {
+        try {
+          const generated = await generateConversationTitle({
+            ...utilityForTitle, prompt, secrets: secretsSnapshot, signal: AbortSignal.timeout(12_000),
+          });
+          if (!generated) return;
+          const title = scrub(generated).trim().slice(0, 80);
+          if (title.length < 2) return;
+          const targetSession = await sessionById(sessionId);
+          const updated = await renameSession(targetSession, title, { source: "auto", onlyIfNotUser: true });
+          if (!updated) return;
+          ctx.broadcast(projectId, { type: "session_title_changed", sessionId, title, titleSource: "auto" });
+          if (runs.get(id) && !slot.events.closed) {
+            send("session_title", { sessionId, title, titleSource: "auto" });
+          }
+        } catch { /* Auto-titling is strictly best-effort and never breaks a run. */ }
+      })();
+    };
+    if (runSession) maybeGenerateTitle(runSession.id);
+    const handoffText = handoffFrom && runSession
+      ? await prepareHandoff({
+        events: runSession.events, title: runSession.title, secrets: mcp.secrets,
+        utility: resolveUtilityTarget(savedPrefs, settings.preferences?.key, "handoffSummary"), signal,
+      })
+      : undefined;
     const chatOptions: ChatOptions = {
       runtime: observeRuntime(run, sandbox, runSession), policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
       trusted: () => ctx.assertReviewed(runWorkspace),
-      handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
+      handoff: handoffText && runSession ? { text: handoffText,
         settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
       signal, prompt, attachments, messageAttachments, selection: runtimeSelection,
       skills: config.skills?.filter(({ id }) => capabilityIds.has(`skill:${id}`)), agentSettings: runSettings.agent,
@@ -410,6 +452,7 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
         release ??= await claimSession(sessionId, id);
         // A pooled browser slot learns its conversation once the run has one.
         browser?.host?.setSession?.(sessionId, browser.label);
+        maybeGenerateTitle(sessionId);
       },
       registerSteer: (handler) => {
         if (slot.steer === handler) return;
@@ -444,7 +487,7 @@ export async function handleRunRoute(request: IncomingMessage, response: ServerR
     terminal = { state: "failed", code: 1, error: scrub(error instanceof Error ? error.message : String(error)) };
   } finally {
     await tools.close();
-    for (const decide of [...slot.approvals.values()]) decide({ allow: false });
+    for (const decide of [...slot.approvals.values()]) decide({ allow: false }, { by: "run_ended" });
     browser?.host?.end();
     if (ctx.browserOwner === id) ctx.browserOwner = undefined;
     stream?.stopTimers();

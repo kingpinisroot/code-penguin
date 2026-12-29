@@ -5,8 +5,10 @@ import type { ToolApprovalRequest } from "../core/loop.js";
 import type { InteractionResponse } from "../runtime/agent.js";
 import { PAYLOAD_TRUNCATED_MARKER, redactPayloadDetailed, redactSecretsInString } from "../sessions/index.js";
 import { ASK_USER_LIMITS, type ChatSecrets } from "./agent-tools.js";
-import { approvalRisk, createRunApprovalCache } from "./approval-cache.js";
-import { approvalSummary, RUN_LIMITS, type ApprovalDecisionDetail, type ApprovalKind, type PendingApproval } from "./run-registry.js";
+import { APPROVAL_LABEL_CHARS, approvalRisk, createRunApprovalCache } from "./approval-cache.js";
+import {
+  approvalSummary, RUN_LIMITS, type ApprovalClosedEvent, type ApprovalDecisionDetail, type ApprovalForm, type ApprovalKind, type PendingApproval,
+} from "./run-registry.js";
 import type { ActiveRun } from "./runs-api-types.js";
 import { isSecretName, scrubSecretValue, SECRET_LIMITS, secretValueError } from "./secret-vault.js";
 
@@ -37,20 +39,37 @@ export interface RunApprovals {
   close(): void;
 }
 
+/** Who asked, from the caller's scope: `delegate:<id>` or `subagent:<id>`. The lead agent has none. */
+function requesterOf(scope: unknown): Pick<PendingApproval, "requester" | "subagentId"> {
+  const [, requester, subagentId] = /^(delegate|subagent):(.+)$/s.exec(typeof scope === "string" ? scope : "") ?? [];
+  return subagentId ? { requester: requester as "delegate" | "subagent", subagentId } : {};
+}
+
 export function createRunApprovals({ id, ctx, plan, slot, signal, knownSecrets, send, scrub }: ActiveRun): RunApprovals {
   const { notify } = ctx;
   const { requestedSession, projectId, runWorkspace } = plan;
-  // "Allow for this run" approvals: in memory, for this run only.
-  const approvalCache = createRunApprovalCache();
+  // "Allow for this run" approvals: in memory, for this run only. The slot carries them so the user can list and clear them.
+  const approvalCache = slot.approvalCache = createRunApprovalCache(undefined, { scrub });
   let accepting = true;
   let queue = Promise.resolve();
+  /** Nothing is asked or allowed any more: the run is stopped or over, or the helper that asks is being stopped. */
+  const refused = (subagentId: string | undefined) =>
+    !accepting || signal.aborted || Boolean(subagentId && slot.subagents.controls.isStopping(subagentId));
+  /** The parts of a request every copy shows. Tool and reason are bounded like args; every cut is marked so the UI can say so. */
+  const redactRequest = (request: ToolApprovalRequest) => {
+    const tool = boundedApprovalText(scrub(String(request.tool ?? "")), APPROVAL_TEXT_LIMITS.tool);
+    const reason = boundedApprovalText(scrub(String(request.reason ?? "")), APPROVAL_TEXT_LIMITS.reason);
+    const redacted = redactPayloadDetailed(request.args ?? {}, knownSecrets);
+    return { tool: tool.text, reason: reason.text, args: redacted.value as Record<string, unknown>,
+      truncated: tool.truncated || reason.truncated || redacted.truncated };
+  };
   const interact = (request: ToolApprovalRequest): Promise<InteractionResponse> => {
     // A batch is every request queued while earlier ones are open: the UI shows "n of m".
     if (slot.batch.total === slot.batch.done) slot.batch = { total: 0, done: 0 };
     slot.batch.total++;
     const { scope, ...publicRequest } = request;
-    const [, asker, subagentId] = /^(delegate|subagent):(.+)$/s.exec(typeof scope === "string" ? scope : "") ?? [];
-    const requester = asker as "delegate" | "subagent" | undefined;
+    const asker = requesterOf(scope);
+    const { subagentId } = asker;
     // A helper waits from the moment it asks, also behind another open request.
     const waiting = (change: 1 | -1) => {
       const status = subagentId && slot.subagents.approval(subagentId, change);
@@ -58,61 +77,64 @@ export function createRunApprovals({ id, ctx, plan, slot, signal, knownSecrets, 
     };
     waiting(1);
     const pending = queue.then(() => new Promise<InteractionResponse>((resolve) => {
-      if (!accepting || signal.aborted || (subagentId && slot.subagents.controls.isStopping(subagentId))) {
+      if (refused(subagentId)) {
         slot.batch.done++;
         return resolve({ allow: false });
       }
       const approvalId = randomUUID();
       const createdAt = Date.now();
       const expiresAt = createdAt + RUN_LIMITS.approvalTimeoutMs;
-      const deny = () => decide({ allow: false }, "aborted");
-      const timeout = setTimeout(() => decide({ allow: false }, "expired"), RUN_LIMITS.approvalTimeoutMs);
-      function decide(reply: InteractionResponse, reason?: "expired" | "aborted", detail?: ApprovalDecisionDetail) {
+      const deny = () => decide({ allow: false }, { by: "aborted" });
+      const timeout = setTimeout(() => decide({ allow: false }, { by: "expired" }), RUN_LIMITS.approvalTimeoutMs);
+      function decide(reply: InteractionResponse, { by, instruction }: ApprovalDecisionDetail) {
         clearTimeout(timeout);
         signal.removeEventListener("abort", deny);
         slot.approvals.delete(approvalId);
         slot.pending.delete(approvalId);
         slot.batch.done++;
-        send("approval_closed", { id: approvalId, allow: reply.allow, reason,
-          ...(detail?.instruction ? { instruction: detail.instruction } : {}) });
+        // Names the request again, so a client that never saw it can still say what was decided. Never the answers themselves.
+        const closed: ApprovalClosedEvent = { id: approvalId, allow: reply.allow, by,
+          remembered: reply.allow && reply.remember === true && record.canRemember, kind, ...(form ? { form } : {}),
+          tool: scrub(record.tool), summary: scrub(record.summary), ...placed, decidedAt: Date.now(),
+          ...(by === "expired" || by === "aborted" ? { reason: by } : {}), ...(instruction ? { instruction } : {}) };
+        send("approval_closed", closed);
         resolve(reply);
       }
-      slot.approvals.set(approvalId, (reply, detail) => decide(reply, undefined, detail));
+      slot.approvals.set(approvalId, decide);
       signal.addEventListener("abort", deny, { once: true });
       // The server keeps (and re-delivers) only a redacted copy: secrets, the
       // run's own credentials and every environment or header value are removed.
-      const requestKind = (publicRequest as { kind?: unknown }).kind;
+      const { kind: requestKind, form: requestForm } = publicRequest as { kind?: unknown; form?: unknown };
       const kind: ApprovalKind = requestKind === "input" || requestKind === "elicitation" || requestKind === "permission"
         ? requestKind : "tool";
-      // Tool and reason are bounded like args; every cut is marked so the UI can say so.
-      const tool = boundedApprovalText(scrub(String(publicRequest.tool ?? "")), APPROVAL_TEXT_LIMITS.tool);
-      const reason = boundedApprovalText(scrub(String(publicRequest.reason ?? "")), APPROVAL_TEXT_LIMITS.reason);
-      const redactedArgs = redactPayloadDetailed(publicRequest.args ?? {}, knownSecrets);
-      const args = redactedArgs.value as Record<string, unknown>;
+      const form: ApprovalForm | undefined = requestForm === "questions" || requestForm === "secrets" ? requestForm : undefined;
+      const { tool, reason, args, truncated: cut } = redactRequest(request);
       // Other request fields (questions, options, schemas) are redacted and bounded the same way.
       const { tool: _tool, reason: _reason, args: _args, ...extraFields } = publicRequest;
       const redactedExtra = redactPayloadDetailed(extraFields, knownSecrets);
       const extra = (redactedExtra.value && typeof redactedExtra.value === "object" && !Array.isArray(redactedExtra.value)
         ? redactedExtra.value : {}) as Record<string, unknown>;
-      const truncated = tool.truncated || reason.truncated || redactedArgs.truncated || redactedExtra.truncated;
-      const summary = approvalSummary({ tool: tool.text, reason: reason.text, args });
+      const truncated = cut || redactedExtra.truncated;
+      const summary = approvalSummary({ tool, reason, args });
       // Structured risk (level, action, command and cwd, paths, diff stat): strings from the redacted args only;
       // the raw args feed line counts, rule signals and `hidden-content` (signal codes only, never raw text).
       let risk: PendingApproval["risk"];
-      try { risk = approvalRisk({ kind, tool: tool.text, args, rawArgs: publicRequest.args, workspace: runWorkspace, truncated }); }
+      try { risk = approvalRisk({ kind, tool, args, rawArgs: publicRequest.args, workspace: runWorkspace, truncated }); }
       catch { risk = undefined; }
-      const meta = { sessionId: slot.sessionId ?? null, projectId: projectId ?? null, createdAt, expiresAt,
+      /** Where the request belongs in the conversation. */
+      const placed = { ...(typeof publicRequest.callId === "string" ? { callId: publicRequest.callId } : {}),
+        ...(slot.turnId ? { turnId: slot.turnId } : {}), ...asker };
+      const meta = { sessionId: slot.sessionId ?? null, projectId: projectId ?? null, title: slot.info.label ?? null, createdAt, expiresAt,
         batchIndex: slot.batch.done + 1, batchCount: slot.batch.total };
-      const stored = { ...extra, id: approvalId, runId: id, tool: tool.text, reason: reason.text, args, ...meta, kind, summary,
-        ...(risk ? { risk } : {}), ...(requester ? { requester, subagentId } : {}), redacted: true, ...(truncated ? { truncated: true } : {}) };
-      const eventSeq = send("approval", { id: approvalId, runId: id, ...publicRequest, ...meta, summary, ...(risk ? { risk } : {}),
-        ...(requester ? { requester, subagentId } : {}) }, stored);
-      const record: PendingApproval = { id: approvalId, runId: id, sessionId: meta.sessionId, projectId: meta.projectId, kind,
-        tool: tool.text, reason: reason.text, summary, args, ...(truncated ? { truncated: true } : {}), ...(risk ? { risk } : {}),
-        ...(typeof publicRequest.turn === "number" ? { turn: publicRequest.turn } : {}),
-        ...(typeof publicRequest.callId === "string" ? { callId: publicRequest.callId } : {}),
+      const stored = { ...extra, id: approvalId, runId: id, tool, reason, args, ...meta, kind, summary,
+        ...(risk ? { risk } : {}), ...placed, redacted: true, ...(truncated ? { truncated: true } : {}) };
+      const eventSeq = send("approval", { id: approvalId, runId: id, ...publicRequest, ...meta, kind, summary, ...(risk ? { risk } : {}),
+        ...placed }, stored);
+      const record: PendingApproval = { id: approvalId, runId: id, sessionId: meta.sessionId, projectId: meta.projectId, title: meta.title, kind,
+        ...(form ? { form } : {}), tool, reason, summary, args, ...(truncated ? { truncated: true } : {}), ...(risk ? { risk } : {}),
+        ...(typeof publicRequest.turn === "number" ? { turn: publicRequest.turn } : {}), ...placed,
         canRemember: Boolean(publicRequest.canRemember), createdAt, expiresAt, batchIndex: meta.batchIndex,
-        batchCount: meta.batchCount, eventSeq, ...(requester ? { requester, subagentId } : {}), redacted: true };
+        batchCount: meta.batchCount, eventSeq, redacted: true };
       slot.pending.set(approvalId, record);
       notify({ kind: "approval", runId: id, sessionId: meta.sessionId, projectId: meta.projectId,
         title: kind === "input" || kind === "elicitation" ? "Input needed" : "Approval needed",
@@ -123,11 +145,17 @@ export function createRunApprovals({ id, ctx, plan, slot, signal, knownSecrets, 
     return pending;
   };
   const approve = async (request: ToolApprovalRequest): Promise<boolean> => {
+    // Before the cache: a remembered approval must not keep a stopped run or helper working.
+    if (refused(requesterOf(request.scope).subagentId)) return false;
     // An always-ask tool is never answered from the cache and cannot be remembered.
     const key = request.always ? undefined : approvalCache.key(request);
-    if (key && approvalCache.has(key)) return true;
+    if (key && approvalCache.use(key)) return true;
     const reply = await interact({ ...request, canRemember: Boolean(key) });
-    if (reply.allow && reply.remember && key) approvalCache.remember(key);
+    if (reply.allow && reply.remember && key) {
+      const { tool, reason, args } = redactRequest(request);
+      // Longer than it is shown: the list scrubs it again, and a secret must not straddle the cut.
+      approvalCache.remember(key, { tool, label: approvalSummary({ tool, reason, args }, APPROVAL_LABEL_CHARS + 1024) });
+    }
     return reply.allow;
   };
   return { interact, approve, close: () => { accepting = false; } };

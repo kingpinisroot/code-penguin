@@ -1,24 +1,14 @@
 @layer tokens, base, components, utilities;
 
-/* Arctic Instrument. Keep first paint in sync with themeColors, which supplies
+/* Keep first paint in sync with themeColors, which supplies
    the resolved semantic colors independently on the app and its live preview. */
 @layer tokens.primitives {
   :root {
-    --ice-0: #080b0d;
-    --ice-1: #0b0f12;
-    --ice-2: #12171b;
-    --ice-3: #1a2126;
-    --ice-4: #1f272d;
-    --ice-5: #26323a;
-    --ice-6: #3a4953;
-    --ice-7: #687984;
-    --ice-8: #9aabb5;
-    --ice-9: #e9eff3;
-    --aurora: light-dark(#007568, #5fe3c6);
-    --glacier: light-dark(#0b6a8a, #7fd4f0);
-    --twilight: light-dark(#5c3fb8, #b9a4ff);
-    --ember: light-dark(#9a5200, #ffc072);
-    --rose: light-dark(#b02a55, #ffa1b8);
+    --aurora: light-dark(#006454, #65e2c6);
+    --glacier: light-dark(#284bca, #98b6ff);
+    --twilight: light-dark(#6837b4, #c5adff);
+    --ember: light-dark(#8a4708, #ee8a4f);
+    --rose: light-dark(#a32559, #ffa1bd);
 
     --space-0_5: 2px;
     --space-1: 4px;
@@ -38,6 +28,7 @@
     --radius-md: 8px;
     --radius-lg: 10px;
     --radius-xl: 12px;
+    --radius-dock: 14px;
     --radius-2xl: 16px;
     --radius-full: 999px;
 
@@ -78,38 +69,57 @@
   [data-theme="dark"] { color-scheme: dark; }
   [data-theme="system"] { color-scheme: light dark; }
 
-  :root, [data-accent="green"] { --accent: var(--aurora); --accent-ink: light-dark(#fff, #04211b); }
-  [data-accent="blue"] { --accent: var(--glacier); --accent-ink: light-dark(#fff, #06222a); }
-  [data-accent="purple"] { --accent: var(--twilight); --accent-ink: light-dark(#fff, #1e1433); }
-  [data-accent="orange"] { --accent: var(--ember); --accent-ink: light-dark(#fff, #2e1a02); }
-  [data-accent="lime"] { --accent: light-dark(#49670a, #b9e878); --accent-ink: light-dark(#fff, #162508); }
-  [data-accent="coral"] { --accent: light-dark(#aa3b29, #ffab91); --accent-ink: light-dark(#fff, #33150e); }
-  [data-accent="rose"] { --accent: var(--rose); --accent-ink: light-dark(#fff, #331019); }
+  :root, [data-accent="blue"] {
+    --accent: var(--glacier);
+    --accent-ink: light-dark(#ffffff, #101622);
+    --accent-surface: light-dark(#e9efff, #253658);
+  }
+  [data-accent="green"] { --accent: var(--aurora); }
+  [data-accent="purple"] { --accent: var(--twilight); }
+  [data-accent="rose"] { --accent: var(--rose); }
+  [data-accent="coral"] { --accent: light-dark(#a33127, #ffab91); }
+  [data-accent="orange"] { --accent: var(--ember); }
+  [data-accent="lime"] { --accent: light-dark(#45610d, #b9e878); }
+  [data-accent="green"], [data-accent="purple"], [data-accent="rose"],
+  [data-accent="coral"], [data-accent="orange"], [data-accent="lime"] {
+    --accent-ink: light-dark(#ffffff, #101622);
+    --accent-surface: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  }
   [data-accent] { --ink: var(--accent-ink); }
 
   :root, #appearance-preview {
-    --canvas: light-dark(#f6f8f9, var(--ice-1));
-    --sidebar: light-dark(#edf1f3, var(--ice-0));
-    --surface: light-dark(#fff, var(--ice-2));
-    --raised: light-dark(#e9eef1, var(--ice-3));
-    --overlay: light-dark(#fff, var(--ice-4));
-    --scrim: rgb(8 9 11 / .72);
-    --border: light-dark(#d5dee3, var(--ice-5));
-    --border-strong: light-dark(#a9b8c0, var(--ice-6));
-    --border-control: light-dark(#74848e, var(--ice-7));
+    --sidebar: light-dark(#f3f5f9, #101622);
+    --canvas: light-dark(#ffffff, #171d29);
+    --surface: light-dark(#ffffff, #1c2332);
+    --raised: light-dark(#ebeef5, #232c3f);
+    --well: light-dark(#f4f6fa, #121825);
+    --overlay: light-dark(#ffffff, #252f44);
+    --project: light-dark(#e5ebf6, #1c2942);
+    --scrim: light-dark(rgb(16 22 34 / .42), rgb(8 12 22 / .72));
+    --border: light-dark(#dce1ea, #2d384f);
+    --border-strong: light-dark(#b4bfd1, #435270);
+    --border-control: light-dark(#68768d, #7384a0);
     --hairline: color-mix(in srgb, var(--border) 70%, transparent);
-    --text: light-dark(#0d1418, var(--ice-9));
-    --text-muted: light-dark(#4e606b, var(--ice-8));
-    --text-faint: light-dark(#6e808b, #6b7c86);
-    --accent-surface: color-mix(in srgb, var(--accent) 12%, var(--surface));
-    --accent-hover: color-mix(in srgb, var(--accent) 88%, var(--text));
-    --success: light-dark(#0e6e45, #86d9a7);
-    --warning: light-dark(#7a5200, #f0c97e);
-    --danger: light-dark(#ab2430, #ff9c96);
-    --info: light-dark(#1b5fa8, #7cc8ff);
-    --neutral: var(--text-muted);
+    --text: light-dark(#151f33, #edf2ff);
+    --text-muted: light-dark(#515f76, #a3b1c9);
+    --text-faint: light-dark(#67758d, #7f8fa9);
+    --accent-hover: color-mix(in srgb, var(--accent) 88%, light-dark(#000000, #ffffff));
 
-    --syntax-keyword: var(--twilight);
+    /* Approval and request colors stay independent of the selected accent. */
+    --patch: light-dark(#ffa641, #ffb258);
+    --patch-soft: light-dark(#fff2e1, #392b20);
+    --patch-ink: light-dark(#301b07, #301b07);
+    --patch-text: light-dark(#813c06, #ffcc91);
+
+    --success: light-dark(#086344, #72ddba);
+    --warning: light-dark(#795509, #f5d485);
+    --danger: light-dark(#a32743, #ffa0ac);
+    --info: light-dark(#1859a3, #8ac7ff);
+    --neutral: var(--text-muted);
+    --mark: light-dark(#cfe0ff, #355488);
+    --mark-ink: light-dark(#142e67, #f5f8ff);
+
+    --syntax-keyword: light-dark(#7138a2, #d5a5ff);
     --syntax-string: var(--success);
     --syntax-number: var(--warning);
     --syntax-function: var(--glacier);
@@ -117,8 +127,8 @@
     --syntax-identifier: var(--text);
     --diff-add-text: var(--success);
     --diff-del-text: var(--danger);
-    --diff-add-bg: color-mix(in srgb, var(--success) 14%, var(--surface));
-    --diff-del-bg: color-mix(in srgb, var(--danger) 14%, var(--surface));
+    --diff-add-bg: light-dark(#e4f6ef, #173932);
+    --diff-del-bg: light-dark(#fce8ed, #422635);
     --diff-add-word: color-mix(in srgb, var(--success) 22%, var(--surface));
     --diff-del-word: color-mix(in srgb, var(--danger) 22%, var(--surface));
     --diff-rail-add: 2px solid var(--success);
@@ -133,9 +143,8 @@
 
     --glint: inset 0 1px 0 rgb(255 255 255 / .05);
     --elev-1: var(--glint);
-    --elev-2: 0 16px 40px -8px light-dark(rgb(18 30 38 / .14), rgb(0 0 0 / .50)),
-      0 2px 6px light-dark(rgb(18 30 38 / .06), transparent), 0 0 0 1px var(--border);
-    --elev-3: 0 28px 80px -12px light-dark(rgb(18 30 38 / .20), rgb(0 0 0 / .60)),
+    --elev-2: 0 12px 32px light-dark(#151f3314, #080e1e55), 0 0 0 1px var(--border);
+    --elev-3: 0 28px 80px -12px light-dark(rgb(21 31 51 / .20), rgb(8 14 30 / .60)),
       0 0 0 1px var(--border);
 
     /* Compatibility bridge for the existing stylesheet. */
@@ -155,14 +164,14 @@
 
   :root {
     --type-display: var(--weight-bold) clamp(28px, 3.2vw, 38px)/1.08 var(--font-sans);
-    --type-title: var(--weight-semibold) 22px/28px var(--font-sans);
+    --type-title: var(--weight-semibold) 28px/35px var(--font-sans);
     --type-heading: var(--weight-semibold) 16px/22px var(--font-sans);
     --type-subheading: var(--weight-semibold) 14px/20px var(--font-sans);
     --type-body: var(--weight-regular) 13.5px/20px var(--font-sans);
-    --type-body-lg: var(--weight-regular) 15px/22px var(--font-sans);
-    --type-small: var(--weight-medium) 12px/16px var(--font-sans);
+    --type-body-lg: var(--weight-regular) 15px/24px var(--font-sans);
+    --type-small: var(--weight-medium) 12px/17px var(--font-sans);
     --type-micro: var(--weight-semibold) 10.5px/13px var(--font-mono);
-    --type-code: var(--weight-regular) 12px/18px var(--font-mono);
+    --type-code: var(--weight-regular) 12.5px/20px var(--font-mono);
     --type-data: var(--weight-medium) 12px/16px var(--font-mono);
     --tracking-display: -.035em;
     --tracking-title: -.02em;
@@ -170,7 +179,7 @@
     --tracking-subheading: -.01em;
     --tracking-micro: .08em;
     --tracking-data: .01em;
-    --prose-leading: 1.75;
+    --prose-leading: 1.6;
 
     --gutter: clamp(var(--space-4), 4vw, var(--space-12));
     --content: 780px;
@@ -180,7 +189,9 @@
     --prose: 15px;
     --composer-min: 40px;
     --card-padding: var(--space-4);
-    --rail: 44px;
+    --sidebar-w: 268px;
+    --rail: 56px;
+    --tool-rail: 64px;
     --icon-small: var(--space-4);
     --icon-medium: var(--space-5);
     --icon-large: var(--space-6);
@@ -211,13 +222,11 @@
 
 @layer tokens.components {
   :root {
-    /* The window backing and existing double ring retain their original colors
-       while the shell and new controls use canvas and the semantic focus pair. */
-    --window-bg: light-dark(#fafbfc, #121315);
+    --window-bg: var(--canvas);
     --control-focus-outer: #fff;
     --control-focus-inner: #101114;
     --composer-bg: var(--surface);
-    --composer-radius: var(--radius-xl);
+    --composer-radius: var(--radius-2xl);
     --composer-padding: var(--space-3);
     --thinking-duration: var(--reduced-duration, 1.2s);
     --thinking-delay: var(--reduced-duration, 150ms);
@@ -252,5 +261,12 @@
   :is(:hover, :focus-within, .scrolling) { scrollbar-color: var(--control-stroke) transparent; }
   @media (hover: none), (forced-colors: active) { * { scrollbar-color: auto; } }
   body, h1, h2, h3, p, dl, dd, pre { margin: 0; }
+  time, output, input[type="number"] { font-variant-numeric: tabular-nums; }
+  mark {
+    background: var(--mark);
+    color: var(--mark-ink);
+    border-radius: var(--radius-xs);
+    padding: 0 2px;
+  }
   [hidden] { display: none !important; }
 }

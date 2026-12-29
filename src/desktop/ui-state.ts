@@ -11,6 +11,9 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { withFileLock } from "../util/fileLock.js";
 import { RequestError } from "./request.js";
+import { parseLayout, type PersistedWorkbenchLayout } from "./workbench-layout.js";
+
+export type { PersistedWorkbenchLayout } from "./workbench-layout.js";
 
 export const UI_STATE_FILE_NAME = "desktop-ui-state.json";
 
@@ -35,6 +38,8 @@ export interface ViewState {
   workbenchTab: string | null;
   filePath: string | null;
   updatedAt: string | null;
+  /** The workbench slots and sizes. Absent until a client saved one. */
+  layout?: PersistedWorkbenchLayout;
 }
 
 export interface OnboardingState {
@@ -90,12 +95,23 @@ function token(value: unknown, parameter: string): string | null {
   return value;
 }
 
-/** Validate a view state from a client. Unknown fields are dropped; `updatedAt` is set by the server. */
+function layoutOf(value: unknown): PersistedWorkbenchLayout | undefined {
+  if (value === null || value === undefined) return undefined;
+  const layout = parseLayout(value);
+  if (!layout) throw invalid("layout");
+  return layout;
+}
+
+/**
+ * Validate a view state from a client. Unknown fields are dropped; `updatedAt` is set by the server.
+ * The result has a `layout` only when the input has one.
+ */
 export function validateViewState(input: Record<string, unknown>, now = new Date()): ViewState {
   const chatId = input.chatId;
   if (chatId !== null && chatId !== undefined && chatId !== "" && (typeof chatId !== "string" || !SESSION_ID.test(chatId))) {
     throw invalid("chatId");
   }
+  const layout = layoutOf(input.layout);
   return {
     view: token(input.view, "view"),
     chatId: typeof chatId === "string" && chatId ? chatId : null,
@@ -103,6 +119,7 @@ export function validateViewState(input: Record<string, unknown>, now = new Date
     workbenchTab: token(input.workbenchTab, "workbenchTab"),
     filePath: normalizeViewFilePath(input.filePath),
     updatedAt: now.toISOString(),
+    ...(layout ? { layout } : {}),
   };
 }
 
@@ -110,7 +127,8 @@ function storedViewState(value: unknown): ViewState | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const input = value as Record<string, unknown>;
   try {
-    const state = validateViewState(input);
+    // A damaged layout costs only the layout, not the remembered view.
+    const state = validateViewState({ ...input, layout: parseLayout(input.layout) });
     return { ...state, updatedAt: typeof input.updatedAt === "string" && ISO_TIME.test(input.updatedAt) ? input.updatedAt : null };
   } catch { return undefined; }
 }
@@ -246,10 +264,16 @@ export class UiStateStore {
     return (await this.read()).onboarding;
   }
 
+  /**
+   * Replace a project's view. A client that does not know `layout`, or saves only the route, omits
+   * it; the stored one then stays. An explicit `null` removes it.
+   */
   async saveViewState(projectId: string, input: Record<string, unknown>, now = new Date()): Promise<ViewState> {
     if (!PROJECT_ID.test(projectId)) throw invalid("projectId");
-    const state = validateViewState(input, now);
+    let state = validateViewState(input, now);
     await this.update((current) => {
+      const kept = input.layout === undefined ? current.viewStates[projectId]?.layout : undefined;
+      if (kept) state = { ...state, layout: kept };
       const viewStates = { ...current.viewStates, [projectId]: state };
       const ids = Object.keys(viewStates);
       if (ids.length > UI_STATE_LIMITS.projects) {

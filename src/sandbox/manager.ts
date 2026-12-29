@@ -3,14 +3,17 @@ import path from "path";
 import { homedir } from "node:os";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { SandboxConfig } from "../config/index.js";
 import { dedicatedWorkspace, LinuxBubblewrapProvider, LINUX_ISOLATION } from "./linux.js";
 import { nativeFsSync } from "./native-fs.js";
+import { fsPath, pathText, realPathSync } from "./path-bytes.js";
 
-const { lstatSync, readlinkSync, realpathSync } = nativeFsSync;
+const { lstatSync, readlinkSync } = nativeFsSync;
 import type { EnforcementReport, ProcessCompletion, SandboxExecution, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
+import { inPluginRoot, isDenied, type DenyRules } from "./deny-rules.js";
 import { assertNotGitExecution } from "./git-execution.js";
 import { resolveRuntimeVisibility } from "./runtime.js";
 import { isInside, relativeInside } from "../util/pathContainment.js";
@@ -18,11 +21,14 @@ import { isInside, relativeInside } from "../util/pathContainment.js";
 export const DEFAULT_DENY_PATHS = [
   "~/.ssh", "~/.gnupg", "~/.config", "~/.local/share/keyrings", "~/.password-store",
   // Sign-ins of the agent CLIs Penguin runs (Claude Code, Gemini and Antigravity, OpenCode).
-  "~/.claude", "~/.claude.json", "~/.gemini", "~/.local/share/opencode",
+  "~/.claude", "~/.claude.json", "~/.gemini", "~/.local/share/opencode", "~/.local/share/muse",
   ".env", ".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".npmrc", ".docker", ".git-credentials", ".pypirc", ".codex",
   // The application's own process environment and memory are visible here.
   "/proc",
 ];
+
+/** How long to wait for the last processes of a sandbox after its command. */
+const SETTLE_MS = 2_000;
 
 const SENSITIVE_ENV_KEYS = [
   "PENGUIN_API_KEY",
@@ -49,16 +55,16 @@ export function createRuntimeSandbox(config: SandboxConfig | undefined, workspac
 
 const PLUGIN_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
+// Node's string APIs would open the U+FFFD spelling. Only filesystem results may carry byte escapes.
+function requireTextPath(value: string): void {
+  if (!value.isWellFormed()) throw new Error("Sandbox: access denied to a non-UTF-8 path.");
+}
+
 export class SandboxManager {
   private readonly mode: SandboxMode;
-  private denyPaths: string[];
-  private denyBasenames: Set<string>;
   private readonly workspaceRoot: string;
   private readonly readPaths: string[];
-  /** Deny entries that come from the state directory; only these yield to plugin read roots. */
-  private readonly stateDenied = new Set<string>();
-  /** Verified active plugin directories (as given and as real paths). */
-  private readonly pluginRoots: string[];
+  readonly denyRules: DenyRules;
   private envAllowlist: Set<string>;
   private readonly policy: SandboxPolicy;
   private readonly provider: SandboxProvider;
@@ -76,39 +82,44 @@ export class SandboxManager {
     provider?: SandboxProvider,
     pluginReadRoots: readonly string[] = [],
   ) {
+    for (const input of [workspaceRoot, ...denyPaths, ...readPaths, ...runtimeExecutables, ...pluginReadRoots]) requireTextPath(input);
+    if (stateDirectory) requireTextPath(stateDirectory);
     this.mode = mode;
     this.workspaceRoot = path.resolve(workspaceRoot);
     this.envAllowlist = new Set(envAllowlist);
-    this.denyBasenames = new Set();
-    this.denyPaths = [];
+    const basenames = new Set<string>();
+    const paths: string[] = [];
+    const statePaths = new Set<string>();
     const patterns = [...DEFAULT_DENY_PATHS, ...denyPaths].map((pattern) => ({ pattern, state: false }));
     if (stateDirectory) patterns.push({ pattern: stateDirectory, state: true });
     const explicitDenied = new Set<string>();
     for (const { pattern, state } of patterns) {
       if (!pattern.includes("/") && !pattern.includes(path.sep) && !pattern.startsWith("~")) {
-        this.denyBasenames.add(pattern);
+        basenames.add(pattern);
         continue;
       }
       const expanded = path.resolve(
         pattern.startsWith("~") ? path.join(homedir(), pattern.slice(1)) : path.resolve(this.workspaceRoot, pattern),
       );
-      this.denyPaths.push(expanded);
+      paths.push(expanded);
       if (!state) explicitDenied.add(expanded);
-      else if (!explicitDenied.has(expanded)) this.stateDenied.add(expanded);
+      else if (!explicitDenied.has(expanded)) statePaths.add(expanded);
       // Deny the real location as well, so a symlinked home or project
       // directory cannot reach a protected path under another name.
       const real = realPathOrUndefined(expanded);
       if (real && real !== expanded) {
-        this.denyPaths.push(real);
+        paths.push(real);
         if (!state) explicitDenied.add(real);
-        else if (!explicitDenied.has(real)) this.stateDenied.add(real);
+        else if (!explicitDenied.has(real)) statePaths.add(real);
       }
     }
-    this.pluginRoots = stateDirectory && (stateDirectory.includes("/") || stateDirectory.includes(path.sep))
+    const verified = stateDirectory && (stateDirectory.includes("/") || stateDirectory.includes(path.sep))
       ? verifiedPluginRoots(pluginReadRoots, path.resolve(this.workspaceRoot, stateDirectory)) : [];
     // With the roots in place only the state rule yields; any other deny rule
     // covering a plugin directory (a home deny path, a denied name) removes it.
-    this.pluginRoots = this.pluginRoots.filter((root) => !this.isPathDenied(root));
+    const rules: DenyRules = { workspaceRoot: this.workspaceRoot, basenames, paths, statePaths, pluginRoots: verified };
+    const pluginRoots = verified.filter((root) => !isDenied(rules, root));
+    this.denyRules = Object.freeze({ ...rules, paths: Object.freeze(paths), pluginRoots: Object.freeze(pluginRoots) });
     this.readPaths = [...new Set(readPaths.map((pattern) => path.resolve(
       pattern.startsWith("~") ? path.join(homedir(), pattern.slice(1)) : pattern,
     )))].filter((entry) => !this.isPathDenied(entry));
@@ -116,11 +127,13 @@ export class SandboxManager {
     const required = mode === "off" ? [] : ["process isolation", "workspace filesystem policy", "seccomp policy", "network policy"];
     this.policy = Object.freeze({
       mode, workspaceRoot: this.workspaceRoot, network, allowExternalMcp,
-      denyPaths: Object.freeze([...this.denyPaths]), readPaths: Object.freeze([...this.readPaths]),
-      pluginReadRoots: Object.freeze(this.pluginRoots.filter((root) => realPathOrUndefined(root) === root)),
+      denyPaths: Object.freeze([...paths]), readPaths: Object.freeze([...this.readPaths]),
+      pluginReadRoots: Object.freeze(pluginRoots.filter((root) => realPathOrUndefined(root) === root)),
       runtimeExecutables: Object.freeze([...runtimeExecutables]),
       required: Object.freeze(required),
-      isPathDenied: (absolute: string, relative?: string) => this.isPathDenied(absolute) || (!!relative && this.isPathDenied(relative)),
+      denyRules: this.denyRules,
+      isPathDenied: (absolute: string, relative?: string) =>
+        isDenied(this.denyRules, absolute) || (!!relative && isDenied(this.denyRules, relative)),
     });
   }
 
@@ -131,30 +144,7 @@ export class SandboxManager {
    * can skip denied files instead of failing the whole search.
    */
   isPathDenied(absoluteOrWorkspaceRelativePath: string): boolean {
-    const input = absoluteOrWorkspaceRelativePath;
-    if (typeof input !== "string" || input.length === 0) return false;
-    const resolved = input.startsWith("~")
-      ? path.resolve(homedir(), input.slice(1).replace(/^[/\\]+/, ""))
-      : path.resolve(this.workspaceRoot, input);
-
-    // A denied basename protects that file at any depth, and a directory whose
-    // name is denied protects everything below it as well.
-    for (const part of resolved.split(path.sep)) {
-      if (this.denyBasenames.has(part) || (part.startsWith(".env.") && part !== ".env.example")) return true;
-    }
-    for (const denied of this.denyPaths) {
-      if (resolved === denied || resolved.startsWith(denied.endsWith(path.sep) ? denied : denied + path.sep)) {
-        // Only the state-directory rule yields, and only inside an active plugin directory.
-        if (this.stateDenied.has(denied) && this.inPluginRoot(resolved)) continue;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** True inside a verified active plugin directory (read-only for tools and shells). */
-  private inPluginRoot(target: string): boolean {
-    return this.pluginRoots?.some((root) => isInside(root, target)) ?? false;
+    return !absoluteOrWorkspaceRelativePath.isWellFormed() || isDenied(this.denyRules, absoluteOrWorkspaceRelativePath);
   }
 
   /**
@@ -170,24 +160,32 @@ export class SandboxManager {
     } catch {
       return true;
     }
-    if (this.isPathDenied(real)) return true;
+    return isDenied(this.denyRules, real) || this.unsafeToolTarget(real);
+  }
+
+  private unsafeToolTarget(real: string): boolean {
     if (this.mode === "off") return false;
     try {
-      const info = lstatSync(real);
+      const info = lstatSync(fsPath(real));
       return info.isFile() ? info.nlink > 1 : !info.isDirectory();
     } catch (error) {
       return (error as NodeJS.ErrnoException).code !== "ENOENT";
     }
   }
 
-  /** Throw when `resolved` matches denyPaths/denyBasenames. */
+  /** Throw when `resolved` matches a deny rule. */
   assertPathAllowed(resolved: string): void {
-    if (this.denyBasenames.has(path.basename(resolved))) {
-      throw new Error(`Sandbox: access denied to protected file: ${path.basename(resolved)}`);
+    requireTextPath(resolved);
+    this.assertAllowed(resolved);
+  }
+
+  private assertAllowed(resolved: string): void {
+    if (this.denyRules.basenames.has(path.basename(resolved))) {
+      throw new Error(`Sandbox: access denied to protected file: ${path.basename(resolved).toWellFormed()}`);
     }
 
-    if (this.isPathDenied(resolved)) {
-      throw new Error(`Sandbox: access denied to protected path: ${resolved}`);
+    if (isDenied(this.denyRules, resolved)) {
+      throw new Error(`Sandbox: access denied to protected path: ${resolved.toWellFormed()}`);
     }
   }
 
@@ -196,11 +194,11 @@ export class SandboxManager {
    * allowed in protected modes; deny rules and file-type checks still apply.
    */
   validateReadPath(targetPath: string): void {
+    requireTextPath(targetPath);
     const resolved = path.resolve(targetPath);
-    this.assertPathAllowed(resolved);
+    this.assertAllowed(resolved);
     const real = this.realTarget(resolved);
-    if (this.mode === "off") return;
-    if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
+    if (this.unsafeToolTarget(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
   }
 
   /**
@@ -221,17 +219,18 @@ export class SandboxManager {
    * external runtime asks about, and for files the user restores themselves.
    */
   validateWorkspacePath(targetPath: string): { resolved: string; real: string; workspace: string } {
+    requireTextPath(targetPath);
     const resolved = path.resolve(targetPath);
-    this.assertPathAllowed(resolved);
+    this.assertAllowed(resolved);
 
     const real = this.realTarget(resolved);
     // Plugin directories are readable only; no mode makes them writable.
-    if (this.inPluginRoot(resolved) || this.inPluginRoot(real)) {
+    if (inPluginRoot(this.denyRules, resolved) || inPluginRoot(this.denyRules, real)) {
       throw new Error(`Sandbox: plugin files are read-only: ${resolved}`);
     }
     const workspace = realPathOrUndefined(this.workspaceRoot) ?? this.workspaceRoot;
     if (this.mode === "off") return { resolved, real, workspace };
-    if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
+    if (this.unsafeToolTarget(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
 
     if (!isInside(this.workspaceRoot, resolved)) {
       throw new Error(`Sandbox: path outside workspace (${this.mode}): ${resolved}`);
@@ -239,7 +238,7 @@ export class SandboxManager {
     // A symlink inside the workspace may point anywhere; the write lands on
     // its real target, which must stay inside the real workspace.
     if (!isInside(workspace, real)) {
-      throw new Error(`Sandbox: path resolves outside workspace (${this.mode}): ${resolved} -> ${real}`);
+      throw new Error(`Sandbox: path resolves outside workspace (${this.mode}): ${resolved} -> ${real.toWellFormed()}`);
     }
     return { resolved, real, workspace };
   }
@@ -253,7 +252,7 @@ export class SandboxManager {
       throw new Error(`Sandbox: cannot resolve path ${resolved}: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (real !== resolved) {
-      if (this.isPathDenied(real)) throw new Error(`Sandbox: access denied to protected path: ${resolved} -> ${real}`);
+      if (isDenied(this.denyRules, real)) throw new Error(`Sandbox: access denied to protected path: ${resolved} -> ${real.toWellFormed()}`);
     }
     return real;
   }
@@ -282,6 +281,7 @@ export class SandboxManager {
     toolEnvironment?: NodeJS.ProcessEnv,
   ): Promise<SandboxExecution> {
     signal?.throwIfAborted();
+    requireTextPath(cwd);
     const enforcement = this.enforcement();
     if (this.mode !== "off" && enforcement.status !== "full") {
       throw new SandboxFailure("backend-unavailable", "Required sandbox enforcement is unavailable.", enforcement);
@@ -289,17 +289,30 @@ export class SandboxManager {
     const runtime = this.mode === "off" ? undefined : await resolveRuntimeVisibility(
       this.policy.runtimeExecutables, this.policy, env, cwd,
     );
-    const request: SandboxRequest = {
+    return this.launch({
       command, args: [...args], cwd, env: this.sanitizeEnv(env), stdin, signal, toolEnvironment,
       runtimeMounts: runtime?.mounts, runtimeLinks: runtime?.links, runtimePathDirs: runtime?.pathDirs,
-    };
-    const child = await this.provider.execute(request, this.policy);
-    return { child, enforcement, completion: processCompletion(child, signal) };
+    }, enforcement);
+  }
+
+  private async launch(request: SandboxRequest, enforcement: EnforcementReport): Promise<SandboxExecution> {
+    // A sandbox that had to be prepared again reports the same things once more.
+    const warnings = new Set<string>();
+    const failureWarnings = new Set<string>();
+    let settled: Promise<readonly string[]> | undefined;
+    const child = await this.provider.execute({
+      ...request, onWarning: (warning, onlyOnFailure) => { (onlyOnFailure ? failureWarnings : warnings).add(warning); },
+      onStart: (promise) => { settled = promise; },
+    }, this.policy);
+    return { child, enforcement, completion: processCompletion(child, request.signal),
+      ...(settled ? { settled: () => Promise.race([settled!, delay(SETTLE_MS, [], { ref: false })]) } : {}),
+      ...(warnings.size ? { warnings: [...warnings] } : {}), ...(failureWarnings.size ? { failureWarnings: [...failureWarnings] } : {}) };
   }
 
   async executeMcp(command: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv,
     toolEnvironment: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<SandboxExecution> {
     if (!this.permitsExternalMcp()) throw new SandboxFailure("policy-denied", "MCP is disabled by the sandbox policy.");
+    if (cwd) requireTextPath(cwd);
     if (this.mode === "off") return this.execute(command, args, cwd ?? this.workspaceRoot, env, "pipe", signal, toolEnvironment);
     const enforcement = this.enforcement();
     if (enforcement.status !== "full") throw new SandboxFailure("backend-unavailable", "Required sandbox enforcement is unavailable.", enforcement);
@@ -310,12 +323,11 @@ export class SandboxManager {
       const relative = path.isAbsolute(value) ? relativeInside(this.workspaceRoot, value) : undefined;
       return relative === undefined ? value : path.join("/workspace", relative);
     };
-    const child = await this.provider.execute({
+    return this.launch({
       command: projectPath(runtime.command ?? command), args: args.map(projectPath), cwd: workingDirectory,
       env: this.sanitizeEnv(env), stdin: "pipe", signal, toolEnvironment,
       runtimeMounts: runtime.mounts, runtimeLinks: runtime.links, runtimePathDirs: runtime.pathDirs,
-    }, this.policy);
-    return { child, enforcement, completion: processCompletion(child, signal) };
+    }, enforcement);
   }
 
   async spawn(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, stdin: "ignore" | "pipe", signal?: AbortSignal,
@@ -346,7 +358,7 @@ export class SandboxManager {
   async validateWorkspace(): Promise<void> {
     if (this.mode !== "off") {
       const resolved = await dedicatedWorkspace(this.workspaceRoot);
-      this.assertPathAllowed(resolved);
+      this.assertAllowed(resolved);
     }
   }
 
@@ -357,7 +369,7 @@ export class SandboxManager {
   async diagnose() {
     if (this.mode === "off") return { status: "off", mode: this.mode, network: "host", detail: "Host execution explicitly enabled." } as const;
     try {
-      const child = await this.spawn("/usr/bin/true", [], this.workspaceRoot, {}, "ignore");
+      const { child, settled } = await this.execute("/usr/bin/true", [], this.workspaceRoot, {}, "ignore");
       const detail = await new Promise<string>((resolve) => {
         let stderr = "";
         const timer = setTimeout(() => {
@@ -372,6 +384,7 @@ export class SandboxManager {
           resolve(code === 0 ? "" : stderr.trim() || `Bubblewrap probe exited with code ${code}.`);
         });
       });
+      await settled?.();
       if (detail) throw new Error(detail);
       return { status: "available", mode: this.mode, network: this.network, mechanisms: { ...LINUX_ISOLATION, namespaces: [...LINUX_ISOLATION.namespaces, ...(this.network === "blocked" ? ["network"] : [])] } } as const;
     } catch (error) {
@@ -394,7 +407,7 @@ function verifiedPluginRoots(roots: readonly string[], stateDirectory: string): 
   const stateReal = realPathOrUndefined(stateDirectory) ?? stateDirectory;
   const pluginsReal = path.join(stateReal, "plugins");
   try {
-    const info = lstatSync(pluginsReal);
+    const info = lstatSync(fsPath(pluginsReal));
     if (!info.isDirectory() || info.isSymbolicLink()) return [];
   } catch { return []; }
   const verified = new Set<string>();
@@ -404,7 +417,7 @@ function verifiedPluginRoots(roots: readonly string[], stateDirectory: string): 
     const id = path.basename(resolved);
     if (!PLUGIN_ID.test(id)) continue;
     let info;
-    try { info = lstatSync(resolved); } catch { continue; }
+    try { info = lstatSync(fsPath(resolved)); } catch { continue; }
     if (!info.isDirectory() || info.isSymbolicLink()) continue;
     const real = realPathOrUndefined(resolved);
     if (!real || path.dirname(real) !== pluginsReal || path.basename(real) !== id) continue;
@@ -416,7 +429,7 @@ function verifiedPluginRoots(roots: readonly string[], stateDirectory: string): 
 
 function realPathOrUndefined(target: string): string | undefined {
   try {
-    return realpathSync.native(target);
+    return realPathSync(target);
   } catch {
     return undefined;
   }
@@ -432,19 +445,20 @@ const MAX_SYMLINK_HOPS = 40;
 export function resolveRealPath(target: string, hops = 0): string {
   if (hops > MAX_SYMLINK_HOPS) throw new Error("too many levels of symbolic links");
   try {
-    return realpathSync.native(target);
+    return realPathSync(target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
   }
   let info;
   try {
-    info = lstatSync(target);
+    info = lstatSync(fsPath(target));
   } catch {
     info = undefined;
   }
   if (info?.isSymbolicLink()) {
-    return resolveRealPath(path.resolve(path.dirname(target), readlinkSync(target)), hops + 1);
+    const link = pathText(readlinkSync(fsPath(target), { encoding: "buffer" }));
+    return resolveRealPath(path.resolve(path.dirname(target), link), hops + 1);
   }
   const parent = path.dirname(target);
   if (parent === target) return target;

@@ -79,9 +79,11 @@ test("the banner of an untrusted project follows the selected runtime and warns 
   assert.equal(await banner(), generic);
   await choose("antigravity");
   assert.match(await banner(), warning);
-  assert.match(await evaluate('q("#settings-trust").textContent'), /Antigravity is the exception/);
-  assert.match(await evaluate('q("#project-trust").title'), /Antigravity is the exception/);
+  assert.match(await evaluate('q("#settings-trust").textContent'), /Antigravity decides for itself/);
+  assert.match(await evaluate('q("#project-trust").title'), /Antigravity decides for itself/);
   await stageDScreenshots({ send, evaluate }, "trust-antigravity");
+  await choose("muse");
+  assert.match(await banner(), /--trust-workspace.*Muse Code.*trust\.json/);
   await choose("claude");
   assert.equal(await banner(), generic);
 
@@ -97,7 +99,7 @@ test("the banner of an untrusted project follows the selected runtime and warns 
   // Trusting the project removes the banner.
   await evaluate('q("#review-trust").click()');
   await until('q("#dialog").open && q("#dialog-title").textContent === "Workspace trust"');
-  assert.match(await evaluate('q("#dialog-body").textContent'), /Antigravity is the exception/);
+  assert.match(await evaluate('q("#dialog-body").textContent'), /Antigravity decides for itself.*Muse Code/);
   await evaluate('q("#cancel").click()');
   await until('!q("#dialog").open');
   await desktopApi(url)("/api/trust", "PATCH", { path: workspace, trusted: true, confirm: true });

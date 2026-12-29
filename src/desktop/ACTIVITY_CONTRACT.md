@@ -207,7 +207,7 @@ interface ConversationActivity {
     messageId: string; turnId?: string;
     status: "completed" | "failed" | "stopped";
     startedAt?: string;   // finishedAt − durationMs, or when the delegating message was saved (older transcripts)
-    finishedAt: string;
+    finishedAt: string;   // when the call ended; its result may have been saved later, behind an earlier call's
     hasTranscript: boolean; // revision 3: a saved transcript exists (GET /api/sessions/:id/subagents/:id)
   }>;                     // oldest first, ≤ 100
   truncated: { sources: boolean; subagents: boolean };

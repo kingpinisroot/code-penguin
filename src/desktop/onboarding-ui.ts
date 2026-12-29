@@ -5,8 +5,12 @@ import type {
   ButtonFn, ChoiceOption, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, ProviderProfile, StatePanelFn,
 } from "./renderer-types.js";
 import type { OnboardingProgress, OnboardingState } from "./ui-state.js";
+import { mountOnboardingChecklist } from "./onboarding-checklist.js";
+import { mountOnboardingModelStep } from "./onboarding-model-step.js";
+import type { RequestDock } from "./request-dock-state.js";
+import { mountSetupDock } from "./setup-dock-ui.js";
 
-interface Project {
+export interface Project {
   id: string;
   name: string;
   /** Null when no folder was chosen. */
@@ -32,9 +36,9 @@ interface OnboardingBoot {
   firstRun?: boolean;
 }
 
-interface ConnectionTest { state: "active" | "error" | "unavailable"; text: string }
-interface OnboardingStepMeta { id: string; label?: string; title: string; text: string }
-interface OnboardingUi {
+export interface ConnectionTest { state: "active" | "error" | "unavailable"; text: string }
+export interface OnboardingStepMeta { id: string; label?: string; title: string; text: string }
+export interface OnboardingUi {
   ready: boolean;
   wizardOpen: boolean;
   checklistOpen: boolean;
@@ -52,7 +56,7 @@ interface OnboardingUi {
   manualPath?: string;
 }
 
-interface OnboardingDeps {
+export interface OnboardingDeps {
   $: DomQuery;
   el: ElFn;
   button: ButtonFn;
@@ -87,6 +91,10 @@ interface OnboardingDeps {
   readonly routeReady: boolean;
   /** Pending while a permission change is saved. */
   readonly permissionSave?: Promise<unknown>;
+  /** Whether the selected runtime is ready (installed/signed in), or null while unknown. */
+  runtimeReady?: () => boolean | null;
+  /** Current chat's request dock, for syncing setup state. */
+  currentDock?: () => RequestDock | null;
 }
 
 // First-run setup, the persistent setup card and the "Getting started" checklist.
@@ -115,6 +123,20 @@ export function mountOnboarding(deps: OnboardingDeps) {
     { key: "model", label: "2 · Model", ids: ["model"] },
     { key: "trust", label: "3 · Trust & permissions", ids: ["trust", "permissions"] },
   ];
+
+  const modelStep = mountOnboardingModelStep({ $, el, button, field, statePanel, statusChip, state, profiles, providerDialog,
+    testProviderConnection, modelOptions, choices, save, onboardingUi, onboardingDetectedSet, renderOnboardingWizard, onboardingStatusLine });
+  const { openOnboardingProviderDialog, saveOnboardingDefault, renderOnboardingModelStep } = modelStep;
+  const checklist = mountOnboardingChecklist({ $, el, notice, state, onboardingUi, onboardingState, onboardingSteps, onboardingStepDone,
+    onboardingDetectedSet, syncOnboarding, canOpenSetup, restoreSetupFocus,
+    reopenWizard: opener => openOnboardingWizard({ start: firstIncompleteWizardStep(), opener }) });
+  const { openOnboardingChecklist, closeOnboardingChecklist, renderOnboardingChecklist } = checklist;
+  const setupDock = mountSetupDock({
+    $, el, button,
+    onContinue: () => openOnboardingWizard({ start: firstIncompleteWizardStep() }),
+    onChecklist: () => openOnboardingChecklist(),
+    currentDock: deps.currentDock,
+  });
 
   function onboardingState() {
     return state.boot?.onboarding ?? null;
@@ -206,28 +228,20 @@ export function mountOnboarding(deps: OnboardingDeps) {
       checklist.setAttribute("aria-label", `Getting started (${done} of ${total} steps complete)`);
       $("onboarding-progress-label").textContent = onboarding ? `${done}/${total}` : "";
     }
-    const host = $<HTMLElement | null>("setup-card");
-    if (!host) return;
     const skipped = Boolean(onboarding && onboarding.dismissed === true && !onboarding.completedAt && !state.boot.onboardingProgress?.complete && done < total);
-    host.hidden = !skipped;
-    if (!skipped) {
-      host.replaceChildren();
-      return;
-    }
-    const setupText = `${done} of ${total} steps complete. Continue setup or review your checklist.`;
-    if (host.childElementCount) {
-      host.querySelector("p")!.textContent = setupText;
-      return;
-    }
-    const copy = el("div", undefined, "setup-card-copy");
-    copy.append(el("strong", "Finish setting up Code Penguin"),
-      el("p", setupText));
-    const actions = el("div", undefined, "onboarding-inline-actions");
-    actions.append(
-      button("Continue setup", () => openOnboardingWizard({ start: firstIncompleteWizardStep() }), "primary"),
-      button("Getting started", () => openOnboardingChecklist(), "quiet-button"));
-    host.replaceChildren(copy, actions);
-    for (const control of actions.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = !deps.routeReady || navigationLocked() || Boolean(deps.permissionSave);
+    setupDock.render({
+      visible: skipped,
+      done,
+      total,
+      disabled: !deps.routeReady || navigationLocked() || Boolean(deps.permissionSave),
+      setup: {
+        projectId: activeProject()?.id ?? null,
+        usesProviders: providerRuntime(),
+        hasModel: hasConfiguredModel(),
+        runtimeReady: deps.runtimeReady ? deps.runtimeReady() : null,
+        onboarding,
+      },
+    });
   }
 
   function canOpenSetup() {
@@ -490,159 +504,6 @@ export function mountOnboarding(deps: OnboardingDeps) {
     }
   }
 
-  async function runOnboardingProviderTest(profile: ProviderProfile) {
-    const controller = new AbortController();
-    onboardingUi.testController?.abort();
-    onboardingUi.testController = controller;
-    for (const [id, result] of onboardingUi.testResults) {
-      if (result.state === "loading") onboardingUi.testResults.delete(id);
-    }
-    onboardingUi.testResults.set(profile.id, { state: "loading", text: "Testing connection…" });
-    onboardingUi.status = "Testing connection…";
-    onboardingUi.error = "";
-    renderOnboardingWizard();
-    const result = await testProviderConnection(profile, controller.signal);
-    if (controller.signal.aborted || !onboardingUi.wizardOpen) return;
-    onboardingUi.testResults.set(profile.id, result);
-    if (onboardingUi.step !== 1) return;
-    onboardingUi.status = result.state === "active" ? result.text : "";
-    onboardingUi.error = result.state === "active" ? "" : result.text;
-    renderOnboardingWizard();
-    if (document.activeElement === $("onboarding").querySelector(".onboarding-dialog")) {
-      $<HTMLElement | null>("onboarding-test-" + profile.id)?.focus({ preventScroll: true });
-    }
-  }
-
-  function openOnboardingProviderDialog(profile?: ProviderProfile) {
-    if (!state.boot?.native || onboardingUi.pending) return;
-    if (!onboardingUi.wizardOpen) return providerDialog(profile, { testOnSave: true });
-    providerDialog(profile, {
-      onSaved(savedProfile) {
-        if (!onboardingUi.wizardOpen) return;
-        onboardingUi.modelDraft = { provider: savedProfile.id, model: savedProfile.models?.[0] };
-        void runOnboardingProviderTest(savedProfile);
-        $("dialog").addEventListener("close", () => $<HTMLElement | null>("onboarding-default-provider")?.focus(), { once: true });
-      },
-    });
-  }
-
-  async function saveOnboardingDefault() {
-    if (onboardingUi.pending) return false;
-    const provider = $<HTMLSelectElement | null>("onboarding-default-provider")?.value;
-    const model = $<HTMLSelectElement | null>("onboarding-default-model")?.value;
-    if (!provider || !model) {
-      onboardingUi.error = "Choose a provider and model.";
-      onboardingStatusLine();
-      return false;
-    }
-    onboardingUi.modelDraft = { provider, model };
-    const defaults = state.boot!.preferences.defaults ?? {};
-    if (provider === defaults.provider && model === defaults.model) return true;
-    onboardingUi.pending = true;
-    onboardingUi.status = "Saving default model…";
-    onboardingUi.error = "";
-    renderOnboardingWizard();
-    try {
-      await save({ kind: "defaults", provider, model, maxTurns: defaults.maxTurns ?? "" });
-      onboardingUi.status = `Default model saved: ${model}.`;
-      return true;
-    } catch (error) {
-      onboardingUi.error = (error as Error).message;
-      onboardingUi.status = "";
-      return false;
-    } finally {
-      onboardingUi.pending = false;
-      renderOnboardingWizard();
-    }
-  }
-
-  function renderOnboardingModelStep(body: HTMLElement) {
-    body.append(el("h2", "Connect a provider and model"),
-      el("p", "Choose from configured providers, test their connection, and save a default model. You can add more providers later in Settings."));
-    const list = profiles();
-    if (!list.length) {
-      const detected = onboardingDetectedSet().has("model");
-      body.append(statePanel("empty", detected ? "Configured model detected" : "No provider configured",
-        detected ? `Continue with ${state.boot!.defaults.model} or add a provider.`
-          : "Add a provider and model IDs. A connection test runs after saving.",
-        "Add provider…", () => openOnboardingProviderDialog(),
-        { id: "onboarding-no-provider", disabled: !state.boot!.native, disabledTitle: "Available in the desktop app." }));
-    } else {
-      const defaults = onboardingUi.modelDraft ?? state.boot!.preferences.defaults ?? {};
-      const providerValue = defaults.provider && list.some((item) => item.id === defaults.provider) ? defaults.provider : list[0].id;
-      const providerField = field("Default provider", "onboardingProvider", providerValue, {
-        choices: list.map((profile) => [profile.id, profile.label]),
-      });
-      const providerSelect = providerField.lastElementChild;
-      providerSelect.id = "onboarding-default-provider";
-      providerSelect.disabled = onboardingUi.pending;
-      const modelField = field("Default model", "onboardingModel", defaults.model ?? "", {
-        choices: modelOptions(providerValue),
-      });
-      const modelSelect = modelField.lastElementChild;
-      modelSelect.id = "onboarding-default-model";
-      modelSelect.disabled = onboardingUi.pending;
-      choices(modelSelect, modelOptions(providerSelect.value), defaults.model ?? modelOptions(providerSelect.value)[0]?.[0] ?? "");
-      modelSelect.onchange = () => {
-        onboardingUi.modelDraft = { provider: providerSelect.value, model: modelSelect.value };
-      };
-      providerSelect.onchange = () => {
-        choices(modelSelect, modelOptions(providerSelect.value));
-        (modelSelect.onchange as () => void)();
-      };
-      const defaultsRow = el("div", undefined, "onboarding-defaults");
-      defaultsRow.append(providerField, modelField);
-      body.append(defaultsRow);
-      const actions = el("div", undefined, "onboarding-inline-actions");
-      const saveDefault = button("Save default model", () => void saveOnboardingDefault(), "primary");
-      saveDefault.id = "onboarding-save-default";
-      saveDefault.disabled = onboardingUi.pending;
-      const addProvider = button("Add provider…", () => openOnboardingProviderDialog());
-      addProvider.id = "onboarding-add-provider";
-      addProvider.disabled = onboardingUi.pending || !state.boot!.native;
-      if (!state.boot!.native) {
-        addProvider.title = "Available in the desktop app.";
-        addProvider.setAttribute("aria-description", addProvider.title);
-      }
-      actions.append(saveDefault, addProvider);
-      body.append(actions);
-
-      for (const profile of list) {
-        const card = el("div", undefined, "onboarding-provider");
-        card.dataset.onboardingProvider = profile.id;
-        const result = onboardingUi.testResults.get(profile.id);
-        const header = el("header");
-        header.append(el("strong", profile.label));
-        if (result) header.append(statusChip(result.state === "loading" ? "needs-setup" : result.state, undefined,
-          result.state === "loading" ? "Testing…" : result.state === "active" ? "Connected" : result.state === "unavailable" ? "Unavailable" : "Failed"));
-        card.append(header);
-        card.append(el("small", profile.baseUrl || "No base URL configured."));
-        card.append(el("small", profile.models?.length ? profile.models.join(", ") : "No models listed."));
-        const row = el("div", undefined, "onboarding-inline-actions");
-        const test = button("Test connection", () => void runOnboardingProviderTest(profile));
-        test.id = "onboarding-test-" + profile.id;
-        test.dataset.onboardingTest = profile.id;
-        test.disabled = onboardingUi.pending || result?.state === "loading";
-        const edit = button("Edit", () => openOnboardingProviderDialog(profile));
-        edit.disabled = onboardingUi.pending || !state.boot!.native || result?.state === "loading";
-        if (!state.boot!.native) edit.title = "Available in the desktop app.";
-        row.append(test, edit);
-        card.append(row);
-        const status = el("p", undefined, "provider-refresh-status");
-        status.setAttribute("role", "status");
-        if (result) {
-          status.textContent = result.text;
-          status.dataset.state = result.state;
-        }
-        card.append(status);
-        body.append(card);
-      }
-    }
-    body.append(el("p", state.boot!.keyStorage
-      ? "API keys are stored in your system keyring."
-      : "The system keyring is unavailable. API keys cannot be stored securely until it is unlocked.", "onboarding-note"));
-  }
-
   function toggleOnboardingTrust(checkbox: HTMLInputElement) {
     const trust = state.boot!.trust;
     const path = trust?.workspace;
@@ -814,127 +675,6 @@ export function mountOnboarding(deps: OnboardingDeps) {
     }
   }
 
-  function openOnboardingChecklist(opener?: HTMLElement) {
-    if (!onboardingState() || !canOpenSetup()) return;
-    onboardingUi.checklistOpen = true;
-    onboardingUi.checklistOpener = opener ?? document.activeElement as HTMLElement | null;
-    $("onboarding-checklist").hidden = false;
-    $("onboarding-checklist-status").textContent = "";
-    renderOnboardingChecklist();
-    $<HTMLDialogElement>("onboarding-checklist").showModal();
-    void syncOnboarding().catch((error: Error) => { $("onboarding-checklist-status").textContent = error.message; });
-    $("onboarding-checklist").querySelector<HTMLElement>(".onboarding-dialog")?.focus({ preventScroll: true });
-  }
-
-  function closeOnboardingChecklist() {
-    if (onboardingUi.pending) return;
-    onboardingUi.checklistOpen = false;
-    $<HTMLDialogElement>("onboarding-checklist").close();
-    $("onboarding-checklist").hidden = true;
-    const opener = onboardingUi.checklistOpener;
-    onboardingUi.checklistOpener = null;
-    restoreSetupFocus(opener);
-  }
-
-  async function toggleOnboardingStep(id: string, done: boolean) {
-    if (onboardingUi.pending) return;
-    onboardingUi.pending = true;
-    $("onboarding-checklist-status").textContent = "";
-    renderOnboardingChecklist();
-    try {
-      await syncOnboarding(done ? { addSteps: [id] } : { removeSteps: [id] });
-    } catch (error) {
-      $("onboarding-checklist-status").textContent = (error as Error).message;
-    } finally {
-      onboardingUi.pending = false;
-      renderOnboardingChecklist();
-      $<HTMLElement | null>("onboarding-step-" + id)?.focus({ preventScroll: true });
-    }
-  }
-
-  function renderOnboardingChecklist() {
-    if (!state.boot || !onboardingUi.checklistOpen) return;
-    const body = $("onboarding-checklist-body");
-    const list = el("ul", undefined, "onboarding-step-list");
-    const detectedSteps = onboardingDetectedSet();
-    for (const step of onboardingSteps()) {
-      const done = onboardingStepDone(step.id);
-      const detected = detectedSteps.has(step.id);
-      const item = el("li", undefined, "onboarding-step-item");
-      item.dataset.step = step.id;
-      item.dataset.done = String(done);
-      const input = el("input");
-      input.type = "checkbox";
-      input.id = "onboarding-step-" + step.id;
-      input.dataset.onboardingStep = step.id;
-      input.checked = done;
-      input.disabled = onboardingUi.pending || detected;
-      if (detected) {
-        input.title = "Detected automatically from your current setup.";
-        input.setAttribute("aria-description", input.title);
-      }
-      input.onchange = () => void toggleOnboardingStep(step.id, input.checked);
-      const label = el("label");
-      label.htmlFor = input.id;
-      label.append(el("strong", step.title), el("small", detected ? step.text + " · Detected automatically" : step.text));
-      item.append(input, label);
-      list.append(item);
-    }
-    const focused = body.contains(document.activeElement) ? document.activeElement!.id : "";
-    body.replaceChildren(list);
-    if (focused) $<HTMLElement | null>(focused)?.focus({ preventScroll: true });
-    const dismiss = $<HTMLButtonElement>("onboarding-checklist-dismiss");
-    const complete = $<HTMLButtonElement>("onboarding-checklist-complete");
-    const reopen = $<HTMLButtonElement>("onboarding-checklist-reopen");
-    dismiss.disabled = complete.disabled = reopen.disabled = onboardingUi.pending;
-    const onboarding = onboardingState();
-    const allDone = onboardingSteps().every((step) => onboardingStepDone(step.id));
-    dismiss.textContent = allDone ? "Dismiss (all steps done)" : "Dismiss checklist";
-    complete.textContent = onboarding?.completedAt ? "Setup completed" : "Mark setup complete";
-    complete.disabled = Boolean(onboarding?.completedAt) || onboardingUi.pending;
-  }
-
-  async function dismissChecklist() {
-    if (onboardingUi.pending) return;
-    onboardingUi.pending = true;
-    renderOnboardingChecklist();
-    try {
-      const allDone = onboardingSteps().every((step) => onboardingStepDone(step.id));
-      await syncOnboarding({ dismissed: true, ...(allDone ? { completed: true } : {}) });
-      onboardingUi.pending = false;
-      closeOnboardingChecklist();
-      notice("Checklist dismissed.", "info");
-    } catch (error) {
-      onboardingUi.pending = false;
-      $("onboarding-checklist-status").textContent = (error as Error).message;
-      if (onboardingUi.checklistOpen) renderOnboardingChecklist();
-    }
-  }
-
-  async function completeChecklist() {
-    if (onboardingUi.pending) return;
-    onboardingUi.pending = true;
-    renderOnboardingChecklist();
-    try {
-      await syncOnboarding({ completed: true, dismissed: false });
-      onboardingUi.pending = false;
-      closeOnboardingChecklist();
-      notice("Setup marked complete.", "success");
-    } catch (error) {
-      onboardingUi.pending = false;
-      $("onboarding-checklist-status").textContent = (error as Error).message;
-      if (onboardingUi.checklistOpen) renderOnboardingChecklist();
-    }
-  }
-
-  $("onboarding-checklist-open").onclick = (event) => openOnboardingChecklist(event.currentTarget as HTMLElement);
-  $("onboarding-checklist-close").onclick = closeOnboardingChecklist;
-  $("onboarding-checklist-dismiss").onclick = () => void dismissChecklist();
-  $("onboarding-checklist-complete").onclick = () => void completeChecklist();
-  $("onboarding-checklist-reopen").onclick = () => {
-    closeOnboardingChecklist();
-    openOnboardingWizard({ start: firstIncompleteWizardStep(), opener: $<HTMLElement>("onboarding-checklist-open") });
-  };
   $("empty-setup-model").onclick = $("composer-setup-model").onclick = () => openOnboardingProviderDialog();
   $("empty-start-chat").onclick = () => {
     show("chat");

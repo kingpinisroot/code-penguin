@@ -1,0 +1,15 @@
+  <svg xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true">
+    <!-- Decorative chrome, kept apart from the semantic icons in icons.svg. -->
+    <symbol id="i-contour" viewBox="0 0 260 70" preserveAspectRatio="none">
+      <g stroke="currentColor" fill="none" stroke-width="1" vector-effect="non-scaling-stroke">
+        <path vector-effect="non-scaling-stroke" d="M0 58C26 54 38 38 64 36s40 14 68 10 36-28 66-32 40 6 62 2"/>
+        <path vector-effect="non-scaling-stroke" d="M0 70C30 66 46 52 72 50s42 12 70 8 34-26 64-30 36 4 54 0"/>
+        <path vector-effect="non-scaling-stroke" d="M0 44c22-4 32-18 56-22s44 12 70 8 34-24 60-28 32 2 46 0"/>
+        <path vector-effect="non-scaling-stroke" d="M88 70c14-4 24-10 40-10s30 6 46 2 22-16 40-18 30 6 46 2"/>
+        <path vector-effect="non-scaling-stroke" d="M0 27c16-3 24-12 42-14s30 6 48 2 20-12 34-15"/>
+      </g>
+    </symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24">
+      <path stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 4 4 8l8 4 8-4-8-4M4 12l8 4 8-4M4 16l8 4 8-4"/>
+    </symbol>
+  </svg>

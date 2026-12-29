@@ -89,7 +89,7 @@ export interface Capability {
 }
 
 /** Runtimes that can receive a desktop HTTPS MCP server over their own protocol. */
-export const SHARED_MCP_RUNTIMES = ["antigravity", "opencode"] as const;
+export const SHARED_MCP_RUNTIMES = ["antigravity", "opencode", "muse"] as const;
 export type SharedMcpRuntimeId = typeof SHARED_MCP_RUNTIMES[number];
 
 function isShareableHttpsUrl(url: unknown): boolean {
@@ -116,7 +116,7 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
     id: `skill:${entry.id}`, type: "skill", name: entry.name, description: entry.description, source,
     origin: configured ? "configured" : "discovered",
     revision: configured ? createHash("sha256").update(JSON.stringify([entry.name, entry.instructions])).digest("hex") : undefined,
-    supportedRuntimes: configured ? ["penguin", "codex", "opencode", "claude"] : ["penguin"], permissions: [],
+    supportedRuntimes: configured ? ["penguin", "codex", "opencode", "claude", "muse"] : ["penguin"], permissions: [],
     status: entry.enabled === false ? "disabled" : "available",
   });
   const result: Capability[] = [
@@ -196,19 +196,20 @@ export const codexCapabilities: CapabilityAdapter = (entry) =>
 /**
  * ACP runtimes receive only MCP servers shared with that runtime: HTTPS
  * servers directly and local (stdio) servers through the desktop's loopback proxy.
- * OpenCode can also receive configured Penguin skills as prompt text (opt-in);
+ * OpenCode and Muse Code can also receive configured Penguin skills as prompt text (opt-in);
  * Antigravity receives none.
  */
 export function acpCapabilitiesFor(runtime: SharedMcpRuntimeId): CapabilityAdapter {
   return (entry) => {
     if (entry.type === "mcp") return entry.supportedRuntimes.includes(runtime) ? "default" : "unsupported";
-    if (runtime === "opencode" && entry.type === "skill" && entry.origin === "configured") return "opt-in";
+    if ((runtime === "opencode" || runtime === "muse") && entry.type === "skill" && entry.origin === "configured") return "opt-in";
     return "unsupported";
   };
 }
 /** Legacy name: the Antigravity adapter. */
 export const acpCapabilities: CapabilityAdapter = acpCapabilitiesFor("antigravity");
 export const opencodeCapabilities: CapabilityAdapter = acpCapabilitiesFor("opencode");
+export const museCapabilities: CapabilityAdapter = acpCapabilitiesFor("muse");
 /**
  * Claude Code keeps its own MCP servers, plugins, hooks and skills. Configured
  * Penguin skills can be opted in; they are sent as additional prompt text.

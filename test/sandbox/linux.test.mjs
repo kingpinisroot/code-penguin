@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { link, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
-import { linuxSandboxArgs } from "../../src/sandbox/linux.ts";
+import { LinuxBubblewrapProvider, linuxSandboxArgs } from "../../src/sandbox/linux.ts";
 import { resolveRuntimeVisibility } from "../../src/sandbox/runtime.ts";
 import { bash } from "../../src/tools/bash.ts";
 import { HookManager } from "../../src/hooks/manager.ts";
+import { inlineScanner } from "../fixtures/inline-scanner.mjs";
 
 async function setup(t) {
   const temp = await mkdtemp(join(tmpdir(), "penguin-real-sandbox-"));
@@ -21,6 +23,9 @@ async function setup(t) {
   if (diagnostic.status !== "available") t.skip(`Bubblewrap unavailable: ${diagnostic.detail}`);
   return { temp, workspace };
 }
+/** Deny rules without the defaults: only these absolute paths. */
+const denyRules = (workspaceRoot, paths = []) =>
+  ({ workspaceRoot, basenames: new Set(), paths, statePaths: new Set(), pluginRoots: [] });
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 test("read roots are mounted read-only and deny paths below them are masked", async (t) => {
@@ -35,17 +40,17 @@ test("read roots are mounted read-only and deny paths below them are masked", as
   await writeFile(secretFile, "secret");
   const args = await linuxSandboxArgs({
     workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
-    readPaths: [readRoot], denyPaths: [secretFile, secretDir], denied: () => false,
+    readPaths: [readRoot], denyPaths: [secretFile, secretDir], denyRules: denyRules(workspace),
   });
   assert.ok(args.includes(readRoot), "read root is mounted");
   // A root of "/" is rejected so the sandbox's private /proc, /dev and /tmp survive.
   await assert.rejects(linuxSandboxArgs({
     workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
-    readPaths: ["/"], denyPaths: [], denied: () => false,
+    readPaths: ["/"], denyPaths: [], denyRules: denyRules(workspace),
   }), /cannot contain \//);
   await assert.rejects(linuxSandboxArgs({
     workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
-    readPaths: ["/tmp"], denyPaths: [], denied: () => false,
+    readPaths: ["/tmp"], denyPaths: [], denyRules: denyRules(workspace),
   }), /cannot contain \/tmp/);
   const joined = args.join(" ");
   assert.ok(joined.includes(`--ro-bind /dev/null ${secretFile}`));
@@ -66,23 +71,38 @@ test("a configured read root is readable but not writable in the isolated shell"
   assert.equal(await readFile(join(readRoot, "note.txt"), "utf8"), "readable");
 });
 
+test("a runtime mount containing the workspace preserves hard link masks in both views", async (t) => {
+  const { temp, workspace } = await setup(t);
+  const tool = join(temp, "tool");
+  await writeFile(tool, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await writeFile(join(temp, "package.json"), "{}");
+  const outside = await mkdtemp(join(tmpdir(), "penguin-external-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await writeFile(join(outside, "file"), "dummy");
+  await link(join(outside, "file"), join(workspace, "alias"));
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, false, [tool]);
+  const result = await bash({ command: `test -x '${tool}' && test ! -s alias && test ! -s '${workspace}/alias'` }, { workspace, sandbox });
+  assert.equal(result.exitCode, 0, result.stderr);
+});
+
 test("sandbox startup tolerates ordinary file removal and replacement during a directory listing", async (t) => {
   const { workspace } = await setup(t);
   const removed = join(workspace, "removed.tmp");
   const replaced = join(workspace, "replaced.tmp");
   await writeFile(removed, "obsolete");
   await writeFile(replaced, "temporary output");
-  const readdir = fs.readdir;
-  const scan = t.mock.method(fs, "readdir", async (directory, ...options) => {
-    const entries = await readdir(directory, ...options);
-    if (await fs.realpath(directory) === workspace) {
-      await rm(removed, { force: true });
-      await rm(replaced, { recursive: true, force: true });
-      await mkdir(replaced);
+  const { readdirSync } = fsSync;
+  const scan = t.mock.method(fsSync, "readdirSync", (directory, ...options) => {
+    const entries = readdirSync(directory, ...options);
+    if (fsSync.realpathSync(directory) === workspace) {
+      fsSync.rmSync(removed, { force: true });
+      fsSync.rmSync(replaced, { recursive: true, force: true });
+      fsSync.mkdirSync(replaced);
     }
     return entries;
   });
-  const sandbox = new SandboxManager("workspace-write", [], workspace);
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, false, [], [],
+    new LinuxBubblewrapProvider(inlineScanner()));
   const result = await bash({ command: "set -eu; test -d replaced.tmp; test ! -e removed.tmp; uname -s; grep '^ID=' /etc/os-release; test -x /usr/bin/git" },
     { workspace, sandbox });
   assert.ok(scan.mock.callCount() > 0);
@@ -119,7 +139,7 @@ test("every protected entry in a directory larger than one stat batch is masked"
   await Promise.all(Array.from({ length: 300 }, (_, index) => writeFile(join(many, `secret-${index}.txt`), "secret")));
   const args = await linuxSandboxArgs({
     workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
-    denied: (absolute) => absolute.startsWith(join(many, "secret-")) || absolute.startsWith(join(many, "secret-dir")),
+    denyRules: denyRules(workspace, [join(many, "secret-dir"), ...Array.from({ length: 300 }, (_, index) => join(many, `secret-${index}.txt`))]),
   });
   const masked = args.filter((value, index) => value === "--ro-bind" && args[index + 1] === "/dev/null" &&
     /^\/workspace\/many\/secret-\d+\.txt$/.test(args[index + 2] ?? ""));
@@ -259,7 +279,7 @@ test("sandbox pins workspace and external roots across launch and rejects redire
     await Promise.all(handles.map(handle => handle.close()));
     await rm(temp, { recursive: true, force: true });
   });
-  const options = { workspace, cwd: workspace, mode: "workspace-write", network: "blocked", readPaths: [shared], denied: () => false };
+  const options = { workspace, cwd: workspace, mode: "workspace-write", network: "blocked", readPaths: [shared], denyRules: denyRules(workspace) };
   const args = await linuxSandboxArgs(options, handles);
   assert.match(args.join(" "), /--ro-bind-fd 6 .*--bind-fd 7 \/workspace/);
   const original = await fs.stat(shared);
@@ -287,7 +307,7 @@ test("plugin read roots mount cleanly even when readPaths covers an ancestor of 
   const args = await linuxSandboxArgs({
     workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
     readPaths: sandbox.readPaths, denyPaths: sandbox.policy.denyPaths, pluginReadRoots: sandbox.policy.pluginReadRoots,
-    denied: (absolute) => sandbox.isPathDenied(absolute),
+    denyRules: sandbox.denyRules,
   });
   const tmpfsIndex = args.findIndex((value, index) => value === "--tmpfs" && args[index + 1] === stateDir);
   const pluginMountIndex = args.findIndex((value, index) => (value === "--ro-bind" || value === "--ro-bind-fd") && args[index + 2] === pluginDir);

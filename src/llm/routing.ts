@@ -7,6 +7,8 @@ export interface ProviderTarget {
   name?: string;
   profileId?: string;
   model?: string;
+  /** `concurrentRequests` of the provider this resolves to, known without resolving it: that may need a key or a running server. */
+  concurrentRequests?: boolean;
   resolve(): Promise<{ provider: LlmProvider; model: string }>;
 }
 
@@ -22,10 +24,15 @@ export function routeProviders(primary: ProviderTarget, fallbacks: ProviderTarge
   const targets = [primary, ...fallbacks];
   const resolved = new Map<ProviderTarget, Awaited<ReturnType<ProviderTarget["resolve"]>>>();
   let active = primary;
+  // Counts the switches of `active`. Requests overlap, and an answer to a request from before a switch must not undo it.
+  let switches = 0;
   return {
     id: primary.id,
+    // Any request may end up at any target.
+    concurrentRequests: targets.every((target) => target.concurrentRequests === true),
     async chat(request) {
       const candidates = [active, ...targets.filter((target) => target !== active)];
+      const known = switches;
       for (const [index, target] of candidates.entries()) {
         request.signal?.throwIfAborted();
         let visible = false;
@@ -44,7 +51,10 @@ export function routeProviders(primary: ProviderTarget, fallbacks: ProviderTarge
             onReasoningDelta: request.onReasoningDelta && ((delta) => { if (delta) visible = true; request.onReasoningDelta!(delta); }),
           });
           request.signal?.throwIfAborted();
-          active = target;
+          if (target !== active && switches === known) {
+            active = target;
+            switches++;
+          }
           const route: ProviderRoute = { id: setup.provider.id, name: target.name, profileId: target.profileId, model };
           return { ...response, route };
         } catch (error) {

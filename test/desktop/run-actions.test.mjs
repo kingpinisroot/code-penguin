@@ -117,7 +117,7 @@ test("safe chat actions work during a run and keep the running transcript", { ti
   assert.equal(agent.agentState().status, "acting");
 
   // Rename this chat and an unrelated one, change metadata, read details, export a snapshot.
-  assert.deepEqual(await expect(`/api/sessions/${id}`, "PATCH", { title: "Renamed live" }, 200), { id, title: "Renamed live" });
+  assert.deepEqual(await expect(`/api/sessions/${id}`, "PATCH", { title: "Renamed live" }, 200), { id, title: "Renamed live", titleSource: "user" });
   await expect(`/api/sessions/${other.id}`, "PATCH", { title: "Other renamed" }, 200);
   await expect(`/api/threads/${id}`, "PATCH", { pinned: true }, 200);
   await expect(`/api/threads/${id}/read`, "POST", {}, 200);

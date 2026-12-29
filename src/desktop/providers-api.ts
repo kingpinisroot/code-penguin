@@ -332,8 +332,8 @@ export async function handleRuntimeModelsRoute(request: IncomingMessage, respons
       ? { ...savedPrefs, defaults: runPrefs.defaults } : runPrefs;
     if (runtime.features.requiresWorkspace && !project.workspace) throw new RequestError(400, "Choose a workspace folder first.");
     const trusted = await settingsTrusted(runWorkspace);
-    if (runtime.id === "antigravity" && !trusted) {
-      throw new RequestError(409, "Trust this project and review any settings changes before listing Antigravity models.", "project_trust_required");
+    if ((runtime.id === "antigravity" || runtime.id === "muse") && !trusted) {
+      throw new RequestError(409, `Trust this project and review any settings changes before listing ${runtime.label} models.`, "project_trust_required");
     }
     const models = await withDeadline(runtime.models(runWorkspace, {
       trusted,

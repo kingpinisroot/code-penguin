@@ -11,14 +11,16 @@ import type { RunEnd } from "../sessions/run-end.js";
 import type { StreamingRedactorUpdate } from "../sessions/streaming-redactor.js";
 import type { PanelActivity } from "./activity-panel.js";
 import type { HelperAgent } from "./chat-activity.js";
+import type { AnswerPreview, RenderAnswer } from "./chat-stream-preview.js";
 import type { GuidanceQueue } from "./chat-guidance.js";
 import type { ChatTurn, ConversationTurns } from "./chat-turns.js";
 import type {
   ApiError, ApprovalRequest, ArtifactRecord, ChatSettings, ComposerAttachment, ContextDraft, ContextToken, DraftState, HttpMethod, InboxItem,
   LiveModel, MemoryDraftRecord, ModelSelection, PendingHandoff, PermissionPreset, ProviderProfile, ReadEventsFn, ReasoningMode, RendererDeps,
-  RunAgentState, RunSummary, RunView, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeModelOption, SessionDetail,
+  RunAgentState, RunSummary, RunView, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeModelOption, SavedSessionDetail, SessionDetail,
   SessionEvent, ShellMode, SkillDetail, StreamEvent, StreamFn, TimelineMessage, ViewName,
 } from "./renderer-types.js";
+import type { DockClosed, RequestDock } from "./request-dock-state.js";
 import type { EndedRun, RunInfo, RunKind } from "./run-registry.js";
 import type { SubagentState } from "./run-subagents.js";
 
@@ -90,6 +92,12 @@ export interface CockpitView extends RunView {
   activity: ActivityModel;
   turns: ConversationTurns;
   guidance: GuidanceQueue;
+  /** What the chat wants from its user. The renderer creates views without one: read it with `dockOf` (run-cockpit-dock.ts). */
+  dock?: RequestDock;
+  /** The element that scrolls this chat while it is in a lane without the focus. The focused chat has none and uses `#scroll`. */
+  scroll?: HTMLElement;
+  /** Draws the saved chat into `messages` of such a lane. `renderMessages` only draws the focused chat. */
+  drawTranscript?: (session: SavedSessionDetail) => void;
   options?: RunOptions;
   info?: string;
   error?: string;
@@ -111,6 +119,8 @@ export interface CockpitView extends RunView {
   gap?: boolean;
   runModelLabel?: string | null;
   runReasoning?: string | null;
+  /** The policy the run started with, for resolveSandboxStatus (sandbox-status.ts). */
+  runPolicy?: string | null;
   turn?: number;
   maxTurns?: number;
   autoContinued?: number;
@@ -121,7 +131,7 @@ export interface CockpitView extends RunView {
   phase?: string;
   helpers?: HelperAgent[];
   outcome?: RunOutcome | null;
-  preview?: HTMLElement | null;
+  drawPreview?: () => void;
   transcriptTimer?: Timer | null;
 }
 
@@ -143,8 +153,11 @@ interface StartedEvent {
   sessionId?: string | null;
   projectId?: string | null;
   kind?: RunKind;
+  /** When the server registered the run. */
+  startedAt?: number;
   model?: RunInfo["model"];
   reasoning?: string | null;
+  policy?: string | null;
   canPause?: boolean;
   command?: { name: string };
   handoff?: { from: RuntimeId; to: RuntimeId } | null;
@@ -207,6 +220,7 @@ export interface RunEventData {
   started: StartedEvent;
   command_result: CommandResultEvent;
   session: string;
+  session_title: { sessionId: string; title: string; titleSource: "auto" };
   turn_start: TurnRef & { cause?: string };
   turn_progress: { turn: number };
   turn_limit: Partial<TurnLimitStats> & { action?: string };
@@ -228,7 +242,7 @@ export interface RunEventData {
   tool_end: TurnRef & { id: string; tool: string; result: unknown; display?: ToolDisplay };
   tool_error: TurnRef & { id: string; tool: string; error?: string; details?: unknown; display?: ToolDisplay };
   approval: ApprovalRequest & TurnRef;
-  approval_closed: { id: string; allow: boolean | null; reason?: string };
+  approval_closed: DockClosed;
   agent_started: AgentEvent;
   agent_status: TurnRef & { id: string; status?: SubagentState; activity?: string };
   agent_event: TurnRef & { id: string; event: { type: string; data: { name?: string; tool?: string } } };
@@ -238,6 +252,7 @@ export interface RunEventData {
   memory_draft: { action: string; draft: MemoryDraftRecord; toolCallId: string };
   context: { kind: string; rules?: unknown[]; dropped?: number };
   log: unknown;
+  warning: string;
   run_paused: PausedRun;
   result: RunResultEvent;
   error: unknown;
@@ -301,11 +316,7 @@ export interface PendingResponse {
   node: HTMLElement;
   stage: HTMLElement;
   details: HTMLDetailsElement | null;
-  text: string;
-  textReplaced: boolean;
-  textDirtyFrom: number | undefined;
-  renderedTextLen: number;
-  textPlainNode: Text | null;
+  preview: AnswerPreview;
   reasoning: string;
   reasoningReplaced: boolean;
   reasoningDirtyFrom: number | undefined;
@@ -473,10 +484,11 @@ export interface RunCockpitDeps extends SharedDeps {
   pretty(value: unknown): string;
   updateRoute(push?: boolean): void;
   show(name: ViewName): void;
+  openSettings(section: string): void;
   updateBeacon(): void;
   renderSessions(): void;
   refreshSessions(): Promise<void>;
-  openSession(id: string): Promise<unknown>;
+  openSession(id: string, eventIndex?: number, options?: { stay?: boolean }): Promise<unknown>;
   newChat(): Promise<void>;
   changeProject(path: string, method: HttpMethod, data: object): Promise<unknown>;
   loadCommands(): Promise<void>;
@@ -514,7 +526,7 @@ export interface RunCockpitDeps extends SharedDeps {
 
   // Transcript (chat-renderer.ts, chat-markdown.ts)
   readonly markdown: (text: string) => Node;
-  readonly renderChatContent: (container: HTMLElement, text: string, assistant: boolean, streaming?: boolean) => void;
+  readonly renderChatContent: RenderAnswer;
   readonly restoreRawCards: (root: HTMLElement, indexes: number[] | undefined) => void;
   readonly rawCardIndexes: (root: HTMLElement) => number[];
   readonly toolActivity: (call: Partial<ToolCallRef> & { display?: ToolDisplay }, activity: ActivityModel) => ToolRow;
@@ -577,4 +589,6 @@ export interface RunCockpitDeps extends SharedDeps {
   readonly onboardingDetectedSet: () => Set<string>;
   readonly onboardingUi: { pending: boolean };
   readonly syncOnboarding: () => Promise<void>;
+  /** Notifies titlebar slots and multi-run lanes when active runs change. */
+  readonly onCockpitUpdate?: () => void;
 }

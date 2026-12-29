@@ -7,6 +7,7 @@
 // The email is the user's: it goes into that environment only, never into
 // logs, events or messages.
 import { execFile } from "node:child_process";
+import { gitSettings, mayBeBare, THIS_FOLDER } from "../sandbox/host-git.js";
 
 export type GitIdentityEnvironment = Record<"GIT_AUTHOR_NAME" | "GIT_AUTHOR_EMAIL" | "GIT_COMMITTER_NAME" | "GIT_COMMITTER_EMAIL", string>;
 
@@ -14,13 +15,18 @@ const TTL_MS = 30_000;
 const MAX_CHARS = 200;
 const cache = new Map<string, { at: number; value: Promise<GitIdentityEnvironment | undefined> }>();
 
-function configValue(workspace: string, key: string): Promise<string> {
+async function configValue(workspace: string, key: string): Promise<string> {
+  return mayBeBare(workspace) && await askGit(workspace, key, THIS_FOLDER) || askGit(workspace, key);
+}
+
+function askGit(workspace: string, key: string, repository: Partial<typeof THIS_FOLDER> = {}): Promise<string> {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) if (!name.startsWith("GIT_")) env[name] = value;
-  env.GIT_TERMINAL_PROMPT = "0";
+  const { executable, env: settings } = gitSettings();
+  Object.assign(env, settings, repository, { GIT_TERMINAL_PROMPT: "0" });
   return new Promise((resolve) => {
     // `git config --get` reads configuration only: no hooks, filters or helpers run.
-    execFile("git", ["-C", workspace, "config", "--get", key], { env, timeout: 5000, maxBuffer: 16 * 1024, windowsHide: true },
+    execFile(executable, ["-C", workspace, "config", "--get", key], { env, timeout: 5000, maxBuffer: 16 * 1024, windowsHide: true },
       (error, stdout) => resolve(error ? "" : String(stdout).trim()));
   });
 }

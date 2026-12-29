@@ -1,0 +1,75 @@
+    <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+      <div class="brand"><img src="/code-penguin.png" alt="" width="32" height="32"><strong>Code Penguin</strong></div>
+      <nav class="workspace-integrations" aria-label="Integrations">
+        <div class="integration-row">
+          <button id="integrations-open" title="Integrations" aria-label="Integrations" type="button" data-view="integrations"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg></span><span>Integrations</span><i id="integration-status" role="img" aria-label="Loading integration status"></i></button>
+          <button type="button" class="icon" id="integrations-toggle" aria-label="Toggle integration links" title="Toggle integration links" aria-expanded="false" aria-controls="integration-links"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+        </div>
+        <div id="integration-links" hidden></div>
+      </nav>
+      <section id="project-card" class="project-card" data-trust="restricted" aria-label="Current project">
+        <svg class="project-contour" aria-hidden="true"><use href="#i-contour"></use></svg>
+        <div class="project-card-row">
+          <details id="project-picker">
+            <summary id="workspace" aria-labelledby="project-label workspace-name"><span class="folder" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg></span><span id="workspace-name">Connecting…</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
+            <div class="action-menu" id="project-menu" role="region" aria-label="Projects" tabindex="0">
+              <div id="projects"></div>
+              <button id="add-project" class="quiet-button" type="button" data-edit disabled>New project…</button>
+              <button id="rename-project" class="quiet-button" type="button" disabled>Rename project…</button>
+              <button id="delete-project" class="quiet-button danger" type="button" disabled>Delete project…</button>
+            </div>
+          </details>
+        </div>
+        <div class="project-card-row project-card-meta">
+          <code class="project-branch" hidden></code>
+          <button type="button" id="project-trust" class="quiet-button">Trust</button>
+        </div>
+      </section>
+      <div class="new-chat-row">
+        <button id="new" class="new-chat" type="button" aria-label="New chat" title="New chat (Ctrl+N)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-new-chat"></use></svg><span>New chat</span><kbd aria-hidden="true">Ctrl+N</kbd></button>
+        <button id="new-worktree" class="new-chat-worktree" type="button" aria-label="New chat in worktree" title="New chat in worktree" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-fork"></use></svg></button>
+      </div>
+      <div class="sidebar-body" role="region" aria-label="Project navigation and conversations" tabindex="0">
+        <div class="history">
+          <div class="chat-search">
+            <svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input id="search" type="search" aria-label="Search chats" placeholder="Search chats" aria-controls="sessions" maxlength="200" autocomplete="off" list="recent-searches">
+            <button type="button" class="quiet-button" id="command-open" aria-label="Command palette" aria-haspopup="dialog" aria-controls="command-palette"><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg><kbd aria-hidden="true"></kbd></button>
+          </div>
+          <datalist id="recent-searches"></datalist>
+          <div class="rail-label thread-rail">Chats
+            <button type="button" class="quiet-button" id="filter-chats" title="Filter chats" aria-label="Filter chats" aria-expanded="false" aria-controls="chat-filters"><svg class="icon-svg" aria-hidden="true"><use href="#i-adjustments"></use></svg></button>
+          </div>
+          <div id="chat-filters" hidden role="group" aria-label="Filter chats">
+            <button type="button" data-filter="pinned" aria-pressed="false">Pinned</button>
+            <button type="button" data-filter="unread" aria-pressed="false">Unread</button>
+            <button type="button" data-filter="archived" aria-pressed="false" title="Show only archived chats">Archived</button>
+          </div>
+          <div id="sessions" role="region" aria-label="Saved conversations" tabindex="0"></div>
+        </div>
+        <div class="rail-shortcuts">
+          <button type="button" id="rail-chats" class="icon" aria-label="Chats" title="Chats"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg></button>
+          <button type="button" id="rail-project" class="icon" aria-label="Project" title="Project"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg></button>
+        </div>
+        <div class="rail-counts">
+          <button type="button" id="rail-runs" class="rail-count" aria-label="Running conversations" title="Running conversations" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-usage"></use></svg><span>0</span></button>
+          <button type="button" id="rail-approvals" class="rail-count" data-kind="patch" aria-label="Approval inbox" title="Approval inbox" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg><span>0</span></button>
+        </div>
+        <details id="project-shelf" open>
+          <summary id="project-label" class="rail-label"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg>Project</summary>
+          <div class="workspace-picker">
+            <div class="workspace-location"><span id="workspace-directory"></span></div>
+            <nav class="project-nav" aria-label="Project views">
+              <button id="files-open" data-view="files" disabled><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg></span><span>Files &amp; Sources</span><small id="source-count"></small></button>
+              <button id="memory-open" data-view="memory" disabled><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-memory"></use></svg></span><span>Project Memory</span><small id="memory-count"></small></button>
+            </nav>
+          </div>
+        </details>
+      </div>
+      <footer class="workspace-footer">
+        <nav aria-label="Workspace views">
+          <button data-view="settings"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-gear"></use><use class="active-icon" href="#i-gear-active"></use></svg></span><span>Settings</span><span id="version" aria-hidden="true"></span></button>
+        </nav>
+      </footer>
+      <div id="sidebar-splitter" role="separator" aria-label="Sidebar width" aria-orientation="vertical" aria-controls="sidebar" tabindex="0"></div>
+    </aside>

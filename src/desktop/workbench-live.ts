@@ -4,6 +4,7 @@ import type { DomQuery, ElFn, RequestFailure } from "./renderer-types.js";
 type WorkspaceEvent = { projectId: string } & (
   | { type: "ready" | "watch_status"; limited?: boolean; degraded?: boolean }
   | { type: "workspace_changed" | "artifact_changed" | "memory_draft_changed" | "git_changed" }
+  | { type: "session_title_changed"; sessionId: string; title: string; titleSource: "auto" | "default" | "user" }
   | { type: "active_project_changed"; activeProjectId: string | null }
   | { type: "closed"; reason: string });
 
@@ -71,6 +72,7 @@ export function watchWorkspace({ projectId, request, status, refresh, syncProjec
             case "artifact_changed":
             case "memory_draft_changed":
             case "git_changed":
+            case "session_title_changed":
               refresh(event);
               break;
             case "active_project_changed":

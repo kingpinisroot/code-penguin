@@ -29,7 +29,7 @@ import {
 } from "./errors.js";
 import { isRecord, readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
 import { listModelMetadata } from "./models.js";
-import { assertProviderEndpoint, vendorKeyName } from "./endpoint.js";
+import { assertProviderEndpoint, takesConcurrentRequests, vendorKeyName } from "./endpoint.js";
 import { documentedReasoning, reasoningSetting } from "./reasoning.js";
 import { PROVIDER_RETRY, retryProviderRequest } from "./routing.js";
 
@@ -65,6 +65,7 @@ interface WireMessage {
 
 export class AnthropicProvider implements LlmProvider {
   id = "anthropic";
+  readonly concurrentRequests: boolean;
   private baseUrl: string;
   private apiKey?: string;
   private defaultModel: string;
@@ -79,6 +80,7 @@ export class AnthropicProvider implements LlmProvider {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     // Checked before the key is stored: requests send it to this endpoint.
     assertProviderEndpoint(this.baseUrl);
+    this.concurrentRequests = takesConcurrentRequests(this.id, this.baseUrl);
     this.apiKey = opts.apiKey;
     this.defaultModel = opts.defaultModel ?? "claude-sonnet-4-5";
     this.maxTokens = validateMaxTokens(opts.maxTokens) ?? DEFAULT_MAX_TOKENS;

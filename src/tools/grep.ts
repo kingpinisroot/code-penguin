@@ -1,12 +1,11 @@
 import { readBoundedFile } from "../util/fsx.js";
 import { relativeInside } from "../util/pathContainment.js";
 import path from "node:path";
-import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { displayToolPath, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, isReadOnly, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { displayToolPath, readTextEntries, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, isReadOnly, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 import { SandboxManager } from "../sandbox/manager.js";
-import { SandboxFailure } from "../sandbox/contract.js";
+import { SandboxFailure, type SandboxExecution } from "../sandbox/contract.js";
 
 export interface GrepArgs {
   pattern: string;
@@ -48,8 +47,8 @@ export const grepSpec: ToolSpec = {
 
 const GREP_TIMEOUT_MS = 10_000;
 const MAX_GREP_STDOUT_CHARS = 4 * 1024 * 1024;
-/** Bubblewrap started, but the sandbox has no ripgrep. Other `bwrap:` errors are setup failures. */
-const RIPGREP_MISSING = /^bwrap:\s+execvp\s+rg:\s+No such file or directory\b/i;
+/** The shell's exit code for a missing program: the sandbox started but has no ripgrep. */
+const PROGRAM_MISSING = 127;
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -72,7 +71,8 @@ function ripgrepSearch(
   const relativeRoot = relativeInside(workspace, rootAbs);
   // Read roots are mounted at their host path, while the project is /workspace.
   const searchRoot = sandboxed && relativeRoot !== undefined ? path.join(resultRoot, relativeRoot) : rootAbs;
-  return new Promise((resolve, reject) => {
+  let settled: SandboxExecution["settled"];
+  return new Promise<{ matches: GrepMatch[]; truncated: boolean } | null>((resolve, reject) => {
     const args = [
       "--json",
       "--no-messages",
@@ -84,6 +84,7 @@ function ripgrepSearch(
     ];
     void sandbox.execute("rg", args, workspace, env, "ignore", signal).then((execution) => {
       const proc = execution.child;
+      settled = execution.settled;
       const enforcement = execution.enforcement;
       const abort = setTimeout(() => proc.kill("SIGKILL"), GREP_TIMEOUT_MS);
       const cancel = () => proc.kill("SIGKILL");
@@ -116,9 +117,12 @@ function ripgrepSearch(
           reject(new DOMException("The operation was aborted", "AbortError"));
           return;
         }
+        if (sandboxed && code === PROGRAM_MISSING) {
+          resolve(null);
+          return;
+        }
         if (sandboxed && stderr.trim().startsWith("bwrap:")) {
-          if (RIPGREP_MISSING.test(stderr.trim())) resolve(null);
-          else reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
+          reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
           return;
         }
         if (!outputTruncated && code !== 0 && code !== 1) {
@@ -157,7 +161,7 @@ function ripgrepSearch(
       else if (error instanceof SandboxFailure && (error.kind === "runtime-unavailable" || error.kind === "backend-unavailable")) resolve(null);
       else reject(error);
     });
-  });
+  }).finally(() => settled?.());
 }
 
 async function fallbackSearch(
@@ -192,7 +196,7 @@ async function fallbackSearch(
     if (matches.length >= cap) return;
     let dirents;
     try {
-      dirents = await fsp.readdir(abs, { withFileTypes: true });
+      dirents = await readTextEntries(abs);
     } catch (error) {
       // The search target itself can be a file.
       if (abs === rootAbs && (error as NodeJS.ErrnoException).code === "ENOTDIR") await searchFile(abs);

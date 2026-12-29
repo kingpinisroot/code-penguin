@@ -24,13 +24,14 @@ const ANTIGRAVITY_ROOTS = [".agents", ".agent", "_agents", "_agent"];
 const CONTROL_FILES = [
   ".mcp.json", ".claude/settings.json", ".claude/settings.local.json",
   "opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc", ".opencode/package.json",
-  ".gemini/settings.json",
+  ".gemini/settings.json", ".muse/settings.json",
   ...ANTIGRAVITY_ROOTS.flatMap((root) => ["agents", "hooks", "mcp_config", "plugins", "rules", "skills", "workflows"]
     .map((name) => `${root}/${name}.json`)),
 ];
 const CONTROL_FOLDERS = [
   ".claude/agents", ".claude/commands", ".claude/hooks", ".claude/skills", ".claude/workflows",
   ".codex",
+  ".muse/agents", ".muse/hooks", ".muse/plugins", ".muse/skills",
   ...["agent", "agents", "command", "commands", "mode", "modes", "plugin", "plugins", "tool", "tools", "skill", "skills"]
     .map((name) => `.opencode/${name}`),
   ...ANTIGRAVITY_ROOTS.flatMap((root) => ["agents", "hooks", "plugins", "skills", "workflows"].map((name) => `${root}/${name}`)),

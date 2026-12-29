@@ -2,7 +2,10 @@ import type { TrustReview } from "../config/trust-review.js";
 import type { ProjectTrustState as FolderTrustState } from "../config/trust.js";
 import type { ApiRequest } from "./api-client.js";
 import type { ApprovalMode, PermissionPreset, ShellMode } from "./permissions.js";
-import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn } from "./renderer-types.js";
+import type { ButtonFn, DomQuery, ElFn, FieldFn, IconFn, ModalFn, NoticeFn, RuntimeDescriptor } from "./renderer-types.js";
+import { feedDockTrust } from "./request-dock-ui.js";
+import { bindSandboxChip, syncSandboxChip } from "./sandbox-chip-ui.js";
+import { DEFAULT_ACCENT } from "./theme.js";
 import { mountTrustReview, type TrustReviewScope } from "./trust-review-ui.js";
 
 type PresetRow = [id: PermissionPreset, label: string, symbol: string, description: string];
@@ -45,13 +48,17 @@ interface PermissionsState {
   view: string;
   draftRuntime?: string;
   catalog?: unknown;
+  runtimes?: RuntimeDescriptor[];
 }
 
-/** What the folder's trust means. Antigravity's CLI has no switch for project files (SECURITY.md), so nothing here may promise otherwise. */
+const museTrustNotice = "Penguin omits --trust-workspace, but Muse Code still honors folders trusted in " +
+  "$XDG_CONFIG_HOME/muse/trust.json (or ~/.config/muse/trust.json when XDG_CONFIG_HOME is unset).";
+
+/** What the folder's trust means, including the limits of vendor controls (SECURITY.md). */
 export function trustDescription(trust?: ProjectTrustState | null): string {
   if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled. " +
     "Claude Code also skips the project’s CLAUDE.md, Codex and OpenCode its AGENTS.md. " +
-    "Antigravity is the exception: its CLI decides itself what it loads from the project.";
+    "Antigravity decides for itself what it loads from the project. " + museTrustNotice;
   if (trust.review) return "This project’s hooks, tools or permission settings changed since you trusted it. No agent starts here until you review them.";
   const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
     : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
@@ -63,6 +70,7 @@ export function trustBannerText(trust: ProjectTrustState | null | undefined, run
   if (!trust) return "";
   if (trust.review) return "Project settings changed · Agents wait for your review.";
   if (trust.trusted) return "";
+  if (runtime === "muse") return "Untrusted workspace · " + museTrustNotice;
   return "Untrusted workspace · " + (runtime === "antigravity"
     ? "Antigravity can still load this project’s hooks, tools and settings. Code Penguin cannot prevent that."
     : "Project settings are restricted.");
@@ -212,6 +220,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
       switch (runtime) {
         case "codex": return "Codex runs without a sandbox (danger-full-access) and approves tool requests automatically.";
         case "opencode": return "OpenCode keeps its own rules and Penguin allows ACP permission requests automatically. No OS sandbox.";
+        case "muse": return "Muse Code runs without a sandbox (--disable-sandbox, allowAll) and allows ACP tool permissions automatically.";
         case "antigravity": return "Antigravity runs without a sandbox (--dangerously-skip-permissions) and allows ACP tool permissions automatically.";
         case "claude": return "Claude Code bypasses permissions (bypassPermissions). No OS sandbox.";
         default: return "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.";
@@ -222,10 +231,31 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
       return permissionShell(preset) === "read-only" ? "Codex sandbox: read-only. Commands see only the project."
         : "Codex sandbox: workspace-write. Commands see and change only the project.";
     }
-    if (preset === "custom" && (runtime === "claude" || runtime === "opencode")) {
+    if (preset === "custom" && (runtime === "claude" || runtime === "opencode" || runtime === "muse")) {
       return permissionNote(permissionShell(preset));
     }
-    // Shell commands of Claude Code, OpenCode and Antigravity run in Penguin's sandbox (PENGUIN_SHELL_RUNTIMES) when it is available.
+    if (runtime === "muse") {
+      const trust = shownTrust ?? state.boot?.trust;
+      const reviewPending = Boolean(trust?.review);
+      const trusted = trust?.trusted === true && !reviewPending;
+      const rules = "Muse Code applies its own permission rules first and asks Penguin before unmatched tools. ";
+      if (preset === "read-only") {
+        return "Muse disables writes, its built-in shell and sandbox network access (--disable-write --disable-shell --sandbox-network restricted). " +
+          rules + (reviewPending
+            ? "Changed project settings are waiting for your review; no agent starts and Penguin’s shell is withheld until you review them."
+            : trusted
+              ? "Commands run without approval in Penguin’s read-only sandbox when available. Otherwise no shell commands run."
+              : "Penguin’s shell is not attached in untrusted workspaces, so no shell commands run.");
+      }
+      if (reviewPending) {
+        return rules + "Changed project settings are waiting for your review; no agent starts and Penguin’s shell is withheld until you review them.";
+      }
+      return rules + (trusted
+        ? "When Penguin’s sandbox is available, Muse disables its built-in shell (--disable-shell) and commands run in Penguin’s sandbox. Otherwise "
+        : "Penguin’s shell is not attached in untrusted workspaces. ") +
+        "Muse keeps its own sandboxed shell and asks Penguin before unmatched commands.";
+    }
+    // Eligible runtimes use Penguin's shell when its sandbox is available.
     const sandboxedShell = preset === "read-only"
       ? "Shell commands run in Penguin’s read-only sandbox without approval. "
       : "Shell commands run in Penguin’s sandbox, limited to the project, without approval. ";
@@ -266,12 +296,19 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
 
   function renderTrust(trust?: ProjectTrustState | null) {
     shownTrust = trust;
-    renderTrustBanner();
     $("review-trust").textContent = trust?.review ? "Review changes" : "Review trust";
     $("settings-trust").textContent = trustDescription(trust);
     $("project-trust").textContent = trust?.review ? "Review changes" : trust?.trusted ? "Trusted" : "Review trust";
     $("project-trust").dataset.trusted = String(Boolean(trust?.trusted && !trust.review));
     $("project-trust").title = trustDescription(trust);
+    const restricted = !trust?.trusted || Boolean(trust.review);
+    $("project-card").dataset.trust = restricted ? "restricted" : "trusted";
+    feedDockTrust(trust && restricted ? { projectId: activeProject()?.id ?? null, state: trust.review ? "review" : "untrusted" } : null);
+    if (state.boot) renderPermission();
+    else {
+      renderTrustBanner();
+      syncSandboxChip();
+    }
   }
 
   const { reviewTrust } = mountTrustReview({ $, el, button, modal, notice, request, reloadBoot, manageFolders: () => manageFolders() });
@@ -376,7 +413,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
         // Drop waiting autosaves and let sent ones finish, so none can write the old values back.
         await Promise.all([deps.renderAppearance.cancel(), deps.agentForm.cancel(), deps.composerForm.cancel(), deps.notificationForm.cancel(), manualForms.get("prompt-settings")!.settled()]);
         try {
-          await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: "green", systemColor: "penguin", density: "normal", palette: {} });
+          await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: DEFAULT_ACCENT, systemColor: "penguin", density: "normal", palette: {} });
           await deps.renderAppearance.themes.reset();
           await request("/api/preferences", "PUT", { kind: "composer", enterToSend: "true", duringRunMode: "queue", queueAfterRun: "true" });
           await request("/api/preferences", "PUT", { kind: "notifications" });
@@ -455,6 +492,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
 
   function renderPermission() {
     renderTrustBanner();
+    syncSandboxChip();
     const active = activePermissionPreset();
     $("ultracode-note").textContent = "Claude plans and runs several agents for larger tasks. Uses your plan limits faster." +
       (active === "read-only" ? " Ultracode stays off under Read Only." : "");
@@ -564,6 +602,16 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
   }
 
   $("picker-permission").onclick = openSecuritySettings;
+
+  bindSandboxChip({
+    chip: $("sandbox-status"),
+    next: () => state.boot ? {
+      permission: { shell: permissionShell(activePermissionPreset()) },
+      runtime: state.runtimes?.find(({ id }) => id === activeRuntime()),
+      trust: shownTrust ? { trusted: Boolean(shownTrust.trusted), review: shownTrust.review } : null,
+    } : null,
+    runtime: wanted => state.runtimes?.find(({ id }) => id === wanted),
+  });
 
   return {
     permissionPresets, defaultPermissionPreset, activePermissionPreset, permissionShell,

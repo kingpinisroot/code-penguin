@@ -79,7 +79,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
     assert.equal((await send("/api/run", "POST", {}, { Origin: "https://example.invalid" })).status, 403);
     const boot = await (await send("/api/bootstrap")).json();
     assert.equal(boot.workspace, workspace);
-    assert.deepEqual(boot.appearance, { theme: "system", accent: "green", systemColor: "penguin" });
+    assert.deepEqual(boot.appearance, { theme: "system", accent: "blue", systemColor: "penguin" });
     assert.equal(boot.defaults.cliProvider, "openai-compatible");
     assert.ok(boot.agents.some((agent) => agent.name === "explore"));
 

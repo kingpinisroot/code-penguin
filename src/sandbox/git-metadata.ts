@@ -8,6 +8,8 @@
 // commits and hook execution behave as in a terminal.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { gitSettings } from "./host-git.js";
+import { pathText } from "./path-bytes.js";
 
 /** Git LFS installs these locally; they are kept with their standard values only. */
 export const LFS_FILTER: Readonly<Record<string, string>> = Object.freeze({
@@ -32,6 +34,27 @@ export interface SanitizedConfig {
   entries: Array<[string, string]>;
   /** `core.hooksPath` as written, when set: the caller protects the folder it names. */
   hooksPath?: string;
+  layout: RepositoryLayout;
+}
+
+/** What a repository's own config file says about the repository as a whole. */
+export interface RepositoryLayout {
+  bare?: boolean;
+  /** `core.worktree` as written, relative to the Git folder. */
+  worktree?: string;
+  /** How references are stored; Git's default is "files". */
+  refStorage?: string;
+  /** Whether each worktree has its own config file. */
+  worktreeConfig?: boolean;
+}
+
+const isTrue = (value: string | undefined) => value !== undefined && /^(?:true|yes|on|0*1)$/i.test(value.trim());
+
+function layoutOf(entries: ReadonlyArray<readonly [string, string]>): RepositoryLayout {
+  const last = (key: string) => entries.findLast(([name]) => name === key)?.[1];
+  const worktree = last("core.worktree"), refStorage = last("extensions.refstorage");
+  return { bare: isTrue(last("core.bare")), worktreeConfig: isTrue(last("extensions.worktreeconfig")),
+    ...(worktree === undefined ? {} : { worktree }), ...(refStorage === undefined ? {} : { refStorage }) };
 }
 
 const withoutCredentials = (value: string) => value.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1");
@@ -89,18 +112,20 @@ export async function sanitizedGitConfig(content: Buffer, signal?: AbortSignal):
 }
 
 function parseSanitized(content: Buffer, signal?: AbortSignal): Promise<SanitizedConfig> {
-  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C", GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null", HOME: "/nonexistent" };
+  const { executable, env: settings } = gitSettings();
+  const env: NodeJS.ProcessEnv = { LANG: "C", GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null", HOME: "/nonexistent", ...settings };
   return new Promise((resolve, reject) => {
-    const child = execFile("git", ["config", "--file", "-", "--no-includes", "--null", "--list"],
-      { env, timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, ...(signal ? { signal } : {}) },
+    const child = execFile(executable, ["config", "--file", "-", "--no-includes", "--null", "--list"],
+      // Git reads the configuration around its working directory first and fails when that has a mistake.
+      { cwd: "/", env, encoding: "buffer", timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, ...(signal ? { signal } : {}) },
       (error, stdout) => {
         // An empty or unreadable file yields an empty config: Git inside the sandbox then sees no settings.
         if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
           reject(new Error("Git is needed to prepare the sandbox for this repository."));
           return;
         }
-        const entries = error ? [] : parseConfigList(String(stdout));
+        const entries = error ? [] : parseConfigList(pathText(stdout));
         const kept: Array<[string, string]> = [];
         let hooksPath: string | undefined;
         for (const [key, value] of entries) {
@@ -108,7 +133,7 @@ function parseSanitized(content: Buffer, signal?: AbortSignal): Promise<Sanitize
           const allowed = keep(key, value);
           if (allowed !== undefined) kept.push([key, allowed]);
         }
-        resolve(Object.freeze({ entries: Object.freeze(kept) as Array<[string, string]>, ...(hooksPath ? { hooksPath } : {}) }));
+        resolve(Object.freeze({ entries: Object.freeze(kept) as Array<[string, string]>, ...(hooksPath ? { hooksPath } : {}), layout: layoutOf(entries) }));
       });
     child.stdin?.on("error", () => undefined);
     child.stdin?.end(content);

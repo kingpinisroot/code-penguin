@@ -8,6 +8,7 @@ import fs from "node:fs";
 import { VERSION } from "./version.js";
 import { isContextLimitError } from "./llm/errors.js";
 import { DEFAULT_SUBAGENTS } from "./subagents/index.js";
+import { removeLeftovers } from "./sandbox/stand-ins.js";
 import { activateProject, importDesktopProjects, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry } from "./projects/index.js";
 import { runApplicationHost } from "./application/host.js";
 import {
@@ -128,6 +129,9 @@ export async function main(opts: MainOptions = {}): Promise<number> {
     env: opts.env ?? process.env,
     desktop: opts.desktop,
   };
+
+  // What a killed Penguin left in projects; never holds up the command.
+  if (!["", "help", "version"].includes(ctx.command)) void removeLeftovers().catch(() => undefined);
 
   try {
     return await dispatch(ctx);

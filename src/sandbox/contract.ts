@@ -1,5 +1,6 @@
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
+import type { DenyRules } from "./deny-rules.js";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
 
 export type EnforcementStatus = "full" | "partial" | "unavailable";
@@ -39,6 +40,13 @@ export interface SandboxExecution {
   child: SandboxProcess;
   enforcement: EnforcementReport;
   completion: Promise<ProcessCompletion>;
+  warnings?: readonly string[];
+  failureWarnings?: readonly string[];
+  /**
+   * After the command: resolves once none of its processes is left and Git's files are as they should be, usually within
+   * a few milliseconds and at the latest after two seconds, with what to tell about that.
+   */
+  settled?: () => Promise<readonly string[]>;
 }
 
 export interface SandboxRequest {
@@ -48,6 +56,9 @@ export interface SandboxRequest {
   env: NodeJS.ProcessEnv;
   stdin: "ignore" | "pipe";
   signal?: AbortSignal;
+  onWarning?: (warning: string, onlyOnFailure?: boolean) => void;
+  /** Called when the command starts, with the promise behind `SandboxExecution.settled`. */
+  onStart?: (settled: Promise<readonly string[]>) => void;
   toolEnvironment?: NodeJS.ProcessEnv;
   runtimeMounts?: readonly RuntimeMount[];
   runtimeLinks?: readonly RuntimeLink[];
@@ -66,6 +77,8 @@ export interface SandboxPolicy {
   readonly runtimeExecutables: readonly string[];
   readonly allowExternalMcp: boolean;
   readonly required: readonly string[];
+  /** The rules behind `isPathDenied`, as data for the workspace scan's worker thread. */
+  readonly denyRules: DenyRules;
   isPathDenied(absolute: string, relative?: string): boolean;
 }
 
@@ -77,7 +90,7 @@ export interface SandboxProvider {
 
 export class SandboxFailure extends Error {
   constructor(readonly kind: SandboxFailureKind, message: string, readonly enforcement?: EnforcementReport) {
-    super(message);
+    super(message.toWellFormed());
     this.name = "SandboxFailure";
   }
 }

@@ -1,4 +1,5 @@
 import { defaults } from "./settings-models-ui.js";
+import { mountSettingsSearch, ownText, recentSettings } from "./settings-search.js";
 import type { ButtonFn, DomQuery, ElementText, ElFn, IconFn, Notice } from "./renderer-types.js";
 export { mountModelAtelier } from "./settings-models-ui.js";
 export { mountCatalog } from "./settings-catalog-ui.js";
@@ -16,19 +17,6 @@ interface SaveTracker {
 }
 type Timer = ReturnType<typeof setTimeout> | number;
 type FormField = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
-/** Whatever the search lists: a field, a button, a disclosure or a `data-search` element. */
-type SearchControl = HTMLElement & Partial<Pick<HTMLInputElement, "labels" | "name">>;
-
-/** One search result. `name` ranks above `title`, which can carry the group's legend. */
-interface SearchHit {
-  title: string;
-  name: string;
-  section: string;
-  weight: number;
-  terms: string;
-  run(): void;
-}
-
 /** Something searchable that is not a setting itself, such as a model or an MCP server. */
 export interface SettingsEntity {
   title: string;
@@ -130,22 +118,19 @@ const scopes: Record<string, [label: string, description: string]> = {
   chat: ["This chat", "Saved with the current chat. Overrides the global default."],
   device: ["Device", "Saved in this window’s local storage. It is not part of your profile."],
 };
-const filterInfo: Array<[token: string, description: string]> = [
-  ["@modified", "Changed from the default"], ["@global", "Applies to every project"], ["@project", "Applies to one project"],
-  ["@chat", "Applies to one chat"], ["@device", "Applies to this device"], ["@needs-attention", "Needs an action from you"],
-  ["@advanced", "Advanced and diagnostics"], ["@theme", "Theme and colors"], ["@model", "Models and providers"],
-  ["@mcp", "MCP servers"], ["@skill", "Skills"], ["@plugin", "Plugins"],
-];
-const recentsKey = "penguin.settingsRecents";
-
 export function mountSettings({ $, show, button, el, icon, onNavigate, navigate, copy, notice, entities, facts, origin, native, resets, reveal }: SettingsDeps) {
   const layout = document.querySelector<HTMLElement>(".settings-layout")!;
   const nav = $("settings-categories");
   const items = [...nav.querySelectorAll<HTMLElement>("[data-settings]")];
   const panels = [...document.querySelectorAll<HTMLElement>("[data-settings-panel]")];
-  const search = $<HTMLInputElement>("settings-search");
-  const results = $("settings-results");
   const detail = document.querySelector<HTMLElement>(".settings-detail")!;
+  // Parts of a page that sit beside .settings-detail, such as the appearance drawer.
+  const homes = [...layout.querySelectorAll<HTMLElement>(":scope > [data-settings-home]")];
+  const rootsOf = (panel: HTMLElement) => [panel, ...homes.filter(home => home.dataset.settingsHome === panel.dataset.settingsPanel)];
+  const roots = [detail, ...homes];
+  const all = (selector: string) => roots.flatMap(root => [...root.querySelectorAll<HTMLElement>(selector)]);
+  const pageOf = (node: Element) => node.closest<HTMLElement>("[data-settings-panel]")?.dataset.settingsPanel
+    ?? node.closest<HTMLElement>("[data-settings-home]")?.dataset.settingsHome;
   const anchors = $("settings-anchors");
   const popover = $("setting-popover");
   const panelFor = (key: string) => panels.find(panel => panel.dataset.settingsPanel === key);
@@ -155,7 +140,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
 
   // ---- Pages -------------------------------------------------------------
   function subsections(panel: HTMLElement) {
-    return [...panel.querySelectorAll<HTMLElement>("[data-subsection]")].filter(section => !section.hidden);
+    return rootsOf(panel).flatMap(root => [...root.querySelectorAll<HTMLElement>("[data-subsection]")]).filter(section => !section.hidden);
   }
 
   const spy = new IntersectionObserver(entries => {
@@ -240,10 +225,11 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   let scopeChoice = "all";
   function renderScopes(panel: HTMLElement) {
     const host = $("settings-scope-filter");
-    const blocks = [...panel.querySelectorAll<HTMLElement>(".section-block, [data-scope-strip]")].filter(block => !block.hidden);
+    const blocks = rootsOf(panel).flatMap(root => [...root.querySelectorAll<HTMLElement>(".section-block, [data-scope-strip]")])
+      .filter(block => !block.hidden);
     const present = [...new Set(blocks.map(scopeOf).filter(Boolean) as string[])];
     const choices: Array<[value: string, text: string]> = [...(present.length > 1 ? present.map((key): [string, string] => [key, scopes[key][0]]) : []),
-      ...(panel.querySelector("[data-modified]") ? [["modified", "Changed"] as [string, string]] : [])];
+      ...(rootsOf(panel).some(root => root.querySelector("[data-modified]")) ? [["modified", "Changed"] as [string, string]] : [])];
     host.hidden = !choices.length;
     const apply = (value: string) => {
       scopeChoice = value;
@@ -268,7 +254,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   // ---- Setting IDs ---------------------------------------------------------
-  const settingNodes = () => [...detail.querySelectorAll<HTMLElement>("[data-setting-id]")];
+  const settingNodes = () => all("[data-setting-id]");
   // "section.anchor" wins. Anchors that moved to another page still resolve by
   // their last part, so every link from an earlier version keeps working.
   function settingNode(section: string, anchor: string): HTMLElement | null {
@@ -290,7 +276,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   function flash(node: Element) {
-    for (const previous of detail.querySelectorAll(".setting-target")) previous.classList.remove("setting-target");
+    for (const previous of all(".setting-target")) previous.classList.remove("setting-target");
     node.classList.add("setting-target");
     setTimeout(() => node.classList.remove("setting-target"), 1600);
   }
@@ -313,7 +299,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     const key = sectionKey(section);
     if (!key) return;
     const node = anchor ? settingNode(key, anchor) : null;
-    const home = node?.closest<HTMLElement>("[data-settings-panel]")?.dataset.settingsPanel ?? key;
+    const home = (node && pageOf(node)) ?? key;
     select(home, restoring);
     if (!node) return home;
     if (node.dataset.subsection === anchor) {
@@ -336,8 +322,8 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   function nameOf(node: HTMLElement) {
     const legend = node.querySelector("legend");
     const own = node.querySelector("label");
-    return (legend?.textContent || (own && text(own)) || own?.textContent || node.dataset.label ||
-      node.querySelector("h2, summary") && text(node.querySelector("h2, summary")!) || node.dataset.settingId!).trim();
+    return (legend?.textContent || (own && ownText(own)) || own?.textContent || node.dataset.label ||
+      node.querySelector("h2, summary") && ownText(node.querySelector("h2, summary")!) || node.dataset.settingId!).trim();
   }
   const changed = (node: HTMLElement) => {
     const id = node.dataset.settingId!;
@@ -345,7 +331,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     return Object.hasOwn(defaults, id) && valueOf(node) !== undefined && valueOf(node) !== (defaults as Record<string, string | boolean>)[id];
   };
   function refreshModified() {
-    for (const node of detail.querySelectorAll<HTMLElement>(".setting[data-setting-id]")) {
+    for (const node of all(".setting[data-setting-id]")) {
       node.toggleAttribute("data-modified", changed(node));
     }
   }
@@ -442,34 +428,34 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     const chain = el("ol", undefined, "provenance-chain");
     const steps = ["Built-in default", ...(key === "device" ? ["This device"]
       : ["Configuration file", "Your profile", ...(key === "project" ? ["This project"] : []),
-        ...(block.querySelector("[data-scope-strip]") || ["models", "security"].includes(block.closest<HTMLElement>("[data-settings-panel]")!.dataset.settingsPanel!) ? ["This chat"] : [])])];
+        ...(block.querySelector("[data-scope-strip]") || ["models", "security"].includes(pageOf(block)!) ? ["This chat"] : [])])];
     chain.append(...steps.map(step => el("li", step)));
     const rows = el("dl", undefined, "provenance-values");
     for (const node of block.querySelectorAll<HTMLElement>(".setting[data-setting-id]")) {
       if (!Object.hasOwn(defaults, node.dataset.settingId!)) continue;
       rows.append(el("dt", nameOf(node)), el("dd", sourceText(node)));
     }
-    const id = block.dataset.settingId ?? block.closest<HTMLElement>("[data-settings-panel]")!.dataset.settingsPanel + "." + block.dataset.subsection;
+    const id = block.dataset.settingId ?? pageOf(block) + "." + block.dataset.subsection;
     openPopover(owner, title + " scope", [el("strong", title + " scope"), el("p", description, "muted"), chain,
       el("small", "Later entries override earlier ones.", "muted"), ...(rows.childElementCount ? [rows] : []), ...linkActions(id)]);
   }
 
-  for (const node of detail.querySelectorAll<HTMLElement>(".setting[data-setting-id]")) {
+  for (const node of all(".setting[data-setting-id]")) {
     const menu: HTMLButtonElement = button("", () => settingMenu(node, menu), "icon setting-menu");
     menu.append(icon("kebab"));
     menu.ariaLabel = menu.title = "Options for " + nameOf(node);
     menu.setAttribute("aria-haspopup", "dialog");
     node.append(menu);
   }
-  detail.addEventListener("click", event => {
+  for (const root of roots) root.addEventListener("click", event => {
     const chip = (event.target as Element).closest<HTMLElement>("[data-scope-chip]");
     if (chip) provenance(chip);
   });
-  for (const chip of detail.querySelectorAll<HTMLElement>("[data-scope-chip]")) {
+  for (const chip of all("[data-scope-chip]")) {
     chip.setAttribute("aria-haspopup", "dialog");
     chip.title = scopes[chip.dataset.scopeChip!][1];
   }
-  for (const type of ["input", "change"]) detail.addEventListener(type, () => refreshModified());
+  for (const root of roots) for (const type of ["input", "change"]) root.addEventListener(type, () => refreshModified());
 
   // ---- Save state -----------------------------------------------------------
   // Every form reports here. The rail shows the worst state, and page dots show
@@ -477,7 +463,8 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   // keep their fields, so only leaving the window needs a guard.
   const trackers = new Map<string, SaveTracker>();
   function setState(id: string, value: string, retry?: () => unknown, message?: string) {
-    const tracker = trackers.get(id) ?? { page: $<HTMLElement | null>(id)?.closest<HTMLElement>("[data-settings-panel]")?.dataset.settingsPanel } as SaveTracker;
+    const form = $<HTMLElement | null>(id);
+    const tracker = trackers.get(id) ?? { page: form ? pageOf(form) : undefined } as SaveTracker;
     Object.assign(tracker, { value, retry, message });
     trackers.set(id, tracker);
     renderSaveState();
@@ -684,137 +671,8 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   // ---- Search -----------------------------------------------------------------
-  // Hoisted: nameOf() already needs this while the setting menus are built at mount.
-  function text(node: Node) {
-    return [...node.childNodes].filter(child => child.nodeType === Node.TEXT_NODE)
-      .map(child => child.textContent!.trim()).join(" ").trim();
-  }
-
-  function recents(): string[] {
-    try {
-      const saved: unknown = JSON.parse(localStorage.getItem(recentsKey) ?? "[]");
-      return Array.isArray(saved) ? saved.filter(item => typeof item === "string" && /^[a-z-]+(\.[a-z0-9-]+)*$/.test(item)).slice(0, 5) : [];
-    } catch { return []; }
-  }
-  // Store destinations only. Search text may contain anything the user typed.
-  function remember(id: string) {
-    try { localStorage.setItem(recentsKey, JSON.stringify([id, ...recents().filter(item => item !== id)].slice(0, 5))); } catch { /* Private window. */ }
-  }
-
-  // Skip generated rows here; entities() supplies models, servers and skills.
-  const generated = "#model-hero, #model-chat-strip, #atelier-toolbar, #reasoning-matrix, #pricing-table, #fallback-list, #fallback-picker, .model-card, .refresh-diff, #settings-overview, #theme-grid, #theme-stage-facts, #role-meters, [data-catalog-host]";
-  function controlHits(filters: string[]) {
-    const hits: SearchHit[] = [];
-    for (const panel of panels) {
-      const key = panel.dataset.settingsPanel!;
-      const controls = panel.querySelectorAll<SearchControl>("input, select, textarea, summary, button:not([type=submit]), [data-search]");
-      for (const control of controls) {
-        if (control.closest(generated) || control.matches(".setting-menu, .scope, [data-discard]")) continue;
-        if (control.closest("#providers") && !control.matches("button")) continue;
-        const fieldLabel = control.labels?.[0];
-        const legend = control.closest("fieldset")?.querySelector("legend")?.textContent;
-        const heading = control.closest(".section-block")?.querySelector("h2");
-        const name = control.dataset.search || control.ariaLabel || (fieldLabel ? text(fieldLabel) || fieldLabel.textContent.trim() : text(control));
-        const title = [legend, name].filter(Boolean).join(" · ");
-        if (!title) continue;
-        const provider = control.closest("[data-provider-id]")?.querySelector("h3")?.textContent;
-        const setting = control.closest<HTMLElement>("[data-setting-id]");
-        const tags = [scopeOf(control), setting?.hasAttribute("data-modified") && "modified",
-          (key === "advanced" || control.closest("[data-subsection=diagnostics], #appearance-advanced, [data-setting-id='prompt.workflow-instructions']")) && "advanced",
-          setting?.dataset.settingId!.match(/^interface\.(?!density)/) && "theme", key === "models" && "model"];
-        if (!filters.every(filter => tags.includes(filter))) continue;
-        hits.push({ title, name, section: label(key) + (provider ? " · " + provider : ""), weight: 1,
-          terms: [key, pages[key].terms, title, heading && text(heading), control.name, control.id, provider].filter(Boolean).join(" "),
-          run: () => {
-            if (setting) remember(setting.dataset.settingId!);
-            navigate(key, setting?.dataset.settingId!.startsWith(key + ".") ? setting.dataset.settingId!.slice(key.length + 1) : undefined);
-            focusControl(control);
-          } });
-      }
-    }
-    return hits;
-  }
-
-  function score(hit: SearchHit, query: string, words: string[]) {
-    const name = hit.name.toLowerCase(), title = hit.title.toLowerCase();
-    if (!words.every(word => (title + " " + hit.terms.toLowerCase() + " " + hit.section.toLowerCase()).includes(word))) return 0;
-    const rank = !query ? 1 : name === query ? 100 : name.startsWith(query) ? 80 : title.includes(query) ? 60
-      : words.every(word => title.includes(word)) ? 50 : 20;
-    return rank + hit.weight;
-  }
-
-  // The narrow layouts show the search instead of the page while it is in use.
-  const syncSearching = () => layout.toggleAttribute("data-searching", !results.hidden || document.activeElement === search);
-
-  function find() {
-    const query = search.value.toLowerCase().trim();
-    const parts = query.split(/\s+/).filter(Boolean);
-    const filters = parts.filter(part => part.startsWith("@")).map(part => part.slice(1));
-    const words = parts.filter(part => !part.startsWith("@"));
-    const plain = words.join(" ");
-    results.replaceChildren();
-    results.hidden = !query;
-    syncSearching();
-    nav.hidden = Boolean(query);
-    $("settings-count").textContent = "";
-    if (!query) return;
-    const pageHits: SearchHit[] = filters.length ? [] : items.map(item => {
-      const key = item.dataset.settings!;
-      const names = Object.keys(aliases).filter(name => aliases[name] === key).join(" ");
-      return { title: label(key), name: label(key), section: pages[key].group || "Settings", weight: 0,
-        terms: pages[key].terms + " " + names, run: () => navigate(key) };
-    });
-    const entityHits = entities().filter(item => filters.every(filter => item.tags.includes(filter)))
-      .map(item => ({ title: item.title, name: item.title, section: item.section, weight: 0, terms: item.terms ?? "", run: item.run }));
-    const hits = [...controlHits(filters), ...pageHits, ...entityHits].map(hit => ({ hit, rank: score(hit, plain, words) }))
-      .filter(({ rank }) => rank > 0).sort((a, b) => b.rank - a.rank).slice(0, 60);
-    for (const { hit } of hits) {
-      const row = button(hit.title, () => { layout.dataset.page = "detail"; hit.run(); });
-      row.prepend(el("small", hit.section));
-      results.append(row);
-    }
-    const count = hits.length;
-    $("settings-count").textContent = count ? count + (count === 1 ? " result" : " results") : "No matching settings";
-    if (count) return;
-    results.append(
-      button("Clear search", () => { search.value = ""; find(); search.focus(); }),
-      ...(filters.length ? [button("Search without filters", () => { search.value = plain; find(); search.focus(); })] : []));
-  }
-
-  search.oninput = find;
-  search.onfocus = search.onblur = syncSearching;
-  search.onkeydown = event => {
-    if (event.key === "Enter") (results.firstElementChild as HTMLElement | null)?.click();
-    if (event.key === "ArrowDown" && results.firstElementChild) {
-      event.preventDefault();
-      (results.firstElementChild as HTMLElement).focus();
-    }
-    if (event.key === "Escape") { search.value = ""; find(); }
-  };
-  results.onkeydown = event => {
-    const step = ({ ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" } as Record<string, "nextElementSibling" | "previousElementSibling" | undefined>)[event.key];
-    if (!step) return;
-    event.preventDefault();
-    ((document.activeElement![step] ?? search) as HTMLElement).focus();
-  };
-  $("settings-filter-menu").replaceChildren(...filterInfo.map(([token, description]) => {
-    const item = button("", () => {
-      $("settings-filter-menu").hidePopover();
-      const tokens = search.value.split(/\s+/).filter(Boolean);
-      search.value = (tokens.includes(token) ? tokens.filter(part => part !== token) : [token, ...tokens]).join(" ") + " ";
-      find();
-      search.focus();
-    }, "popover-action");
-    item.append(el("code", token), el("small", description));
-    return item;
-  }));
-  $("settings-filter-menu").addEventListener("toggle", event => {
-    if (event.newState !== "open") return;
-    const box = $("settings-filter").getBoundingClientRect();
-    const menu = $("settings-filter-menu");
-    menu.style.left = Math.max(8, Math.min(box.left, innerWidth - menu.offsetWidth - 8)) + "px";
-    menu.style.top = box.bottom + 4 + "px";
-  });
+  const { find, search } = mountSettingsSearch({ $, el, button, layout, nav, items, panels, rootsOf, pages, aliases, label, scopeOf,
+    focusControl, navigate, entities });
 
   // ---- Overview ---------------------------------------------------------------
   function renderOverview() {
@@ -852,7 +710,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
       return row;
     })));
     blocks.push(board);
-    const modified = [...detail.querySelectorAll<HTMLElement>(".setting[data-modified]")];
+    const modified = all(".setting[data-modified]");
     const row = (node: HTMLElement, kind: string) => {
       const id = node.dataset.settingId!;
       const key = id.slice(0, id.indexOf("."));
@@ -861,7 +719,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
       link.append(el("span", nameOf(node)), el("small", label(key)), icon("right"));
       return link;
     };
-    const visited = recents().map(id => settingNodes().find(node => node.dataset.settingId === id)).filter(Boolean) as HTMLElement[];
+    const visited = recentSettings().map(id => settingNodes().find(node => node.dataset.settingId === id)).filter(Boolean) as HTMLElement[];
     if (visited.length) blocks.push(section("recent", "Recently opened", visited.map(node => row(node, "recent"))));
     if (modified.length) blocks.push(section("modified", "Changed from default", modified.map(node => row(node, "modified"))));
     const host = $("settings-overview");
@@ -878,7 +736,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     const key = sectionKey(section);
     const node = key && anchor ? settingNode(key, anchor) : null;
     if (!node) return { section: key ?? section, anchor };
-    return { section: node.closest<HTMLElement>("[data-settings-panel]")!.dataset.settingsPanel!, anchor };
+    return { section: pageOf(node)!, anchor };
   }
 
   return {

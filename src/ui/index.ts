@@ -63,6 +63,8 @@ export interface UiEvent {
   type: UiEventType;
   data?: UiEventData;
   ts?: number;
+  /** The helper this event comes from, for renderers that print nested events in one stream. */
+  agent?: { id: string; name: string };
 }
 
 export interface Ui {

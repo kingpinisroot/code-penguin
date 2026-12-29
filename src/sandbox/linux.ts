@@ -1,25 +1,35 @@
 import { measureSandboxSetup } from "../core/run-timing.js";
-import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { once } from "node:events";
 import { accessSync, constants, type BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { Readable, Writable } from "node:stream";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { nativeFs as fs } from "./native-fs.js";
+import { fsPath, listNames, pathText, readLink, realPath, realPathSync } from "./path-bytes.js";
 import { isInside as inside } from "../util/pathContainment.js";
-import { gitExecution, hookScriptsFolder, isGitFolder, realOf } from "./git-execution.js";
+import { isDenied, type DenyRules } from "./deny-rules.js";
+import { hookFolders, hookScriptsFolder, isGitFolder, placeOf, sandboxGitExecution, type GitExecution } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
+import { assertOutsideHostBins, requireHostGit } from "./host-git.js";
+import { GitRedirects, ignoreLines, isPlaceholder, type Repository } from "./git-redirects.js";
+import type { ExposedTrees, MountedPath } from "./exposed-trees.js";
+import type { WalkedFolders } from "./launch-check.js";
+import { BWRAP, holdSandbox, mountsInHostFolders, settle, type HeldSandbox, type LaunchRecord, type ToolChild } from "./launch.js";
+import type { HardlinkGroups } from "./link-masks.js";
+import { linkWarningText } from "./link-warnings.js";
+import { aliasesOfHidden, findLinkedGit, mountLinkedGit, readSmall, type BindRoot, type DenyCheck, type GitFolder, type Identity, type LinkedGit } from "./linked-git.js";
+import { MAX_LAUNCH_OPTIONS, type MountPlan } from "./mount-budget.js";
+import { isPrivateRuntime, MountViews, outermostMasks } from "./mount-views.js";
+import { workspaceScanner, type WorkspaceScanner } from "./workspace-scanner.js";
 
-const BWRAP = "/usr/bin/bwrap";
 const VISIBLE_WORKSPACE = "/workspace";
 const MAX_ENTRIES = 150_000;
-// Bounded parallelism for per-entry lstat calls: libuv serves them from a
-// small thread pool, so issuing one at a time leaves it mostly idle.
-const STAT_BATCH = 128;
+/** For all host folders next to the project together: toolchains and package caches are larger than projects. */
+const MAX_EXPOSED_ENTRIES = 500_000;
+/** Bubblewrap options besides mounts and masks: the command itself, parent folders, the start script. */
+const OTHER_OPTIONS = 300;
 
 export const LINUX_ISOLATION = {
   namespaces: ["user", "mount", "PID", "IPC", "UTS", "cgroup"],
@@ -32,35 +42,14 @@ function decodeMountPath(value: string): string {
   return value.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
 }
 
-// Linux x86_64 UAPI syscall numbers and classic BPF opcodes from linux/filter.h.
-function seccompFilter(): Buffer {
-  const ld = 0x20, jeq = 0x15, jset = 0x45, ret = 0x06;
-  const deny = 0x00050001, allow = 0x7fff0000, kill = 0x80000000;
-  const instructions = [
-    [ld, 0, 0, 4], [jeq, 1, 0, 0xc000003e], [ret, 0, 0, kill], // AUDIT_ARCH_X86_64
-    [ld, 0, 0, 0], [jset, 0, 1, 0x40000000], [ret, 0, 0, kill], // reject x32 ABI
-    ...[101, 248, 249, 250, 272, 298, 308, 321, 323, 425, 426, 427].flatMap((call) =>
-      [[jeq, 0, 1, call], [ret, 0, 0, deny]]),
-    [jeq, 0, 4, 41], // socket(); permit AF_INET and AF_INET6 only
-    [ld, 0, 0, 16], [jeq, 2, 0, 2], [jeq, 1, 0, 10], [ret, 0, 0, deny],
-    [ret, 0, 0, allow],
-  ];
-  const buffer = Buffer.alloc(instructions.length * 8);
-  for (const [index, [code, yes, no, value]] of instructions.entries()) {
-    buffer.writeUInt16LE(code, index * 8);
-    buffer.writeUInt8(yes, index * 8 + 2);
-    buffer.writeUInt8(no, index * 8 + 3);
-    buffer.writeUInt32LE(value, index * 8 + 4);
-  }
-  return buffer;
-}
-
 interface LinuxSandboxOptions {
   workspace: string;
   cwd: string;
   mode: Exclude<SandboxMode, "off">;
   network: SandboxNetwork;
   toolEnvironment?: NodeJS.ProcessEnv;
+  onWarning?: SandboxRequest["onWarning"];
+  onStart?: SandboxRequest["onStart"];
   signal?: AbortSignal;
   runtimeMounts?: readonly RuntimeMount[];
   runtimeLinks?: readonly RuntimeLink[];
@@ -75,16 +64,7 @@ interface LinuxSandboxOptions {
    * special files stay masked.
    */
   pluginReadRoots?: readonly string[];
-  denied: (absolute: string, relative: string) => boolean;
-}
-
-/**
- * /tmp is a private writable tmpfs; /proc, /dev, /sys and /run are kernel or
- * host interfaces that must not be exposed to an isolated shell.
- */
-function isPrivateRuntime(root: string): boolean {
-  return root === "/tmp" || root === "/" ||
-    ["/proc", "/dev", "/sys", "/run"].some((guard) => root === guard || inside(root, guard) || inside(guard, root));
+  denyRules: DenyRules;
 }
 
 /** Whether the sandbox mounts `root` (a real `.../plugins/<id>` path) read-only next to the real `workspace` path. */
@@ -95,8 +75,9 @@ export function mountsPluginRoot(root: string, workspace: string): boolean {
 }
 
 export async function dedicatedWorkspace(directory: string): Promise<string> {
-  const workspace = await fs.realpath(directory);
-  const userHome = await fs.realpath(homedir());
+  const workspace = await realPath(directory);
+  const userHome = await realPath(homedir());
+  assertOutsideHostBins(workspace);
   if (workspace.split("/").filter(Boolean).length < 2 || inside(workspace, userHome) ||
       ["/usr", "/etc", "/proc", "/sys", "/dev", "/run", "/bin", "/lib", "/lib64"].some((root) => inside(root, workspace))) {
     throw new Error("Choose a dedicated project directory outside system paths and the account home root.");
@@ -106,18 +87,22 @@ export async function dedicatedWorkspace(directory: string): Promise<string> {
 
 /**
  * Build the Bubblewrap arguments. `data` collects file contents that are mounted with `--ro-bind-data`:
- * the launcher passes them as pipes on the descriptors after `handles`, in order.
+ * the launcher supplies them on the descriptors after `handles`, in order. `record` receives what the check of the
+ * prepared sandbox needs.
  */
-export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: FileHandle[], data: string[] = []): Promise<string[]> {
+export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: FileHandle[], data: string[] = [],
+  scanner: WorkspaceScanner = workspaceScanner, record?: LaunchRecord): Promise<string[]> {
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("Linux amd64 is required for the Bubblewrap sandbox.");
   }
   const workspace = await dedicatedWorkspace(options.workspace);
-  const workspaceInfo = await fs.stat(workspace, { bigint: true });
+  requireHostGit();
+  const workspaceInfo = await fs.stat(fsPath(workspace), { bigint: true });
   if (!workspaceInfo.isDirectory()) throw new Error("The project must be a directory.");
-  const cwd = await fs.realpath(options.cwd);
-  if (!inside(workspace, cwd) || options.denied(workspace, ".")) throw new Error("The project or command working directory is protected.");
-  const mounts = (await fs.readFile("/proc/self/mountinfo", "utf8")).split("\n");
+  const cwd = await realPath(options.cwd);
+  const deniedPath: DenyCheck = (absolute, relative) => isDenied(options.denyRules, absolute) || isDenied(options.denyRules, relative);
+  if (!inside(workspace, cwd) || deniedPath(workspace, ".")) throw new Error("The project or command working directory is protected.");
+  const mounts = pathText(await fs.readFile("/proc/self/mountinfo")).split("\n");
   if (mounts.some((line) => {
     const target = decodeMountPath(line.split(" ")[4] ?? "");
     return path.isAbsolute(target) && target !== workspace && inside(workspace, target);
@@ -139,7 +124,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     const info = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
-    if (info?.isSymbolicLink()) args.push("--symlink", await fs.readlink(directory), directory);
+    if (info?.isSymbolicLink()) args.push("--symlink", await readLink(directory), directory);
     else if (info?.isDirectory()) args.push("--ro-bind", directory, directory);
   }
   for (const directory of ["/usr/local", "/usr/lib/wsl"]) {
@@ -153,200 +138,199 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     }
   }
   // Explicit owner-approved read roots. They are mounted before the workspace
-  // so a workspace nested inside a read root stays writable. Deny paths below
-  // a read root are masked again; basename deny rules cannot be enumerated for
-  // an arbitrary host tree and are enforced by the built-in tools instead.
+  // so a workspace nested inside a read root stays writable. The scan finds what
+  // the deny rules protect in them, as in the project; it is masked below.
   // The actual launcher passes its fd table. Keep each root pinned until
   // Bubblewrap takes over, including during the potentially long tree scan.
-  async function bindRoot(source: string, destination: string, expected: BigIntStats, writable = false) {
-    if ((!expected.isDirectory() && !expected.isFile()) || await fs.realpath(source) !== source) {
+  async function bindRoot(source: string, destination: string, expected: Identity, writable = false, mounts = args) {
+    if ((!expected.isDirectory() && !expected.isFile()) || await realPath(source) !== source) {
       throw new Error(`Unsafe sandbox mount source: ${source}`);
     }
     if (!handles) {
-      args.push(writable ? "--bind" : "--ro-bind", source, destination);
+      mounts.push(writable ? "--bind" : "--ro-bind", source, destination);
       return;
     }
-    const handle = await fs.open(source, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const handle = await fs.open(fsPath(source), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     const fd = 6 + handles.length;
     handles.push(handle);
     const info = await handle.stat({ bigint: true });
-    if (info.dev !== expected.dev || info.ino !== expected.ino || await fs.readlink(`/proc/self/fd/${handle.fd}`) !== source) {
+    if (info.dev !== expected.dev || info.ino !== expected.ino || await readLink(`/proc/self/fd/${handle.fd}`) !== source) {
       throw new Error("Sandbox mount changed during setup.");
     }
-    args.push(writable ? "--bind-fd" : "--ro-bind-fd", String(fd), destination);
+    mounts.push(writable ? "--bind-fd" : "--ro-bind-fd", String(fd), destination);
   }
+  const views = new MountViews();
   const readRoots: string[] = [];
+  /** Host folders and files mounted next to the project; the scan looks for protected files in all of them. */
+  const folders: MountedPath[] = [];
+  const files: MountedPath[] = [];
   for (const root of options.readPaths ?? []) {
     if (!path.isAbsolute(root)) continue;
     if (isPrivateRuntime(root)) {
       throw new Error(`sandbox.readPaths cannot contain ${root}: choose another directory so the sandbox's private runtime stays intact.`);
     }
-    if (inside(workspace, root) || options.denied(root, ".")) continue;
-    const info = await fs.lstat(root, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (inside(workspace, root) || deniedPath(root, ".")) continue;
+    const info = await fs.lstat(fsPath(root), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
     if (!info) continue;
     await bindRoot(root, root, info);
+    views.add(root, root);
     readRoots.push(root);
+    (info.isDirectory() ? folders : files).push({ host: root, dev: info.dev, ino: info.ino });
   }
-  const deferredReadOnly: string[] = [];
-  for (const denied of options.denyPaths ?? []) {
-    if (!path.isAbsolute(denied) || inside(workspace, denied)) continue;
-    const exposed = readRoots.some((root) => path.isAbsolute(root) && root !== "/" && inside(root, denied));
-    if (!exposed) continue;
-    const info = await fs.lstat(denied).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    if (!info) continue;
-    if (info.isSymbolicLink() || await fs.realpath(denied) !== denied || (!info.isFile() && !info.isDirectory())) {
-      throw new Error("Protected read-root path is unsafe or a symlink.");
-    }
-    if (info.isDirectory()) {
-      args.push("--tmpfs", denied);
-      // Defer --remount-ro on a masked ancestor (such as stateDirectory under a
-      // broad read root) until after pluginReadRoots mount onto that tmpfs.
-      if ((options.pluginReadRoots ?? []).some((root) => path.isAbsolute(root) && root !== denied && inside(denied, root))) {
-        deferredReadOnly.push(denied);
-      } else {
-        args.push("--remount-ro", denied);
-      }
-    } else if (info.isFile()) args.push("--ro-bind", "/dev/null", denied);
+  // Runtimes come before the project and its Git folders as well: a package can lie around them, and
+  // mounted later it would show again what those mounts hide.
+  mountRuntimes(options, readRoots, args);
+  for (const { source, destination, directory, dev, ino } of options.runtimeMounts ?? []) {
+    views.add(destination, source);
+    if (!inside(workspace, source)) (directory ? folders : files).push({ host: source, dev: BigInt(dev), ino: BigInt(ino) });
   }
+  const hostMasks = new Map<string, boolean>();
+  const pluginMounts: string[] = [];
+  const pluginRoots: string[] = [];
   // Plugin directories are the only state-directory paths a shell may see.
   // Each must be a real `.../plugins/<id>` directory; the state directory,
   // the plugins folder and the registry are never mounted.
-  // They are mounted after the read-root deny masks so a masked state
-  // directory under a broad read root cannot hide them.
   for (const root of options.pluginReadRoots ?? []) {
-    if (!mountsPluginRoot(root, workspace) || options.denied(root, ".")) continue;
-    const info = await fs.lstat(root, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (!mountsPluginRoot(root, workspace) || deniedPath(root, ".")) continue;
+    const info = await fs.lstat(fsPath(root), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
     if (!info?.isDirectory() || info.isSymbolicLink()) continue;
-    await bindRoot(root, root, info);
-    await maskPluginTree(root, info, args, options.denied, options.signal);
+    await bindRoot(root, root, info, false, pluginMounts);
+    pluginRoots.push(root);
+    await maskPluginTree(root, info, hostMasks, deniedPath, options.signal);
   }
-  for (const denied of deferredReadOnly) args.push("--remount-ro", denied);
   await bindRoot(workspace, VISIBLE_WORKSPACE, workspaceInfo, options.mode === "workspace-write");
+  views.add(VISIBLE_WORKSPACE, workspace);
+  const linked = await findLinkedGit(workspace, deniedPath);
+  if (linked) assertOutsideHostBins(linked.common.host);
+  // Its other worktrees and submodules stay hidden.
+  const covered = linked?.covered ?? [];
+  /** Hide a host path, wherever the sandbox shows it. A folder that holds an approved plugin becomes empty before the plugin is mounted. */
+  const aroundPlugins = new Set<string>();
+  const hide = (host: string, directory: boolean) => {
+    if (directory && (options.pluginReadRoots ?? []).some((root) => path.isAbsolute(root) && root !== host && inside(host, root))) aroundPlugins.add(host);
+    else hostMasks.set(host, directory);
+  };
 
-  let entries = 0;
+  /** At how many places the sandbox shows a host path, once the linked repository is mounted at its own path as well. */
+  const viewsOf = (host: string) => new Set([...views.placesOf(host), ...(linked && inside(linked.common.host, host) ? [host] : [])]).size;
+  const others = [...folders, ...(linked ? [linked.common, linked.admin] : [])];
+  const mountPlan: MountPlan = {
+    options: MAX_LAUNCH_OPTIONS - OTHER_OPTIONS - args.length - pluginMounts.length - 3 * Object.keys(options.toolEnvironment ?? {}).length,
+    // A runtime inside the project shows a part of it once more.
+    projectViews: Math.max(...[workspace, ...(options.runtimeMounts ?? []).map(({ source }) => source).filter((source) => inside(workspace, source))].map(viewsOf)),
+    exposedViews: Math.max(1, ...others.map(({ host }) => viewsOf(host))),
+  };
   const checkouts = new Set([workspace]);
   const gitFolders: Array<{ relative: string; names: string[] }> = [];
   const writableGit = options.mode === "workspace-write";
-  const hardlinks = new Map<string, { links: number; paths: string[] }>();
-  const directories = new Map<string, string[]>();
-  const masked = new Map<string, boolean>();
-  function mask(relative: string, directory: boolean) {
-    if (inside(path.join(workspace, relative), cwd)) throw new Error("The command working directory is protected.");
-    masked.set(relative, directory);
-    const mount = path.join(VISIBLE_WORKSPACE, relative);
-    if (directory) args.push("--tmpfs", mount, "--remount-ro", mount);
-    else args.push("--ro-bind", "/dev/null", mount);
-  }
-  async function maskProtected(entryPath: string, directory: string, expected: BigIntStats): Promise<void> {
-    const handle = await fs.open(entryPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
-      if (directory && error.code === "ENOENT") return;
-      throw error;
-    });
-    if (!handle) return;
-    try {
-      const current = await handle.stat({ bigint: true });
-      if (current.dev !== expected.dev || current.ino !== expected.ino) {
-        throw new Error("A project directory was replaced during sandbox setup. Retry when the directory is stable.");
-      }
-      // Keep directory traversal anchored to the inspected parent even if it is renamed.
-      const openedDirectory = `/proc/self/fd/${handle.fd}`;
-      const names = await fs.readdir(openedDirectory);
-      // A Git folder (.git, a bare or separate repository, a submodule's or a worktree's admin folder).
-      // Its own mount point cannot be renamed or replaced; its config and hooks are protected after the walk.
-      if (writableGit && isGitFolder(directory, names)) {
-        if (gitFolders.length >= MAX_GIT_FOLDERS) {
-          throw new Error(`The project holds more than ${MAX_GIT_FOLDERS} Git repositories; the sandbox cannot protect them all.`);
-        }
-        // The project folder itself (a bare repository) is already a mount point.
-        if (directory) await bindRoot(path.join(workspace, directory), path.join(VISIBLE_WORKSPACE, directory), current, true);
-        gitFolders.push({ relative: directory, names });
-      }
-      const relativePath = (name: string) => directory ? `${directory}/${name}` : name;
-      const children = names.map(relativePath);
-      for (let offset = 0; offset < names.length; offset += STAT_BATCH) {
-        const batch = names.slice(offset, offset + STAT_BATCH);
-        for (const name of batch) {
-          options.signal?.throwIfAborted();
-          if (++entries > MAX_ENTRIES) throw new Error("Workspace exceeds the sandbox inspection limit.");
-        }
-        // Editors and build tools may replace ordinary entries between readdir and lstat.
-        const stats = await Promise.all(batch.map((name) => fs.lstat(`${openedDirectory}/${name}`, { bigint: true })
-          .catch((error: NodeJS.ErrnoException) => {
-            if (error.code !== "ENOENT") throw error;
-          })));
-        for (const [index, name] of batch.entries()) {
-          const info = stats[index];
-          if (!info) continue;
-          const relative = relativePath(name);
-          const denied = options.denied(`${workspace}/${relative}`, relative);
-          if (info.isSymbolicLink()) {
-            if (denied) throw new Error(`Protected workspace path is a symlink: ${relative}`);
-            // An agent could swap a linked .git for a folder with its own hooks.
-            if (writableGit && name === ".git") throw new Error(`Git metadata in the project is a link and cannot be protected: ${relative}`);
-            continue;
-          }
-          // A .git file names the real Git folder; it stays as it is.
-          if (writableGit && name === ".git" && info.isFile() && !denied) {
-            if (info.nlink > 1n) throw new Error("Git metadata in the project has multiple hard links.");
-            checkouts.add(path.join(workspace, directory));
-            await bindRoot(path.join(workspace, relative), path.join(VISIBLE_WORKSPACE, relative), info);
-            continue;
-          }
-          if (denied || !info.isDirectory() && !info.isFile()) mask(relative, info.isDirectory());
-          else if (info.isDirectory()) await maskProtected(`${openedDirectory}/${name}`, relative, info);
-          else if (info.nlink > 1n) {
-            const key = `${info.dev}:${info.ino}`;
-            const group = hardlinks.get(key) ?? { links: Number(info.nlink), paths: [] };
-            group.paths.push(relative);
-            hardlinks.set(key, group);
-          }
-        }
-      }
-      directories.set(directory, children);
-    } finally {
-      await handle.close();
+  const visibleCwd = path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd));
+  let hiddenCwdStore: string | undefined;
+  let walked: WalkedFolders | undefined;
+  const hardlinks = await scanner.scan({
+    workspace, dev: workspaceInfo.dev, ino: workspaceInfo.ino, cwd, rules: options.denyRules, home: homedir(),
+    protectGit: writableGit, maxEntries: MAX_ENTRIES, maxGitFolders: MAX_GIT_FOLDERS,
+    exposed: exposedTrees(folders, files, linked, covered), maxExposedEntries: MAX_EXPOSED_ENTRIES,
+    mounts: mountPlan, ...(record ? { record: true } : {}),
+  }, options.signal, async (event) => {
+    if (event.kind === "walked") {
+      walked = event.folders;
+      return;
     }
-  }
-  await maskProtected(workspace, "", workspaceInfo);
-  const linkMasks = new Map<string, boolean>();
-  for (const { links, paths } of hardlinks.values()) {
-    if (links !== paths.length) for (const relative of paths) linkMasks.set(relative, false);
-  }
-  if (linkMasks.size > 1_000) {
-    // Per-file mounts are costly in dependency stores full of external hard links.
-    for (const [directory, children] of directories) {
-      if (!directory || !children.length || inside(path.join(workspace, directory), cwd) ||
-          !children.every((child) => linkMasks.has(child))) continue;
-      for (const child of children) linkMasks.delete(child);
-      linkMasks.set(directory, true);
+    if (event.kind === "hide") return hide(event.host, event.directory);
+    if (event.kind === "mask") {
+      const host = path.join(workspace, event.relative);
+      if (inside(host, cwd)) {
+        if (!event.gitObjects || !event.directory) throw new Error("The command working directory is protected.");
+        hiddenCwdStore = path.join(VISIBLE_WORKSPACE, event.relative);
+      }
+      hostMasks.set(host, event.directory);
+      return;
     }
-  }
-  for (const [relative, directory] of linkMasks) mask(relative, directory);
+    if (event.kind !== "git-folder" && event.kind !== "git-file") {
+      // Nothing hidden need matter to a command that succeeds, except that new Git objects cannot be written.
+      options.onWarning?.(linkWarningText(event), !(event.kind === "git-history-warning" && event.wholeStore));
+      return;
+    }
+    const { relative, dev, ino } = event;
+    const directory = event.kind === "git-folder";
+    if (event.kind === "git-file") checkouts.add(path.join(workspace, path.dirname(relative)));
+    // The project folder itself (a bare repository) is already a mount point.
+    if (relative) {
+      await bindRoot(path.join(workspace, relative), path.join(VISIBLE_WORKSPACE, relative),
+        { dev, ino, isDirectory: () => directory, isFile: () => !directory }, directory);
+    }
+    if (event.kind === "git-folder") gitFolders.push({ relative, names: event.names });
+  });
   const protectedGit: GitFolder[] = options.mode === "workspace-write" ? gitFolders.map(({ relative, names }) => {
     const host = path.join(workspace, relative);
     return { host, label: relative, names, ...(path.basename(host) === ".git" ? { top: path.dirname(host) } : {}) };
   }) : [];
   // A linked worktree (such as a worktree chat) needs its repository's Git folder, which lies outside the project.
-  protectedGit.push(...await mountLinkedGit(workspace, options, readRoots, bindRoot, args));
-  // A read-only folder mounted over the project shows the host's files again: hide the denied ones in it once more.
-  const bindProtected: BindRoot = async (source, destination, expected, writable) => {
-    await bindRoot(source, destination, expected, writable);
-    if (writable || !expected.isDirectory() || !inside(workspace, source)) return;
-    for (const [relative, directory] of [...masked]) if (inside(source, path.join(workspace, relative))) mask(relative, directory);
-  };
-  if (protectedGit.length || writableGit) {
-    await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, options.mode === "workspace-write", bindProtected, args, data, handles, options.signal);
+  if (linked) protectedGit.push(...await mountLinkedGit(workspace, linked, writableGit, readRoots, bindRoot, args, views));
+  for (const denied of options.denyPaths ?? []) {
+    if (!path.isAbsolute(denied) || inside(workspace, denied) || !views.placesOf(denied).length) continue;
+    const info = await fs.lstat(fsPath(denied)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!info) continue;
+    if (info.isSymbolicLink() || await realPath(denied) !== denied || (!info.isFile() && !info.isDirectory())) {
+      throw new Error("Protected read-root path is unsafe or a symlink.");
+    }
+    hide(denied, info.isDirectory());
   }
-  const currentWorkspace = await fs.lstat(workspace, { bigint: true });
+  // Apply every denial at every place that shows the path, including a checkout inside a linked Git or runtime mount.
+  const everywhere = new Map<string, boolean>();
+  for (const host of aroundPlugins) for (const visible of views.placesOf(host)) if (visible !== host) everywhere.set(visible, true);
+  for (const host of aroundPlugins) views.add(host);
+  for (const root of pluginRoots) views.add(root, root);
+  for (const [host, directory] of hostMasks) {
+    for (const visible of views.placesOf(host)) everywhere.set(visible, directory);
+    if (directory && (options.runtimeMounts ?? []).some(({ source, destination }) => source !== destination && inside(host, source))) {
+      throw new Error("Sandbox runtime is inside a protected directory.");
+    }
+  }
+  if (linked) {
+    const runtimes = (options.runtimeMounts ?? []).filter(({ source, destination }) => source !== destination).map(({ source }) => source);
+    for (const [visible, directory] of aliasesOfHidden(linked, views, runtimes)) everywhere.set(visible, directory);
+  }
+  const masked = outermostMasks(everywhere);
+  if (protectedGit.length || writableGit) {
+    await protectGitMetadata(workspace, checkouts, hardlinks, protectedGit, writableGit, masked, bindRoot, args, data, handles, options.signal, record?.redirects);
+  }
+  const currentWorkspace = await fs.lstat(fsPath(workspace), { bigint: true });
   if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
     throw new Error("The project directory was replaced during sandbox setup. Reopen the project and retry.");
   }
+  // Approved plugins go on an empty state directory, after any enclosing Git or runtime mount.
+  for (const denied of aroundPlugins) args.push("--tmpfs", denied);
+  for (const arg of pluginMounts) args.push(arg);
+  for (const denied of aroundPlugins) args.push("--remount-ro", denied);
+  // Deny masks must be the final mounts. Binding even a read-only file or an ancestor directory
+  // over a mask restores the host entry, including aliases the scan found only by counting hard links.
+  for (const [mount, directory] of masked) {
+    if (directory) {
+      args.push("--tmpfs", mount);
+      // Recreate only the requested working directory on the empty store, then seal it before launch.
+      if (mount === hiddenCwdStore && mount !== visibleCwd) args.push("--dir", visibleCwd);
+      args.push("--remount-ro", mount);
+    } else args.push("--ro-bind", "/dev/null", mount);
+  }
+  args.push("--remount-ro", "/", "--chdir", visibleCwd, "--");
+  if (record) {
+    if (!walked) throw new Error("The sandbox's workspace inspection is incomplete.");
+    record.mounts = mountsInHostFolders(args, views, walked);
+    record.folders = { walked, workspace, rules: options.denyRules, home: homedir(), protectGit: writableGit, maxEntries: MAX_ENTRIES,
+      hidden: [...hostMasks.keys(), ...aroundPlugins, ...covered, ...(record.redirects?.paths ?? [])], own: [workspace, ...(linked ? [linked.common.host] : [])] };
+  }
+  return args;
+}
+
+/** Granted runtimes, their folders and links. */
+function mountRuntimes(options: LinuxSandboxOptions, readRoots: readonly string[], args: string[]) {
   const runtimeDirectories = new Set<string>();
   const addParents = (target: string, includeTarget = false) => {
     let current = includeTarget ? target : path.dirname(target);
@@ -372,18 +356,33 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
     args.push("--ro-bind-fd", String(6 + index), mount.destination);
   }
   for (const link of options.runtimeLinks ?? []) args.push("--symlink", link.target, link.destination);
-  args.push("--remount-ro", "/", "--chdir", path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd)), "--");
-  return args;
 }
 
-type BindRoot = (source: string, destination: string, expected: BigIntStats, writable?: boolean) => Promise<void>;
+/** The folders the scan walks next to the project. A folder inside another one is walked with it. */
+function exposedTrees(folders: readonly MountedPath[], files: MountedPath[], linked: LinkedGit | undefined, covered: string[]): ExposedTrees {
+  const nested = (place: MountedPath) => folders.some((other) => other.host !== place.host && inside(other.host, place.host)) ||
+    !!linked && inside(linked.common.host, place.host);
+  const unique = [...new Map(folders.map((place) => [place.host, place])).values()];
+  return { readOnly: unique.filter((place) => !nested(place)), nested: unique.filter(nested), files, covered,
+    ...(linked ? { git: { common: linked.common, admin: linked.admin } } : {}) };
+}
+
 /** Git folders the sandbox protects; a project with more cannot run shell commands. */
 const MAX_GIT_FOLDERS = 128;
+// Each exec still spends time on the main thread starting the child.
+const GIT_QUERY_BATCH = 2;
 const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
+/**
+ * Where a worktree lies according to the repository, in a sandbox that may write. The worktree's `.git` file is a mount
+ * point: `git worktree remove` would delete the files and then fail with it. `git worktree prune` and `git gc` would
+ * delete the administrative files of every worktree they cannot see. Git refuses to touch a worktree whose `.git` is an
+ * (empty) folder, before it changes anything, and leaves its administrative files alone.
+ */
+const OTHER_WORKTREES = "/worktrees-are-managed-outside-the-sandbox";
 
 /** Config text read without following links; undefined when the file does not exist. */
 async function readGitConfig(file: string, relative: string, writable = false): Promise<Buffer | undefined> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
+  const handle = await fs.open(fsPath(file), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
     if (error.code === "ELOOP") throw new Error(`Git configuration in the project is a link: ${relative}`);
     throw error;
@@ -401,130 +400,92 @@ async function readGitConfig(file: string, relative: string, writable = false): 
 }
 
 /**
- * An agent may change Git data but not what Git runs or where it connects (see git-metadata.ts): each config
- * file becomes a sanitized read-only copy, and hooks, info, a worktree's back link and a hooksPath
- * folder inside the project become read-only. Mounted over the writable project, so writes fail with EBUSY/EROFS.
- */
-const SMALL_GIT_FILE = 4096;
-
-async function readSmall(file: string): Promise<string | undefined> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
-  if (!handle) return undefined;
-  try {
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > SMALL_GIT_FILE) return undefined;
-    return (await handle.readFile("utf8")).trim();
-  } finally {
-    await handle.close();
-  }
-}
-
-/**
- * When the project is a linked worktree, mount its admin folder and the repository's common Git folder at their own
- * paths (writable in workspace-write, as for a Git folder inside the project). Only a worktree Git itself linked is
- * accepted: the project's `.git` file, the admin folder's back link and its `commondir` must all agree. Sibling
- * worktrees and submodule folders of the repository stay hidden. Returns the folders to protect.
- */
-async function mountLinkedGit(workspace: string, options: LinuxSandboxOptions, readRoots: readonly string[],
-  bindRoot: BindRoot, args: string[]): Promise<GitFolder[]> {
-  const pointer = await readSmall(path.join(workspace, ".git"));
-  const match = pointer?.match(/^gitdir: (.+)$/);
-  if (!match) return [];
-  const gitDir = await fs.realpath(path.resolve(workspace, match[1]!)).catch(() => undefined);
-  if (!gitDir || inside(workspace, gitDir)) return [];
-  const common = await readSmall(path.join(gitDir, "commondir"));
-  const back = await readSmall(path.join(gitDir, "gitdir"));
-  if (!common || !back) return [];
-  const commonDir = await fs.realpath(path.resolve(gitDir, common)).catch(() => undefined);
-  const backTarget = await fs.realpath(path.resolve(gitDir, back)).catch(() => undefined);
-  if (!commonDir || path.dirname(gitDir) !== path.join(commonDir, "worktrees") || inside(workspace, commonDir) ||
-      backTarget !== path.join(workspace, ".git")) return [];
-  if (options.denied(commonDir, ".") || isPrivateRuntime(commonDir)) return [];
-  const [commonInfo, gitInfo] = await Promise.all([fs.lstat(commonDir, { bigint: true }), fs.lstat(gitDir, { bigint: true })]);
-  const commonNames = await fs.readdir(commonDir);
-  if (!commonInfo.isDirectory() || !gitInfo.isDirectory() || !isGitFolder(".git", commonNames)) return [];
-  const writable = options.mode === "workspace-write";
-  // Parent folders the sandbox does not have yet; a read root already holds its own.
-  const parents: string[] = [];
-  for (let current = path.dirname(commonDir); current !== "/" && !readRoots.some((root) => inside(root, current)); current = path.dirname(current)) {
-    parents.unshift(current);
-  }
-  for (const parent of parents) args.push("--dir", parent);
-  await bindRoot(commonDir, commonDir, commonInfo, writable);
-  // Other chats' worktrees and submodule repositories are not this project's business.
-  args.push("--tmpfs", path.join(commonDir, "worktrees"), "--dir", gitDir);
-  if (commonNames.includes("modules")) args.push("--tmpfs", path.join(commonDir, "modules"), "--remount-ro", path.join(commonDir, "modules"));
-  await bindRoot(gitDir, gitDir, gitInfo, writable);
-  args.push("--remount-ro", path.join(commonDir, "worktrees"));
-  return [
-    { host: commonDir, label: "the repository's Git folder", names: commonNames, top: workspace, otherCheckout: true },
-    { host: gitDir, label: "the worktree's Git folder", names: await fs.readdir(gitDir), top: workspace },
-  ];
-}
-
-/**
- * One Git folder to protect. Inside the project it is seen below /workspace; the common folder of a linked worktree
- * outside the project keeps its own path. `top` is the working tree a relative core.hooksPath starts from.
- */
-interface GitFolder {
-  host: string; label: string; names: string[]; top?: string;
-  /** The common folder of a linked worktree: its own checkout's HEAD and index belong to another working tree. */
-  otherCheckout?: boolean;
-}
-
-/**
  * Refuse links in the places host Git writes through: an agent could plant one there, and the user's next Git
  * command on the host would write outside the sandbox. A real repository has none.
  */
 async function refuseGitLinks(folder: string, label: string) {
   for (const sub of ["", "objects", "objects/pack", "objects/info"]) {
     const directory = path.join(folder, sub);
-    const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    const entries = await fs.readdir(fsPath(directory), { withFileTypes: true, encoding: "buffer" }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return [];
       if (error.code === "ENOTDIR") throw new Error(`Git metadata in the project has an unexpected type: ${path.join(label, sub)}`);
       throw error;
     });
     for (const entry of entries) {
-      if (entry.isSymbolicLink()) throw new Error(`Git metadata in the project is a link and cannot be protected: ${path.join(label, sub, entry.name)}`);
+      if (entry.isSymbolicLink()) throw new Error(`Git metadata in the project is a link and cannot be protected: ${path.join(label, sub, pathText(entry.name))}`);
     }
   }
 }
 
+/**
+ * An agent may change Git data but not what Git runs or where it connects (see git-metadata.ts): each config
+ * file becomes a sanitized read-only copy, and hooks, info, a worktree's back link and a hooksPath
+ * folder inside the project become read-only. Mounted over the writable project, so writes fail with EBUSY/EROFS.
+ */
 async function protectGitMetadata(workspace: string, checkouts: Set<string>,
-  hardlinks: ReadonlyMap<string, { links: number; paths: string[] }>, folders: ReadonlyArray<GitFolder>, writable: boolean,
-  bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal) {
+  hardlinks: HardlinkGroups, folders: ReadonlyArray<GitFolder>, writable: boolean,
+  masked: ReadonlyMap<string, boolean>, bindRoot: BindRoot, args: string[], data: string[], handles: FileHandle[] | undefined, signal?: AbortSignal,
+  redirects?: GitRedirects) {
+  const repositories: Repository[] = [];
   const contents: Array<[string, string]> = [];
   const covered: string[] = [];
+  /** What must also not be replaced together with a folder around it, and the checkout or Git folder it belongs to. */
+  const anchored: Array<{ place: string; within: string }> = [];
+  const stands = new Set<string>();
   const visibleOf = (host: string) => inside(workspace, host) ? path.join(VISIBLE_WORKSPACE, path.relative(workspace, host)) : host;
-  const protect = async (host: string, directory: boolean) => {
-    const info = await fs.lstat(host, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
+  /** What is to be protected; undefined when it does not exist. Refuses links and files that have further names. */
+  const inspect = async (host: string, directory: boolean) => {
+    const info = await fs.lstat(fsPath(host), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
     });
-    const visible = visibleOf(host);
-    if (!info) {
-      // An empty read-only folder, so no hook can be added during the command.
-      if (directory) args.push("--tmpfs", visible, "--remount-ro", visible);
-      return;
-    }
+    if (!info) return undefined;
     if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) {
       throw new Error(`Git metadata in the project is a link or has an unexpected type: ${path.relative(workspace, host)}`);
     }
     if (writable && !directory && info.nlink > 1n) {
       throw new Error("Git metadata in the project has multiple hard links.");
     }
-    await bindRoot(host, visible, info);
+    return info;
+  };
+  const protect = async (host: string, directory: boolean) => {
+    const info = await inspect(host, directory);
+    const visible = visibleOf(host);
+    if (info) await bindRoot(host, visible, info);
+    // An empty read-only folder, so no hook can be added during the command. A read-only mount has no place for it and no need.
+    else if (directory && writable) args.push("--tmpfs", visible, "--remount-ro", visible);
+  };
+  /** The position of the last mount around a place if commands can write there; undefined for a hidden or read-only one. */
+  const writableAround = (host: string) => {
+    const visible = visibleOf(host);
+    for (let place = visible; place !== "/"; place = path.dirname(place)) if (masked.has(place)) return undefined;
+    const around = args.findLastIndex((arg) => path.isAbsolute(arg) && inside(arg, visible));
+    return args[around - 2]?.startsWith("--bind") ? around : undefined;
+  };
+  /**
+   * Mount a folder on itself, writable. A mount point cannot be moved or replaced. It goes above the last mount around
+   * the folder and below those inside; a hidden place or one that is read-only anyway needs none.
+   */
+  const pin = async (host: string, info: BigIntStats) => {
+    const visible = visibleOf(host), around = writableAround(host);
+    if (around === undefined || args[around] === visible) return;
+    const mount: string[] = [];
+    await bindRoot(host, visible, info, true, mount);
+    args.splice(around + 1, 0, ...mount);
   };
   for (const { host: folder, label: relative, names, top, otherCheckout } of folders) {
     signal?.throwIfAborted();
     const common = names.includes("objects");
     await refuseGitLinks(folder, relative);
+    // A submodule or worktree: ".git/modules" could be moved with all of them.
+    const outer = folders.find(({ host }) => host !== folder && inside(host, folder));
+    if (outer) anchored.push({ place: folder, within: outer.host });
     // Reflogs are written to a scratch folder: the real ones cannot be replaced by links, and the run leaves none.
-    args.push("--tmpfs", visibleOf(path.join(folder, "logs")));
+    if (writable || names.includes("logs")) args.push("--tmpfs", visibleOf(path.join(folder, "logs")));
     if (common && writable) {
       // Mount points: objects and refs cannot be renamed and replaced.
       for (const name of ["objects", "refs"]) {
         const target = path.join(folder, name);
-        const info = await fs.lstat(target, { bigint: true }).catch(() => undefined);
+        const info = await fs.lstat(fsPath(target), { bigint: true }).catch(() => undefined);
         if (info?.isDirectory()) await bindRoot(target, visibleOf(target), info, true);
       }
     }
@@ -534,14 +495,24 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
         if (names.includes(name)) await protect(path.join(folder, name), false);
       }
     }
-    // A missing file is mounted empty, so it cannot be created during the command either.
+    const repository: Repository = { folder, label: relative, layout: {} };
+    // A linked worktree's folder stays one even if a command has put the parts of a complete repository into it.
+    const linksOnward = names.includes("commondir") && (!common || names.includes("gitdir") && path.basename(path.dirname(folder)) === "worktrees");
+    if (common && !linksOnward) repositories.push(repository);
+    // A missing file is mounted empty, so it cannot be created during a command that may write.
     for (const name of common ? ["config", "config.worktree"] : ["config.worktree"]) {
-      const content = await readGitConfig(path.join(folder, name), `${relative}/${name}`, writable);
-      if (!content) {
-        contents.push(["", visibleOf(path.join(folder, name))]);
+      const file = path.join(folder, name);
+      // Discover host hooks even for hidden configs. Bubblewrap cannot overlay an anonymous --ro-bind-data file.
+      const hidden = masked.has(visibleOf(file));
+      const content = await readGitConfig(file, `${relative}/${name}`, writable);
+      if (!content && !writable) continue;
+      // Bubblewrap leaves a placeholder for config.worktree. Reuse the empty input on later launches.
+      if (!content || (name === "config.worktree" && content.length === 0)) {
+        if (!hidden) contents.push(["", visibleOf(file)]);
         continue;
       }
       const config = await sanitizedGitConfig(content, signal);
+      if (name === "config") repository.layout = config.layout;
       let entries = config.entries;
       // A hooks folder inside the project (husky) keeps working, read-only. It is relative to the working tree.
       const configured = config.hooksPath && !config.hooksPath.startsWith("~") ? config.hooksPath : undefined;
@@ -554,9 +525,10 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
         const scripts = hookScriptsFolder(hooksPath, top ?? workspace);
         await protect(scripts, true);
         covered.push(scripts);
+        anchored.push({ place: scripts, within: top ?? workspace });
         entries = [...entries, ["core.hookspath", path.join(VISIBLE_WORKSPACE, path.relative(workspace, hooksPath))]];
       }
-      contents.push([serializeConfig(entries), visibleOf(path.join(folder, name))]);
+      if (!hidden) contents.push([serializeConfig(entries), visibleOf(file)]);
     }
     if (common) {
       covered.push(path.join(folder, "hooks"), path.join(folder, "info"));
@@ -564,42 +536,120 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
       // info/attributes can switch on filters from the host configuration, so the whole folder is read-only.
       await protect(path.join(folder, "info"), true);
     }
-    for (const name of ["gitdir", "commondir"]) {
-      if (names.includes(name)) await protect(path.join(folder, name), false);
-    }
+    if (linksOnward) await protect(path.join(folder, "commondir"), false);
+    const backLink = path.join(folder, "gitdir");
+    if (names.includes("gitdir") && writable && names.includes("commondir") && !masked.has(visibleOf(backLink))) {
+      if (!await inspect(backLink, false)) continue;
+      // Git finds the worktree by the end of its path. Two with the same path would count as duplicates and be pruned.
+      const place = path.dirname(path.resolve(folder, await readSmall(backLink) ?? "gitdir"));
+      const root = [workspace, VISIBLE_WORKSPACE].find((base) => base !== place && inside(base, place));
+      let stand = path.join(OTHER_WORKTREES, root ? path.relative(root, place) : path.basename(folder), ".git");
+      if (stands.has(stand)) stand = path.join(path.dirname(stand), path.basename(folder), ".git");
+      stands.add(stand);
+      args.push("--dir", stand);
+      contents.push([`${stand}\n`, visibleOf(backLink)]);
+    } else if (names.includes("gitdir")) await protect(backLink, false);
   }
   if (writable) {
+    const occupied = redirects?.prepare(repositories);
+    occupied?.catch(() => {});
     // What the host's Git uses beyond these config files: a hooks folder from the user's own configuration, one of a
     // repository that contains the project, and included configuration files.
     for (const { top, host } of folders) checkouts.add(top ?? host);
     if (checkouts.size > 2 * MAX_GIT_FOLDERS + 1) throw new Error("Too many Git checkouts to protect.");
-    const executions = [...checkouts].map(gitExecution);
-    const includes = executions.flatMap((entry) => entry.includes);
-    const { sharedHooksPath } = gitExecution(workspace);
-    const more = [...executions.flatMap(({ hooks }) => hooks ? [hookScriptsFolder(hooks.path, hooks.top)] : []),
+    // Keep checkout order (workspace first) and bound both child processes and open directory handles.
+    const directories = [...checkouts];
+    const executions: GitExecution[] = [];
+    for (let offset = 0; offset < directories.length; offset += GIT_QUERY_BATCH) {
+      const batch = directories.slice(offset, offset + GIT_QUERY_BATCH);
+      executions.push(...await Promise.all(batch.map((directory) => sandboxGitExecution(directory, signal))));
+    }
+    for (const [file, source] of await occupied ?? []) args.push("--ro-bind", source, visibleOf(file));
+    for (const [index, checkout] of directories.entries()) {
+      const link = await readSmall(path.join(checkout, ".git"));
+      for (const place of hookFolders(executions[index]!, workspace)) anchored.push({ place, within: checkout });
+      if (!link?.startsWith("gitdir: ")) continue;
+      // A `.git` file can name a Git folder anywhere in the project.
+      const named = path.resolve(checkout, link.slice("gitdir: ".length)), place = await realPath(named).catch(() => undefined);
+      if (!folders.some(({ host }) => host === place)) continue;
+      if (place !== named && inside(workspace, named)) {
+        throw new Error(`A .git file names its Git folder through a link, so the sandbox cannot protect it: ${path.join(path.relative(workspace, checkout), ".git")}`);
+      }
+      anchored.push({ place: place!, within: checkout });
+    }
+    const includes = executions.map((entry) => entry.includes.map((file) => placeOf(workspace, file)));
+    const { sharedHooksPath } = executions[0]!; // checkouts starts with the workspace.
+    const more = [...executions.flatMap((execution) => hookFolders(execution, workspace)),
       ...(sharedHooksPath ? folders.map(({ top, host }) => hookScriptsFolder(path.resolve(top ?? host, sharedHooksPath), top ?? host)) : [])];
+    // Where commands can write. The Git folders of a linked worktree lie outside the project.
+    const roots = [workspace, ...folders.map(({ host }) => host).filter((host) => !inside(workspace, host)).reverse()];
     for (const folder of more) {
       // The project itself lies in a hooks folder: nothing in it may change. The mounts inside it stay.
-      if (inside(folder, workspace)) args.push("--remount-ro", VISIBLE_WORKSPACE);
-      if (inside(folder, workspace) || !inside(workspace, folder) || covered.some((done) => inside(done, folder))) continue;
+      const whole = roots.filter((root) => inside(folder, root));
+      for (const root of whole) args.push("--remount-ro", visibleOf(root));
+      if (whole.length || !roots.some((root) => inside(root, folder)) || covered.some((done) => inside(done, folder))) continue;
+      // The repository's other worktrees and submodules are hidden.
+      if (!inside(workspace, folder) && writableAround(folder) === undefined) continue;
       await protect(folder, true);
       covered.push(folder);
     }
-    for (const file of new Set(includes)) {
-      const present = inside(workspace, file) && !covered.some((done) => inside(done, file)) &&
-        await fs.lstat(file).then(() => true, () => false);
-      if (present) await protect(file, false);
+    const missing = new Map<string, string>();
+    for (const file of [...new Set(includes.flat())].sort((a, b) => a.length - b.length)) {
+      const root = roots.find((folder) => folder !== file && inside(folder, file));
+      if (!root || covered.some((done) => inside(done, file))) continue;
+      const info = await fs.lstat(fsPath(file), { bigint: true }).catch(() => undefined);
+      if (!info && !redirects) continue;
+      for (const [index, checkout] of directories.entries()) if (includes[index]!.includes(file)) anchored.push({ place: file, within: checkout });
+      // Hidden or read-only anyway, as long as the folders around it stay.
+      if (writableAround(file) === undefined) continue;
+      if (!info || isPlaceholder(file)) missing.set(file, path.relative(root, file));
+      // Git takes nothing from a folder, but it would from a file in its place.
+      else if (info.isDirectory()) await pin(file, info);
+      else await protect(file, false);
+    }
+    const parents = new Set<string>();
+    for (const { place, within } of anchored) {
+      // Outside its checkout, or for a checkout that lies elsewhere, only the project or the linked Git folder ends the way up.
+      const end = inside(within, place) ? within : roots.find((root) => inside(root, place)) ?? workspace;
+      for (let folder = path.dirname(place); folder !== end && inside(end, folder); folder = path.dirname(folder)) parents.add(folder);
+    }
+    const unoccupied = new Set<string>();
+    if (redirects && missing.size) {
+      // Nothing is created behind a link.
+      for (const folder of parents) await inspect(folder, true);
+      const sources = await redirects.prepareIncluded(missing);
+      for (const file of missing.keys()) if (!sources.has(file)) unoccupied.add(file);
+      for (const [file, source] of sources) args.push("--ro-bind", source, visibleOf(file));
+      // The sandbox has its own home folder. For Git in there these files are not part of the project.
+      const ignored = ignoreLines(missing.keys(), directories);
+      if (ignored) contents.push([ignored, "/tmp/penguin-home/.config/git/ignore"]);
+    }
+    for (const folder of [...parents].sort((a, b) => a.length - b.length)) {
+      if (covered.some((done) => inside(done, folder))) continue;
+      let info = await inspect(folder, true);
+      // Nothing is mounted in it.
+      if (!info && anchored.every(({ place }) => !inside(folder, place) || unoccupied.has(place))) continue;
+      if (!info && handles && writableAround(folder) !== undefined) {
+        // Bubblewrap would create it as well, for the mount inside, but could not keep it in place.
+        await fs.mkdir(fsPath(folder)).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+        info = await inspect(folder, true);
+      }
+      if (info) await pin(folder, info);
     }
     if (covered.length && hardlinks.size) {
       // A read-only mount protects a name, not another link to its inode. Refuse multiply-linked files
       // under any protected hooks or info folder (including configured core.hooksPath and nested repos).
-      const coveredReal = covered.map((folder) => realOf(folder));
+      // Check ancestors against the normalized mount paths once per link, even in a large local clone.
+      const protectedFolders = new Set(covered);
+      for (const folder of covered) {
+        try { protectedFolders.add(realPathSync(folder)); } catch { /* The lexical path is already protected. */ }
+      }
       for (const { paths } of hardlinks.values()) {
-        if (paths.some((relative) => {
-          const host = path.join(workspace, relative);
-          return covered.some((folder) => inside(folder, host)) || coveredReal.some((folder) => inside(folder, host));
-        })) {
-          throw new Error("Git metadata in the project has multiple hard links.");
+        for (const relative of paths) {
+          for (let host = path.join(workspace, relative); ; host = path.dirname(host)) {
+            if (protectedFolders.has(host)) throw new Error("Git metadata in the project has multiple hard links.");
+            if (host === "/") break;
+          }
         }
       }
     }
@@ -618,15 +668,18 @@ async function protectGitMetadata(workspace: string, checkouts: Set<string>,
 }
 
 const MAX_PLUGIN_ENTRIES = 4000;
+// Bounded parallelism for per-entry lstat calls: libuv serves them from a
+// small thread pool, so issuing one at a time leaves it mostly idle.
+const STAT_BATCH = 128;
 
 /** Mask denied names, symlinks, special files and hard-linked files below a mounted plugin root. */
 async function maskPluginTree(
-  root: string, rootInfo: BigIntStats, args: string[], denied: LinuxSandboxOptions["denied"], signal?: AbortSignal,
+  root: string, rootInfo: BigIntStats, masked: Map<string, boolean>, denied: DenyCheck, signal?: AbortSignal,
 ) {
   let entries = 0;
   const visit = async (entryPath: string, logicalPath: string, expected: BigIntStats, depth: number): Promise<void> => {
     if (depth > 32) throw new Error("Plugin directory nesting exceeds the sandbox limit.");
-    const handle = await fs.open(entryPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
+    const handle = await fs.open(fsPath(entryPath), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
       if (depth > 0 && error.code === "ENOENT") return;
       throw error;
     });
@@ -637,14 +690,14 @@ async function maskPluginTree(
         throw new Error("A plugin directory was replaced during sandbox setup.");
       }
       const opened = `/proc/self/fd/${handle.fd}`;
-      const names = await fs.readdir(opened);
+      const names = await listNames(opened);
       for (let offset = 0; offset < names.length; offset += STAT_BATCH) {
         const batch = names.slice(offset, offset + STAT_BATCH);
         for (const name of batch) {
           signal?.throwIfAborted();
           if (++entries > MAX_PLUGIN_ENTRIES) throw new Error("Plugin directory exceeds the sandbox inspection limit.");
         }
-        const stats = await Promise.all(batch.map((name) => fs.lstat(`${opened}/${name}`, { bigint: true })
+        const stats = await Promise.all(batch.map((name) => fs.lstat(fsPath(`${opened}/${name}`), { bigint: true })
           .catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT") throw error;
           })));
@@ -658,9 +711,9 @@ async function maskPluginTree(
             throw new Error(`Plugin directory contains an unsafe entry: ${childLogical}`);
           }
           if (info.isDirectory()) {
-            if (denied(childLogical, childLogical)) args.push("--tmpfs", childLogical, "--remount-ro", childLogical);
+            if (denied(childLogical, childLogical)) masked.set(childLogical, true);
             else await visit(childPath, childLogical, info, depth + 1);
-          } else if (info.nlink > 1n || denied(childLogical, childLogical)) args.push("--ro-bind", "/dev/null", childLogical);
+          } else if (info.nlink > 1n || denied(childLogical, childLogical)) masked.set(childLogical, false);
         }
       }
     } finally {
@@ -670,16 +723,69 @@ async function maskPluginTree(
   await visit(root, root, rootInfo, 0);
 }
 
-export type ToolChild = ChildProcessByStdio<Writable | null, Readable, Readable>;
+/** Folders that move while the sandbox is prepared are rare and quick; the next attempt sees where they are now. */
+const MAX_LAUNCHES = 3;
 
+/** Start a command in the sandbox, once the prepared mounts are known to hide what the scan found. */
 export async function spawnIsolated(
-  command: string, argv: string[], options: LinuxSandboxOptions, stdin: "ignore" | "pipe",
+  command: string, argv: string[], options: LinuxSandboxOptions, stdin: "ignore" | "pipe", scanner: WorkspaceScanner = workspaceScanner,
 ): Promise<ToolChild> {
+  const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
+    if (value === undefined) return [];
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0") || !value.isWellFormed()) {
+      throw new Error("Invalid environment for isolated tool.");
+    }
+    return ["--setenv", name, value];
+  });
+  for (const directory of options.runtimePathDirs ?? []) {
+    if (!path.isAbsolute(directory) || directory.includes("\0") || directory.includes(":")) {
+      throw new Error("Invalid sandbox runtime PATH directory.");
+    }
+  }
+  const redirects = new GitRedirects();
+  return measureSandboxSetup(async () => {
+    for (let launch = 1; ; launch++) {
+      const record: LaunchRecord = { mounts: [], redirects };
+      const held = await prepareSandbox(command, argv, options, variables, stdin, scanner, record);
+      // New folders can be looked for while Bubblewrap mounts: what the scan did see is checked at its mounts.
+      const arrived = scanner.check({ check: "folders", ...record.folders! }, options.signal);
+      arrived.catch(() => {});
+      let moved: string | undefined;
+      try {
+        const root = await held.mounted;
+        moved = await arrived ?? await scanner.check({ check: "mounts", root, folders: record.mounts }, options.signal) ?? redirects.hold();
+        options.signal?.throwIfAborted();
+        if (moved === undefined) {
+          held.release();
+          const settled = settle(held, redirects);
+          options.onStart?.(settled);
+          return held.child;
+        }
+        await held.stop();
+      } catch (error) {
+        const failure = await held.stop();
+        options.signal?.throwIfAborted();
+        // A mount point that was moved away makes Bubblewrap itself fail.
+        moved = await arrived.catch(() => undefined);
+        if (moved === undefined) throw failure === undefined ? error : new Error(failure);
+      }
+      if (launch === MAX_LAUNCHES) {
+        throw new Error(`Folders were moved or replaced while the sandbox was being prepared, so protected files might be visible: ${JSON.stringify(moved)}. ` +
+          "Retry when no other program is moving them.");
+      }
+    }
+  }).catch(async (error: unknown) => {
+    await redirects.release().catch(() => undefined);
+    throw error;
+  });
+}
+
+async function prepareSandbox(command: string, argv: string[], options: LinuxSandboxOptions, variables: string[], stdin: "ignore" | "pipe",
+  scanner: WorkspaceScanner, record: LaunchRecord): Promise<HeldSandbox> {
   const runtimeHandles = [] as Awaited<ReturnType<typeof fs.open>>[];
-  let child: ToolChild | undefined;
   try {
     for (const mount of options.runtimeMounts ?? []) {
-      const handle = await fs.open(mount.source,
+      const handle = await fs.open(fsPath(mount.source),
         constants.O_RDONLY | constants.O_NOFOLLOW | (mount.directory ? constants.O_DIRECTORY : 0));
       const info = await handle.stat({ bigint: true });
       if (info.dev.toString() !== mount.dev || info.ino.toString() !== mount.ino ||
@@ -690,44 +796,15 @@ export async function spawnIsolated(
       runtimeHandles.push(handle);
     }
     const data: string[] = [];
-    const args = await measureSandboxSetup(() => linuxSandboxArgs(options, runtimeHandles, data));
+    const args = await linuxSandboxArgs(options, runtimeHandles, data, scanner, record);
     options.signal?.throwIfAborted();
-    const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
-      if (value === undefined) return [];
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0")) {
-        throw new Error("Invalid environment for isolated tool.");
-      }
-      return ["--setenv", name, value];
-    });
-    for (const directory of options.runtimePathDirs ?? []) {
-      if (!path.isAbsolute(directory) || directory.includes("\0") || directory.includes(":")) {
-        throw new Error("Invalid sandbox runtime PATH directory.");
-      }
+    return await holdSandbox({ command, argv, args, handles: runtimeHandles, data, variables, stdin });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "EMFILE" || code === "ENFILE") {
+      throw new Error(`Too many open files (${code}) to prepare the sandbox. Close unused files or raise the open-file limit.`, { cause: error });
     }
-    child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
-      stdio: [stdin, "pipe", "pipe", "pipe", "pipe", "pipe", ...runtimeHandles.map(({ fd }) => fd), ...data.map(() => "pipe" as const)],
-      env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-      detached: true,
-    }) as ToolChild;
-    const filter = child.stdio[3] as Writable;
-    // The launcher cannot run the target until it successfully loads the filter.
-    filter.on("error", () => {});
-    filter.end(seccompFilter());
-    const config = child.stdio[4] as Writable;
-    config.on("error", () => {});
-    config.end([...args.slice(0, -1), ...variables].join("\0") + "\0");
-    // Node types only the first five descriptors; the others follow in the order given above.
-    const stdio: ReadonlyArray<Writable | Readable | null | undefined> = child.stdio;
-    const emptyFile = stdio[5] as Writable;
-    emptyFile.on("error", () => {});
-    emptyFile.end();
-    for (const [index, content] of data.entries()) {
-      const pipe = stdio[6 + runtimeHandles.length + index] as Writable;
-      pipe.on("error", () => {});
-      pipe.end(content);
-    }
-    await once(child, "spawn");
-    return child;
+    throw error;
   } finally {
     await Promise.all(runtimeHandles.map((handle) => handle.close().catch(() => undefined)));
   }
@@ -735,6 +812,8 @@ export async function spawnIsolated(
 
 export class LinuxBubblewrapProvider implements SandboxProvider {
   readonly name = "bubblewrap";
+
+  constructor(private readonly scanner: WorkspaceScanner = workspaceScanner) {}
 
   enforcement(policy: SandboxPolicy): EnforcementReport {
     const required = ["process isolation", "workspace filesystem policy", "seccomp policy", policy.network === "blocked" ? "network isolation" : "host network policy"];
@@ -761,11 +840,11 @@ export class LinuxBubblewrapProvider implements SandboxProvider {
     try {
       return await spawnIsolated(request.command, request.args, {
         workspace: policy.workspaceRoot, cwd: request.cwd, mode: policy.mode, network: policy.network,
-        signal: request.signal, toolEnvironment: request.toolEnvironment,
+        signal: request.signal, toolEnvironment: request.toolEnvironment, onWarning: request.onWarning, onStart: request.onStart,
         runtimeMounts: request.runtimeMounts, runtimeLinks: request.runtimeLinks, runtimePathDirs: request.runtimePathDirs,
         readPaths: policy.readPaths, denyPaths: policy.denyPaths, pluginReadRoots: policy.pluginReadRoots,
-        denied: (absolute, relative) => policy.isPathDenied(absolute) || policy.isPathDenied(relative),
-      }, request.stdin);
+        denyRules: policy.denyRules,
+      }, request.stdin, this.scanner);
     } catch (error) {
       if (error instanceof SandboxFailure) throw error;
       if (request.signal?.aborted) throw error;

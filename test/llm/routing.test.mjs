@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runAgentLoop } from "../../src/core/loop.ts";
+import { configuredTarget, createProviderRoute } from "../../src/llm/registry.ts";
 import { PROVIDER_RETRY, isRetryableProviderError, providerRetryDelay, retryProviderRequest, routeProviders } from "../../src/llm/routing.ts";
 import { AnthropicProvider } from "../../src/llm/anthropic.ts";
 import { OpenAICompatibleProvider } from "../../src/llm/openaiCompatible.ts";
@@ -60,6 +61,54 @@ test("provider fallback does not replay visible deltas or continue an aborted or
   controller.abort();
   await assert.rejects(routeProviders(active, [fallback]).chat(request), { name: "AbortError" });
   assert.equal(attempts, 0);
+});
+
+test("an answer to a request from before a failover does not undo it", async () => {
+  const gates = new Map();
+  const held = (name) => new Promise((resolve) => { gates.set(name, resolve); });
+  const down = () => { throw new ProviderHttpError(503, ""); };
+  const plan = {
+    "first slow": () => held("slow"), "first a": down, "first late": () => held("late").then(down),
+    "second b": down,
+  };
+  const chat = (id) => async ({ messages: [{ content }] }) => { await plan[`${id} ${content}`]?.(); return { content: id, toolCalls: [] }; };
+  const route = routeProviders(target("first", "m", chat("first")), [target("second", "m", chat("second"))]);
+  const ask = async (content) => (await route.chat({ messages: [{ role: "user", content }] })).content;
+
+  const [slow, late] = [ask("slow"), ask("late")];
+  assert.equal(await ask("a"), "second");
+  gates.get("slow")();
+  assert.equal(await slow, "first");
+  assert.equal(await ask("next"), "second", "the failover stays");
+  // Back to the first target. The late request saw the first one fail before all that.
+  assert.equal(await ask("b"), "first");
+  gates.get("late")();
+  assert.equal(await late, "second");
+  assert.equal(await ask("next"), "first", "the newer switch stays");
+});
+
+test("a route takes several requests at once only if every target does, and says so without resolving one", async () => {
+  const env = { OPENAI_API_KEY: "k", ANTHROPIC_API_KEY: "k", PENGUIN_API_KEY: "k" };
+  const cases = [
+    [{ provider: "openai" }, true], [{ provider: "anthropic" }, true], [undefined, true], [{ baseUrl: "https://gateway.example.com/v1" }, true],
+    [{ provider: "ollama" }, false], [{ provider: " Ollama ", baseUrl: "https://ollama.example.com/v1" }, false],
+    [{ baseUrl: "http://127.0.0.1:8080/v1" }, false], [{ provider: "anthropic", baseUrl: "https://10.0.0.5" }, false],
+    [{ provider: "openai" }, false, { ...env, OPENAI_BASE_URL: "http://localhost:1234/v1" }],
+    [{ provider: "anthropic" }, false, { ...env, PENGUIN_ANTHROPIC_BASE_URL: "https://proxy.internal" }],
+  ];
+  for (const [spec, expected, variables = env] of cases) {
+    const configured = configuredTarget(spec, variables);
+    const alone = await createProviderRoute(configured, []);
+    assert.deepEqual([configured.concurrentRequests, alone.provider.concurrentRequests], [expected, expected], JSON.stringify(spec));
+  }
+
+  const unresolved = (concurrentRequests) => ({ id: "x", concurrentRequests, resolve: () => assert.fail("must not resolve") });
+  const [cloud, local, unknown] = [true, false, undefined].map(unresolved);
+  for (const [targets, expected] of [[[cloud], true], [[cloud, cloud], true], [[cloud, local], false], [[local, cloud], false], [[cloud, cloud, unknown], false]]) {
+    assert.equal(routeProviders(targets[0], targets.slice(1)).concurrentRequests, expected);
+  }
+  // An unknown provider still fails when it is used, not before.
+  assert.equal(configuredTarget({ provider: "nope" }, env).concurrentRequests, false);
 });
 
 test("retry budget uses exponential backoff and honors Retry-After", async () => {

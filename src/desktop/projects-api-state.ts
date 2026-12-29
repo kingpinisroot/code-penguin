@@ -25,7 +25,7 @@ import { activePermissionPreset, modelSelection, permissionFallback } from "./ru
 import { mcpShareRuntimes } from "./runtime-mcp.js";
 import { isEnvironmentFile, isTraversalQuery, MESSAGE_SEARCH_BUDGET_MS, MESSAGE_SEARCH_MIN_QUERY, parseSearchRequest, rankGroup, scoreFile,
   scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
-import { normalizePalette } from "./theme.js";
+import { DEFAULT_ACCENT, normalizePalette } from "./theme.js";
 import { ONBOARDING_STEPS } from "./ui-state.js";
 
 /** Paths handleAppStateRoute may answer. */
@@ -74,17 +74,21 @@ export async function handleAppStateRoute(request: IncomingMessage, response: Se
     const searchConfig = () => cachedBriefly(cacheKey("config"), () => chatConfig(runWorkspace, runPrefs));
     const sources: Record<SearchGroup["kind"], () => Promise<SearchGroup>> = {
       threads: async () => {
-        const { hits, total } = await searchThreads({ penguinHome, projects, projectId, query: search.query, limit, signal });
+        // `allProjects=1` widens this source alone, and only for titles: nothing from inside another project's chats is returned.
+        const allProjects = ["1", "true"].includes(searchParams.get("allProjects") ?? "");
+        const { hits, total } = await searchThreads({ penguinHome, projects, query: search.query, limit, signal,
+          ...(allProjects ? { titlesOnly: true } : { projectId }) });
         return { kind: "threads", total, truncated: total > hits.length, items: hits.map(({ summary, field, snippet }) => ({
           id: `thread:${summary.id}`,
           // Titles default to the start of the first prompt: redact before trimming so no secret fragment survives.
           label: redactSecretsInString(summary.title ?? "").trim() ||
-            redactSecretsInString(summary.preview.firstPrompt ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "New chat",
+            (allProjects ? "" : redactSecretsInString(summary.preview.firstPrompt ?? "").replace(/\s+/g, " ").trim().slice(0, 80)) || "New chat",
           ...(summary.archived ? { sublabel: "Archived" } : summary.pinned ? { sublabel: "Pinned" } : {}),
           icon: summary.archived ? "i-archive" : summary.pinned ? "i-pin" : "i-chat",
           ...(snippet ? { snippet } : {}),
-          payload: { view: "chat", chatId: summary.id, projectId, updatedAt: summary.updatedAt, archived: summary.archived,
-            pinned: summary.pinned, unread: summary.unread, runtime: summary.runtime, matchField: field },
+          payload: { view: "chat", chatId: summary.id, projectId: allProjects ? summary.projectId : projectId,
+            updatedAt: summary.updatedAt, archived: summary.archived, pinned: summary.pinned, unread: summary.unread,
+            runtime: summary.runtime, matchField: field },
         })) };
       },
       messages: async () => {
@@ -234,7 +238,7 @@ export async function handleAppStateRoute(request: IncomingMessage, response: Se
       ...(prefs.background ? { background: prefs.background } : {}),
       appearance: {
         theme: prefs.appearance?.theme ?? "system",
-        accent: prefs.appearance?.accent ?? "green",
+        accent: prefs.appearance?.accent ?? DEFAULT_ACCENT,
         systemColor: prefs.appearance?.systemColor ?? "penguin",
         ...(prefs.appearance?.density === "compact" ? { density: "compact" } : {}),
         ...(Object.keys(palette).length ? { palette } : {}),

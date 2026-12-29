@@ -156,6 +156,8 @@ export interface ChatRequest {
 /** A normalized LLM provider. Streaming is optional in v1. */
 export interface LlmProvider {
   id: string;
+  /** Every endpoint a request may reach, fallbacks included, can be assumed to answer several at once. Unset: send one at a time. */
+  readonly concurrentRequests?: boolean;
   chat(req: ChatRequest): Promise<ProviderResponse>;
   listModels?(signal?: AbortSignal): Promise<string[]>;
   listModelMetadata?(signal?: AbortSignal): Promise<ProviderModel[]>;

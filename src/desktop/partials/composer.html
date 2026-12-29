@@ -1,0 +1,168 @@
+        <div class="composer-wrap">
+          <button type="button" id="jump-latest" hidden>Jump to latest<svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></button>
+          <div id="handoff-hint" class="muted" role="status" hidden></div>
+          <div id="subagent-strip" role="group" aria-label="Working subagents" hidden></div>
+          <template id="resume-controls">
+            <form class="autonomy-strip paused">
+              <strong>Paused safely</strong>
+              <span class="pause-summary"></span>
+              <select id="resume-reasoning" aria-label="Reasoning before resuming" hidden></select>
+              <input type="text" aria-label="Instruction before resuming" placeholder="Optional instruction before resuming…" maxlength="48000" autocomplete="off">
+              <button type="submit" class="primary" id="resume-run">Resume</button>
+            </form>
+          </template>
+          <div id="request-dock" class="request-dock" data-empty="true" data-count="0">
+            <div id="run-note" role="status" hidden></div>
+            <div id="approval"></div>
+          </div>
+          <button type="button" class="quiet-button" id="queue-rail" aria-expanded="true" aria-controls="guidance" hidden></button>
+          <div id="guidance" role="region" aria-label="Run guidance" hidden></div>
+          <div id="model-setup-banner" class="state-panel model-setup-banner" data-state="empty" hidden>
+            <div class="state-copy"><strong class="state-title">No model is configured yet.</strong><p class="state-text">Connect a provider and model to start a conversation.</p></div>
+            <button type="button" id="composer-setup-model" class="primary state-action">Set up model</button>
+          </div>
+          <div id="setup-card" class="setup-card setup-dock" hidden></div>
+          <form id="composer" class="composer">
+            <label class="sr-only" for="prompt">Message Code Penguin</label>
+            <div id="pending-attachments" class="attachment-list" role="group" contenteditable="plaintext-only" aria-label="Message Code Penguin with context" aria-controls="slash-palette mention-palette" aria-describedby="send-hint send-reason prompt-count" hidden></div>
+            <textarea aria-label="Message Code Penguin" aria-describedby="send-hint send-reason prompt-count" id="prompt" placeholder="Ask Code Penguin · / skills &amp; commands · @ plugins, files &amp; sessions" rows="1" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
+            <div id="composer-markdown" class="composer-markdown" role="textbox" aria-multiline="true" contenteditable="true" aria-label="Message Code Penguin with formatting" aria-controls="slash-palette mention-palette" aria-describedby="send-hint send-reason prompt-count" hidden></div>
+            <button id="markdown-toggle" type="button" class="quiet-button" aria-label="Show formatted Markdown" title="Show formatted Markdown" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-markdown"></use></svg></button>
+            <div id="draft-links"></div>
+            <div id="command-hint" class="command-hint" hidden></div>
+            <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Skills and slash commands" hidden></div>
+            <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Plugins, files and chats" hidden></div>
+            <div id="code-composer" class="code-composer" role="dialog" aria-label="Insert code block" hidden>
+              <div class="code-composer-head">
+                <label class="sr-only" for="code-composer-lang">Language</label>
+                <input id="code-composer-lang" type="text" list="code-composer-langs" placeholder="Language (e.g. ts, py, bash)" autocomplete="off" spellcheck="false">
+                <datalist id="code-composer-langs">
+                  <option value="typescript"></option>
+                  <option value="javascript"></option>
+                  <option value="python"></option>
+                  <option value="bash"></option>
+                  <option value="json"></option>
+                  <option value="html"></option>
+                  <option value="css"></option>
+                  <option value="sql"></option>
+                  <option value="rust"></option>
+                  <option value="go"></option>
+                  <option value="yaml"></option>
+                  <option value="markdown"></option>
+                  <option value="diff"></option>
+                </datalist>
+                <small id="code-composer-count"></small>
+                <div class="code-composer-actions">
+                  <button id="code-composer-cancel" type="button">Cancel</button>
+                  <button id="code-composer-insert" type="button" class="primary">Insert block</button>
+                </div>
+              </div>
+              <textarea id="code-composer-input" aria-label="Code block content" placeholder="Paste or type code… (Tab indents · Ctrl+Enter inserts · Esc keeps raw ```)" rows="7" spellcheck="false"></textarea>
+            </div>
+            <div id="dictation-strip" role="group" aria-label="Voice input" hidden></div>
+            <div class="composer-controls">
+              <details id="permission-picker">
+                <summary aria-label="Permissions for this chat" title="Permissions for this chat"><svg class="icon-svg" aria-hidden="true"><use id="permission-icon" href="#i-adjustments"></use></svg><span id="permission-label">Custom</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
+                <div class="model-popover permission-popover" id="permission-mode" aria-label="Permissions for this chat"></div>
+              </details>
+              <div class="attach-actions">
+                <button id="attach" type="button" class="quiet-button" aria-label="Attach files" title="Attach files" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-attach"></use></svg></button>
+                <details id="attachment-menu">
+                  <summary id="picker-open" aria-label="Add skills, plugins or context" title="Add skills, plugins or context"><svg class="icon-svg" aria-hidden="true"><use href="#i-plus"></use></svg></summary>
+                  <div class="model-popover attachment-popover">
+                    <button id="attach-skill" type="button" aria-haspopup="dialog"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg>Browse skills…</button>
+                    <button id="attach-plugin" type="button" aria-haspopup="dialog"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg>Plugins…</button>
+                    <button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button>
+                    <button id="attach-image" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-copy"></use></svg>Paste image</button>
+                    <button id="attach-mention" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>Search context @</button>
+                    <small id="attachment-reason" hidden></small>
+                  </div>
+                </details>
+              </div>
+              <button id="insert-code" type="button" class="quiet-button" aria-label="Insert code block" title="Insert code block (```)" aria-expanded="false" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-raw"></use></svg></button>
+              <button id="dictation" type="button" class="quiet-button" aria-label="Dictate; hold to talk" aria-pressed="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-microphone"></use></svg></button>
+              <div class="composer-actions">
+              <details id="model-picker">
+                <summary title="Provider and model"><svg class="icon-svg runtime-logo" aria-hidden="true"><use id="runtime-logo" href="#i-penguin"></use></svg><span id="provider-label"></span><span id="model-label">Model</span><svg id="fast-mark" class="icon-svg" aria-hidden="true" hidden viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-12h-7z" fill="currentColor"/></svg><span id="ultracode-mark" aria-hidden="true" hidden>Ultra</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
+                <div class="model-popover runtime-picker">
+                  <div class="picker-head">
+                    <span class="picker-star" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg></span>
+                    <label class="sr-only" for="model-search">Search models</label>
+                    <input id="model-search" type="search" placeholder="Search models…" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="picker-columns">
+                    <div class="picker-models">
+                      <div id="runtime-tabs" class="runtime-tabs" role="group" aria-label="Runtime"></div>
+                      <div id="model-choices" class="picker-list" role="listbox" aria-label="Models"></div>
+                    </div>
+                    <div class="picker-effort">
+                      <h2 id="effort-title">Reasoning</h2>
+                      <div id="effort-choices" class="picker-list" role="listbox" aria-label="Reasoning effort"></div>
+                      <div class="picker-mode" hidden>
+                        <label for="picker-fast">Fast mode</label>
+                        <button type="button" class="capability-toggle" role="switch" id="picker-fast" aria-checked="false" aria-describedby="fast-note"></button>
+                        <small id="fast-note"></small>
+                      </div>
+                      <div class="picker-mode" hidden>
+                        <label for="picker-ultracode">Ultracode</label>
+                        <button type="button" class="capability-toggle" role="switch" id="picker-ultracode" aria-checked="false" aria-describedby="ultracode-note"></button>
+                        <small id="ultracode-note"></small>
+                      </div>
+                      <label class="auto-option">Automatic continuations for next run<input id="run-auto" type="number" min="0" max="10" placeholder="Default"></label>
+                      <p id="picker-note" class="runtime-note" role="status" hidden></p>
+                    </div>
+                  </div>
+                  <footer class="picker-foot">
+                    <button id="picker-permission" type="button" class="quiet-button" title="Open security settings">
+                      <svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg>
+                      <span id="picker-permission-label">Custom</span> · Security settings
+                    </button>
+                  </footer>
+                  <div class="picker-state" hidden>
+                    <select id="runtime" disabled><option value="penguin">Code Penguin</option></select>
+                    <div id="codex-selection" class="penguin-selection" hidden>
+                      <select id="codex-model"></select><select id="codex-effort"></select>
+                      <p id="codex-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="antigravity-selection" class="penguin-selection" hidden>
+                      <select id="antigravity-model"></select><select id="antigravity-effort"></select>
+                      <p id="antigravity-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="opencode-selection" class="penguin-selection" hidden>
+                      <select id="opencode-model"></select><select id="opencode-effort"></select>
+                      <p id="opencode-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="claude-selection" class="penguin-selection" hidden>
+                      <select id="claude-model"></select><select id="claude-effort"></select>
+                      <p id="claude-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="muse-selection" class="penguin-selection" hidden>
+                      <select id="muse-model"></select><select id="muse-effort"></select>
+                      <p id="muse-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="penguin-selection" class="penguin-selection">
+                      <select id="provider" disabled></select><select id="model" disabled></select>
+                      <select id="reasoning-mode" aria-describedby="reasoning-status" disabled></select>
+                      <p id="reasoning-status" role="status" hidden></p>
+                    </div>
+                    <p id="runtime-note" class="runtime-note" role="status" hidden></p>
+                  </div>
+                </div>
+              </details>
+              <button id="send" class="send" aria-label="Send message" title="Send message (Ctrl+Enter)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg><span id="send-label">Send</span></button>
+              <button id="stop" type="button" class="stop" aria-label="Stop run" title="Stop run" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-stop"></use></svg><span id="stop-label" hidden>Stopping…</span></button>
+              </div>
+            </div>
+          </form>
+          <div class="compose-meta">
+            <span class="context-status"><button id="context-indicator" type="button" aria-label="Context usage unavailable" class="quiet-button" disabled><span class="context-ring" aria-hidden="true"></span></button><span id="context-label">Context unavailable</span><span id="context-projection"></span></span>
+            <span id="sandbox-status" class="sandbox-chip" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg><span></span></span>
+            <span id="prompt-count" hidden>0 / 48000</span>
+            <span id="prompt-count-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
+            <button type="button" class="quiet-button" id="prompt-history" aria-label="Search prompt history" aria-haspopup="dialog">History<span id="stash-count"></span></button>
+            <span id="draft-restored" role="status" hidden><span></span> <button type="button" class="quiet-button" id="draft-discard">Discard</button></span>
+            <span id="send-hint"></span>
+            <button type="button" id="shortcuts-open" class="quiet-button" aria-label="Keyboard shortcuts">?</button>
+            <span id="send-reason" hidden></span>
+          </div>
+        </div>

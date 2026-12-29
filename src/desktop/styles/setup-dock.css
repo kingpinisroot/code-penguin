@@ -1,0 +1,90 @@
+@layer components {
+/* Keep the checklist in normal flow between the request dock and the editor. */
+.composer-wrap[data-setup-dock="true"] #model-setup-banner { display: none; }
+#setup-card.setup-dock {
+  anchor-name: --setup-dock;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin-bottom: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-dock);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--elev-1);
+  overflow-wrap: anywhere;
+}
+.setup-card-copy { flex: 1 1 260px; min-width: 0; }
+.setup-card-copy strong { display: block; font: var(--type-subheading); }
+.setup-card-copy p {
+  margin-top: var(--space-1);
+  color: var(--text-muted);
+  font: var(--type-small);
+  font-variant-numeric: tabular-nums;
+}
+.setup-dock-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-muted);
+  font: var(--type-small);
+}
+.setup-dock-steps > * {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.setup-dock-steps > *::before {
+  content: "";
+  flex: 1 0 100%;
+  height: var(--space-1);
+  border-radius: var(--radius-full);
+  background: var(--border);
+}
+.setup-dock[data-step="1"] .setup-dock-steps > :first-child,
+.setup-dock[data-step="2"] .setup-dock-steps > :nth-child(2),
+.setup-dock[data-step="3"] .setup-dock-steps > :nth-child(3) {
+  color: var(--accent);
+  font-weight: var(--weight-bold);
+}
+.setup-dock-steps > :first-child::before,
+.setup-dock[data-step="2"] .setup-dock-steps > :nth-child(2)::before,
+.setup-dock[data-step="3"] .setup-dock-steps > *::before { background: var(--accent); }
+.setup-dock .onboarding-inline-actions { min-width: 0; gap: var(--space-1_5); }
+.setup-dock button { min-height: var(--space-8); padding-inline: var(--space-2); font: var(--type-small); }
+.setup-dock button.quiet-button { color: var(--text-muted); }
+
+/* Position menus above the live height of the card, including wrapped actions. */
+@supports (bottom: anchor(--setup-dock top)) {
+  .composer-wrap[data-setup-dock="true"] :is(.slash-palette, .code-composer, .model-popover) {
+    position: fixed;
+    position-anchor: --setup-dock;
+    left: anchor(left);
+    bottom: calc(anchor(top) + var(--space-1_5));
+    max-width: anchor-size(width);
+    max-height: min(46dvh, max(100px, var(--menu-height, 46dvh) - anchor-size(height) - var(--space-2)));
+  }
+}
+.composer-wrap[data-setup-dock="true"] { container: setup / inline-size; }
+@container setup (min-width: 560px) {
+  #setup-card.setup-dock {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .setup-dock-steps { grid-column: 1; }
+  .setup-dock .onboarding-inline-actions { grid-area: 1 / 2 / 3 / 3; }
+}
+@container setup (width < 560px) {
+  #setup-card.setup-dock { padding: var(--space-3); }
+  .setup-dock .onboarding-inline-actions { width: 100%; }
+  .setup-dock button { flex: 1 1 auto; }
+}
+}

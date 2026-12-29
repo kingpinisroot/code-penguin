@@ -1,6 +1,7 @@
+import { rememberTranscriptPosition } from "./chat-stream-preview.js";
 import { createRunEvents } from "./run-cockpit-events.js";
 import { createLiveTranscript } from "./run-cockpit-transcript.js";
-import { terminalRunEnd } from "../sessions/run-end.js";
+import { describeRunEnd, terminalRunEnd, type RunEnd } from "../sessions/run-end.js";
 import type { RuntimeSelection } from "../runtime/agent.js";
 import type { ComposerAttachment, DraftState, SavedSessionDetail } from "./renderer-types.js";
 import type { RunRegistryUi } from "./run-cockpit-registry.js";
@@ -60,7 +61,7 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
   }
 
   function failedSend(key: string, id: string, prompt: string, attachments: readonly ComposerAttachment[], error: string, draft: DraftState,
-    outcome?: RunOutcomeRecord, before?: RunOutcomeRecord) {
+    outcome?: RunOutcomeRecord, before?: RunOutcomeRecord, end?: RunEnd) {
     const node = el("article", undefined, "message user send-failure");
     const failure: FailedSend = { key, id, prompt, attachments, node, outcome, before };
     failedSends.set(id, failure);
@@ -92,6 +93,9 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
       const control = button(label, () => recover(label.toLowerCase()), "quiet-button");
       control.dataset.branchAction = "";
       actions.append(control);
+    }
+    if (end?.failure?.kind === "key" || end?.failure?.kind === "access" || (activeRuntime() === "penguin" && /api key|keyring/i.test(error))) {
+      actions.append(button("Models & Providers", () => deps.openSettings("models"), "quiet-button"));
     }
     node.append(el("strong", "Message not sent"), el("p", [prompt, ...attachments.map(file => file.name)].filter(Boolean).join("\n")),
       el("small", error), actions);
@@ -301,12 +305,16 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
     const transcript = createLiveTranscript(deps, runStatus, run);
     const handle = createRunEvents(deps, runStatus, registry, run, transcript);
     try {
-      if (prompt && !handoff && !regenerating && previous?.title === "New chat" && !deps.transcript(previous.events).length && !previous.renamed) {
+      if (prompt && !handoff && !regenerating && previous?.title === "New chat" && !deps.transcript(previous.events).length && !previous.renamed && previous.titleSource !== "user") {
         const title = prompt.replace(/\s+/g, " ").slice(0, 80);
-        await request(`/api/sessions/${previous.id}`, "PATCH", { title });
+        await request(`/api/sessions/${previous.id}`, "PATCH", { title, source: "default" });
         previous.title = title;
+        previous.titleSource = "default";
         const current = state.sessions.find(({ id }) => id === previous.id);
-        if (current) current.title = title;
+        if (current) {
+          current.title = title;
+          current.titleSource = "default";
+        }
         renderSessions();
         if (visible()) updateRoute();
       }
@@ -380,11 +388,9 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
           }
           if (visible()) {
             const scroll = $("scroll");
-            const follow = !regenerating && deps.followingChat(scroll);
-            const top = scroll.scrollTop;
+            const restore = regenerating ? null : rememberTranscriptPosition(scroll, view.messages, deps.followingChat(scroll));
             deps.renderMessages(regenerating ? regenerateAt : undefined, run.variantCommitted ? previewReasoning : undefined, run.stopped);
-            if (follow) scroll.scrollTop = scroll.scrollHeight;
-            else if (!regenerating) scroll.scrollTop = top;
+            restore?.();
           }
         }
         if (visible() && run.finished && !deletingRun) await deps.threads.shown();
@@ -415,8 +421,12 @@ export function mountRunSender(deps: RunCockpitDeps, runStatus: RunStatusUi, reg
       if (!run.sent && !continueSession && !view.recover && !deletingRun && !view.completed && (attachments.length || !prompt.startsWith("/"))) {
         const occupied = state.contextDrafts.has(draftKey) || (visible() ? $<HTMLTextAreaElement>("prompt").value : state.drafts.has(draftKey));
         if (!run.stopped || (occupied && draft.context.length)) {
-          failedSend(draftKey, requestId, prompt, attachments, view.error || "Delivery could not be confirmed. Check the chat before retrying.", draft,
-            outcomes.get(view.sessionId!), before);
+          const endError = view.end?.failure
+            ? describeRunEnd({ ...view.end, error: view.end.error && runtimeError(runtime, view.end.error) },
+              { external: runtime !== "penguin", label: deps.runtimeNames[runtime] }).text
+            : (view.error || (view.end?.error ? runtimeError(runtime, view.end.error) : ""));
+          failedSend(draftKey, requestId, prompt, attachments, endError || "Delivery could not be confirmed. Check the chat before retrying.", draft,
+            outcomes.get(view.sessionId!), before, view.end);
         }
         if (!occupied && visible()) restorePrompt(draft, false);
         else if (!occupied) {

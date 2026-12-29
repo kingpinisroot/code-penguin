@@ -1,6 +1,6 @@
 // Cross-runtime delegation tools offered to a top-level chat run. The same two
 // tool specs reach every runtime: native Penguin as host tools, Codex as
-// dynamic tools, and Antigravity, OpenCode and Claude Code through the
+// dynamic tools, and Antigravity, OpenCode, Muse Code and Claude Code through the
 // desktop's loopback MCP endpoint. The implementation lives in
 // src/desktop/orchestrator.ts; delegated runs never receive these tools.
 import type { ToolSpec } from "../tools/types.js";
@@ -65,10 +65,9 @@ export const ARTIFACT_GUIDANCE = "Artifacts: put a substantial standalone docume
   "a long reply, and update the same artifact when it changes.";
 
 /**
- * Runtimes whose own shell has no working sandbox here (Claude Code, OpenCode) or asks for every command
- * (Antigravity): Penguin's `shell` tool replaces it under Read Only and Workspace Write.
+ * Runtimes eligible for Penguin's `shell` tool under Read Only and Workspace Write.
  */
-export const PENGUIN_SHELL_RUNTIMES: ReadonlySet<string> = new Set(["claude", "opencode", "antigravity"]);
+export const PENGUIN_SHELL_RUNTIMES: ReadonlySet<string> = new Set(["claude", "opencode", "antigravity", "muse"]);
 
 export const SHELL_GUIDANCE = "Shell: your built-in shell is turned off in this session. Run commands with the shell tool of the " +
   "penguin_orchestrator server instead. It runs Bash in Penguin's sandbox, where the project is the working directory (/workspace) " +
@@ -146,12 +145,12 @@ export function orchestratorInstructions(toolNames: readonly string[] = [], dele
     ...(toolNames.includes("artifactWrite") ? [`[Code Penguin] ${ARTIFACT_GUIDANCE}`] : [])].join("\n");
 }
 
-const RUNTIMES = ["penguin", "codex", "antigravity", "opencode", "claude"];
+const RUNTIMES = ["penguin", "codex", "antigravity", "opencode", "claude", "muse"];
 
 export const ORCHESTRATOR_CAPABILITIES_TOOL_SPEC: ToolSpec = Object.freeze({
   name: "orchestrator_capabilities",
   description: "List the targets delegate_task can use in this workspace: Penguin API providers with their models and reasoning " +
-    "levels, Penguin helper agents, and the installed external runtimes (Codex, Antigravity, OpenCode, Claude Code) with their " +
+    "levels, Penguin helper agents, and the installed external runtimes (Codex, Antigravity, OpenCode, Claude Code, Muse Code) with their " +
     "models. Unavailable or signed-out runtimes are reported with a reason. Use search to filter by runtime, provider or model.",
   inputSchema: {
     type: "object",

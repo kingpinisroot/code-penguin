@@ -2,6 +2,7 @@
 // workspace preview. They act on the run they name and never start one (runs-api-run.ts).
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { GUIDANCE_LIMITS } from "../core/guidance.js";
+import { handleApprovalCacheRoute } from "./approval-cache-api.js";
 import { bodyOf, json, responseSink } from "./http-core.js";
 import { PreviewError } from "./preview-server.js";
 import { RequestError, record } from "./request.js";
@@ -10,7 +11,7 @@ import { redactedLabel } from "./runs-api-interaction.js";
 import type { RunRouteContext } from "./runs-api-types.js";
 
 /** Paths handleRunControlRoute may answer. The server checks it first, so other routes do not wait for this handler. */
-export const RUN_CONTROL_ROUTES = /^\/api\/(?:approvals?$|runs(?:\/|$)|stop$|subagent\/stop$|pause$|steer(?:\/cancel)?$|preview(?:\/(?:start|stop))?$)/;
+export const RUN_CONTROL_ROUTES = /^\/api\/(?:approvals?$|approvals\/cache(?:\/clear)?$|runs(?:\/|$)|stop$|subagent\/stop$|pause$|steer(?:\/cancel)?$|preview(?:\/(?:start|stop))?$)/;
 
 /** How long POST /api/approval waits for an immediate-steering runtime to take a deny-with-instruction note. */
 const APPROVAL_STEER_TIMEOUT_MS = 10_000;
@@ -62,7 +63,7 @@ export async function handleRunControlRoute(request: IncomingMessage, response: 
     }
     approval.decide({ allow, remember: remember === true, answers: answers as Record<string, string[]> | undefined,
       content: content === undefined ? undefined : record(content) },
-    note ? { instruction: redactedLabel(note, 2000) ?? undefined } : undefined);
+    { by: "user", ...(note ? { instruction: redactedLabel(note, 2000) ?? undefined } : {}) });
     if (note && !delivery) {
       // Immediate-steering runtimes take the note once the denial has been released.
       // Bounded: the denial is already applied, so a stalled runtime must not hold the request open.
@@ -95,6 +96,7 @@ export async function handleRunControlRoute(request: IncomingMessage, response: 
       projectId: optional("projectId"), runId: optional("runId") }), timeoutMs: RUN_LIMITS.approvalTimeoutMs, now: Date.now() });
     return true;
   }
+  if (await handleApprovalCacheRoute(request, response, url, ctx)) return true;
   const runRoute = pathname.match(/^\/api\/runs\/([A-Za-z0-9._:-]{1,128})(\/events)?$/);
   if (request.method === "GET" && runRoute) {
     const [, runId, events] = runRoute;
@@ -158,7 +160,7 @@ export async function handleRunControlRoute(request: IncomingMessage, response: 
     }
     slot.subagents.controls.stop(agent.id);
     for (const approval of [...slot.pending.values()]) {
-      if (approval.subagentId === agent.id) slot.approvals.get(approval.id)?.({ allow: false });
+      if (approval.subagentId === agent.id) slot.approvals.get(approval.id)?.({ allow: false }, { by: "subagent_stopped" });
     }
     json(response, { stopping: true, id: slot.id, subagentId: agent.id });
     return true;

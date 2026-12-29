@@ -1,23 +1,30 @@
 import { destinations, destinationOf } from "./commands.js";
 import type { DestinationName } from "./commands.js";
+import {
+  LAYOUT_LIMITS, LOWER_LEAVES, TOOLS, clampLowerHeight, closeSlot, defaultWidth, emptyLayout, focusedLeaf,
+  isWorkbenchLeaf, layoutStorageKeys, migrateLayout, openLeaf, slotOf, toggleTool, toolOf, widthLimits,
+  type ToolName, type WorkbenchLayout, type WorkbenchLeaf,
+} from "./workbench-layout.js";
+import { mountSplitter } from "./workbench-splitter.js";
+import type { ToolRail } from "./workbench-rail.js";
 import type { WorkbenchPanels } from "./workbench-ui-panels.js";
 import type { WorkbenchTabs } from "./workbench-ui-tabs.js";
 import type { Explorer, WorkbenchDeps, WorkbenchProject, WorkbenchRoute, WorkbenchState } from "./workbench-ui-types.js";
 
-// The workbench as a whole: opening it at a tab, docking it beside the chat or laying it over the
-// page, its width, the full screen browser, and what stays open across Settings, routes and projects.
-
-interface SplitterOptions {
-  initial: number;
-  /** 1 for a panel left of its handle, -1 for one to the right. */
-  direction: 1 | -1;
-  limits(): { min: number; max: number };
-  apply(width: number): void;
-}
+// The workbench as a whole: opening and closing its two slots, docking it beside the chat or laying it
+// over the page, its sizes, the full screen browser, and what stays open across Settings, routes and projects.
 
 const sheet = matchMedia("(max-width: 700px)");
 
-export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, tabs: WorkbenchTabs, panels: WorkbenchPanels) {
+const stored = (key: string): string | null => {
+  try { return localStorage.getItem(key); } catch { return null; }
+};
+const store = (key: string, value: number) => {
+  try { localStorage.setItem(key, String(value)); } catch { /* Storage is optional. */ }
+};
+
+export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, tabs: WorkbenchTabs, panels: WorkbenchPanels,
+  rail: ToolRail) {
   const { $, syncModalBackground, transientMenus, onNavigate, leaveSettings } = deps;
   const { browser, browserTab, revealBrowser, markBrowserPending, review, activity, sidechat, docs, views, terminals, closeQuickOpen } = panels;
   const { overlay } = state;
@@ -30,6 +37,15 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
   const shell = sidebar.closest<HTMLElement>(".shell")!;
   const notifications = document.querySelector<HTMLElement>(".notifications")!;
   const fullscreenButton = $("browser-fullscreen");
+  const slots = panel.querySelector<HTMLElement>(".wb-slots")!;
+  const slotHandle = $("workbench-slot-splitter");
+  /** Leaves that were on screen at the last render. A leaf that appears is loaded once. */
+  let presented = new Set<WorkbenchLeaf>();
+  /** The leaf `activate` is about to load itself. */
+  let activating: WorkbenchLeaf | undefined;
+  let sidechatShown = false;
+  /** Destination whose width the dock has. */
+  let widthShown: DestinationName | undefined;
   let suspendedRoute: WorkbenchRoute | undefined;
   let openedForDetails = false;
   let suppressNavigation = false;
@@ -52,6 +68,7 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
   // The drawer and sheet share the dock's DOM, including the live browser.
   // Leave native modal dialogs outside the inert background so they can stack.
   function syncOverlay() {
+    syncRail();
     const modal = !panel.hidden && (overlay.matches || state.fullscreen);
     scrim.hidden = !modal || state.fullscreen;
     if (modal && sidebar.classList.contains("open")) $("menu").click();
@@ -91,7 +108,7 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
   function setBrowserFullscreen(on: boolean) {
     state.fullscreen = Boolean(on);
     panel.classList.toggle("browser-fullscreen", state.fullscreen);
-    stageWidth.resize();
+    widthSplitter.resize();
     syncOverlay();
     fullscreenButton.ariaPressed = String(state.fullscreen);
     fullscreenButton.title = fullscreenButton.ariaLabel = state.fullscreen ? "Exit full screen" : "Full screen browser";
@@ -118,29 +135,154 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
     if (state.fullscreen) setBrowserFullscreen(false);
   }
 
+  // ---- Slots ------------------------------------------------------------------
+  const onScreen = (): WorkbenchLeaf[] => panel.hidden ? []
+    : [...(state.layout.upper ? [state.layout.upper] : []), ...state.layout.lower];
+
+  /** Loads what a leaf shows. Only a lower leaf the user opened may take the focus. */
+  function show(leaf: WorkbenchLeaf, focus = false) {
+    if (leaf === "terminal") void terminals.show({ focus });
+    views[leaf]?.load();
+    docs.activate(leaf);
+  }
+  function showSidechat(visible: boolean) {
+    if (visible === sidechatShown) return;
+    sidechatShown = visible;
+    sidechat.visible(visible);
+  }
+  const syncRail = () => rail.render({ open: onScreen(), hidden: state.suspended || overlay.matches });
+
+  /** Draws the tabs, the slots and the rail from the layout. */
+  function render() {
+    const { active: selected, destination, layout } = state;
+    panel.classList.toggle("details-sheet", selected === "details" && sheet.matches);
+    panel.dataset.mode = sheet.matches ? "sheet" : overlay.matches ? "drawer" : "dock";
+    $("details-back").hidden = openedForDetails;
+    syncRail();
+    if (panel.hidden) return;
+    panel.ariaLabel = destination!;
+    $("git-heading").hidden = destination !== "Git";
+    for (const key of Object.keys(destinations) as DestinationName[]) trigger(key).ariaExpanded = String(key === destination);
+    tabs.showTabs();
+    // The panels stay where they are in the document, so terminals and lists keep their state.
+    for (const name of tabs.names) {
+      $($("tab-" + name).getAttribute("aria-controls")!).hidden =
+        layout.upper !== name && !(layout.lower as readonly string[]).includes(name);
+    }
+    panel.dataset.upper = layout.upper ?? "";
+    panel.dataset.lower = LOWER_LEAVES.filter(leaf => layout.lower.includes(leaf)).join(" ");
+    panel.dataset.columns = layout.lower.length > 1 ? "2" : "1";
+    slotHandle.hidden = !layout.upper || !layout.lower.length;
+    if (slotHandle.hidden) panel.style.setProperty("--wb-lower-h", layout.lowerHeight + "px");
+    else lowerSize.resize();
+    const focused = document.activeElement;
+    if (panel.contains(focused) && (focused!.closest("[hidden]") ||
+        (panel.dataset.selected !== selected && focused!.matches('.wb-top [role="tab"]')))) {
+      $("tab-" + selected).focus({ preventScroll: true });
+    }
+    if (layout.upper === "details") activity.markRead();
+    panel.dataset.selected = selected;
+    showSidechat(layout.lower.includes("sidechat"));
+    const now = new Set(onScreen());
+    const added = [...now].filter(leaf => !presented.has(leaf));
+    presented = now;
+    for (const leaf of added) if (leaf !== activating) show(leaf);
+    // The native browser measures again: the lower slot changes the room of the upper one.
+    browser.layout();
+  }
+
+  // ---- Sizes ------------------------------------------------------------------
+  // Only the upper slot sets the width, so opening a lower tool never moves the dock or the browser.
+  const widthOwner = (): DestinationName => destinationOf(state.layout.upper ?? "") ?? "Tools";
+  const widthRange = () => widthLimits({ innerWidth, mainOffsetLeft: main.offsetLeft, railWidth: rail.element.offsetWidth });
+  const widthSplitter = mountSplitter({
+    handle: $("workbench-splitter"), axis: "horizontal", direction: -1, limits: widthRange,
+    defaultSize: () => defaultWidth(widthOwner(), widthRange()),
+    apply(width) {
+      panel.style.width = overlay.matches ? "" : width + "px";
+      render();
+    },
+    save(width) {
+      const owner = widthOwner();
+      state.layout = { ...state.layout, widths: { ...state.layout.widths, [owner]: width } };
+      if (state.project) store(layoutStorageKeys(state.project.id).panels[owner], width);
+      remember();
+    },
+    resizing: [panel, $("workbench-splitter")],
+  });
+  const lowerSize = mountSplitter({
+    handle: slotHandle, axis: "vertical", direction: -1, defaultSize: () => LAYOUT_LIMITS.lowerHeight,
+    limits: () => ({ min: LAYOUT_LIMITS.minLowerHeight, max: clampLowerHeight(Number.MAX_SAFE_INTEGER, slots.clientHeight) }),
+    apply(height) {
+      panel.style.setProperty("--wb-lower-h", height + "px");
+      browser.layout();
+    },
+    save(height) {
+      state.layout = { ...state.layout, lowerHeight: height };
+      remember();
+    },
+    resizing: [panel, slotHandle],
+  });
+  // Both observers apply a frame later: a new size resizes what other observers watch in the same one.
+  new ResizeObserver(() => requestAnimationFrame(() => { if (!panel.hidden && !slotHandle.hidden) lowerSize.resize(); })).observe(slots);
+  function fitWidth() {
+    const owner = widthOwner();
+    if (owner === widthShown) return widthSplitter.resize();
+    widthShown = owner;
+    widthSplitter.restore(state.layout.widths[owner]);
+  }
+  const sidebarWidth = mountSplitter({
+    handle: $("sidebar-splitter"), axis: "horizontal", direction: 1, defaultSize: () => 268,
+    limits: () => ({ min: 248, max: 320 }),
+    apply(width) {
+      shell.style.setProperty("--sidebar-width", width + "px");
+      widthSplitter.resize();
+    },
+    save: width => store("penguin-sidebar-width", width),
+    resizing: [sidebar],
+  });
+  sidebarWidth.restore(Number(stored("penguin-sidebar-width")));
+  window.addEventListener("resize", () => widthSplitter.resize());
+  new ResizeObserver(() => requestAnimationFrame(() => widthSplitter.resize())).observe(sidebar);
+  /** Keeps a change of the layout: in the tab record now, in the view state with the route. */
+  function remember() {
+    tabs.remember();
+    notifyNavigation(false);
+  }
+
   // ---- Opening and closing ----------------------------------------------------
-  function activate(name: string, explicit = true) {
+  /** Lets go of the upper leaf before another one, or none, takes its place. False keeps it. */
+  function leaveUpper(next: string | null) {
+    const current = state.layout.upper;
+    if (!current || current === next) return true;
+    if (current === "files" && !views.files.leaveEditor()) return false;
+    if (current === browserTab) browser.hide();
+    return true;
+  }
+
+  /** `user` is false when a saved layout or a route opens the leaf; the focus then stays where it is. */
+  function activate(name: string, explicit = true, user = true) {
     tabs.closeTabMenu();
     if (name !== "details") openedForDetails = false;
     const next = destinationOf(name);
-    if (!next || state.suspended) return;
-    if (state.active === "files" && name !== state.active && !views.files.leaveEditor()) return;
-    if (state.active === browserTab && name !== state.active) browser.hide();
+    if (!next || !isWorkbenchLeaf(name) || state.suspended) return;
+    if (slotOf(name) === "upper" && !leaveUpper(name)) return;
     if (name === browserTab) markBrowserPending(false);
-    const switched = tabs.selectTab(name, next);
+    state.layout = openLeaf(state.layout, name);
+    tabs.selectTab(name, next);
+    activating = name;
     if (state.fullscreen && name !== browserTab) setBrowserFullscreen(false);
-    if (switched) restoreWidth();
-    else stageWidth.resize();
+    fitWidth();
+    activating = undefined;
     tabs.scrollToTab();
-    if (name === "terminal") void terminals.show();
-    views[name]?.load();
-    docs.activate(name);
+    show(name, user && state.layout.focus === "lower");
     browser.layout();
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(tabs.syncOverflow);
     notifyNavigation(explicit);
   }
 
-  function setOpen(open: boolean, { name = state.active, explicit = true, navigate = true }: { name?: string; explicit?: boolean; navigate?: boolean } = {}) {
+  function setOpen(open: boolean, { name = state.active, explicit = true, navigate = true, user = true }:
+    { name?: string; explicit?: boolean; navigate?: boolean; user?: boolean } = {}) {
     if (state.suspended) return;
     if (!open && !views.files.leaveEditor()) return;
     if (!open) browser.hide();
@@ -154,22 +296,56 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
       if (!open) for (const view of Object.values(views)) view.invalidate();
     }
     if (open) {
-      activate(name, explicit);
+      activate(name, explicit, user);
       syncOverlay();
     } else {
       tabs.closeTabMenu();
       if (state.fullscreen) setBrowserFullscreen(false);
       syncOverlay();
       delete panel.dataset.selected;
-      sidechat.visible(false);
+      presented.clear();
+      showSidechat(false);
       views.files.release();
       browser.layout();
       $("activity-panel").hidden = true;
-      trigger(state.destination!).ariaExpanded = "false";
-      trigger(state.destination!).focus();
+      if (state.destination) {
+        trigger(state.destination).ariaExpanded = "false";
+        // A rail button that closed its tool keeps the focus.
+        if (!rail.element.contains(document.activeElement)) trigger(state.destination).focus();
+      }
       if (navigate) notifyNavigation(false);
     }
   }
+
+  /** Closes one leaf. The other slot stays, and the workbench closes with its last leaf. */
+  function closeLeaf(leaf: WorkbenchLeaf) {
+    const slot = slotOf(leaf);
+    if (slot === "upper" && !leaveUpper(null)) return;
+    const next = closeSlot(state.layout, slot, leaf);
+    const focused = focusedLeaf(next);
+    state.layout = next;
+    if (!focused) {
+      tabs.remember();
+      return setOpen(false);
+    }
+    if (slot === "upper" && state.fullscreen) setBrowserFullscreen(false);
+    tabs.selectTab(focused, destinationOf(focused)!);
+    fitWidth();
+    tabs.scrollToTab();
+    notifyNavigation(false);
+  }
+
+  /** What a rail button does. */
+  function toggle(tool: ToolName) {
+    if (state.suspended) return;
+    const shown = onScreen().find(leaf => toolOf(leaf) === tool);
+    if (shown) return closeLeaf(shown);
+    // On an empty layout the toggle names the leaf the tool opens with: the one it showed last.
+    const last = tabs.recentOf(TOOLS[tool].leaves);
+    const opened = toggleTool(emptyLayout(), tool, last ? { [tool]: last } : {});
+    setOpen(true, { name: focusedLeaf(opened)!, explicit: !panel.hidden });
+  }
+
   for (const [key, command] of Object.entries(destinations) as [DestinationName, (typeof destinations)[DestinationName]][]) {
     const control = trigger(key);
     control.title = control.ariaLabel = command.label;
@@ -180,6 +356,19 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
   }
   $("workbench-collapse").onclick = $("workbench-close").onclick = () => setOpen(false);
 
+  // Working in a slot makes it the focused one, which the tabs, the route and the breadcrumb name.
+  slots.addEventListener("focusin", event => {
+    const section = (event.target as Element).closest<HTMLElement>("[data-slot]");
+    if (!section || panel.hidden) return;
+    const leaf = section.dataset.slot === "upper" ? state.layout.upper
+      : state.layout.lower.find(open => section.id === "panel-" + open);
+    if (!leaf || leaf === focusedLeaf(state.layout)) return;
+    state.layout = openLeaf(state.layout, leaf);
+    tabs.selectTab(leaf, destinationOf(leaf)!);
+    render();
+    notifyNavigation(false);
+  });
+
   function reveal(name: string) {
     if (!destinationOf(name)) return;
     if (state.suspended) leaveSettings();
@@ -188,7 +377,7 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
   }
   function openFile(path: string, deleted = false) {
     if (state.suspended) leaveSettings();
-    const fromGit = state.destination === "Git" && !panel.hidden && !deleted;
+    const fromGit = !panel.hidden && !deleted && destinationOf(state.layout.upper ?? "") === "Git";
     setOpen(true, { name: deleted ? "diffs" : "files" });
     if (state.active !== (deleted ? "diffs" : "files")) return;
     (views[state.active] as Explorer).navigate({ path, fromGit, kind: deleted ? "diff" : "file", staged: false });
@@ -204,54 +393,9 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
     else exitBrowserFullscreen();
   }
   function toggleTerminal() {
-    if (!panel.hidden && state.active === "terminal") setOpen(false);
+    if (!panel.hidden && state.layout.lower.includes("terminal")) closeLeaf("terminal");
     else setOpen(true, { name: "terminal" });
   }
-
-  // ---- Width ------------------------------------------------------------------
-  const available = () => innerWidth - main.offsetLeft - 480;
-  function showStage(width: number) {
-    const { active: selected, destination } = state;
-    const details = selected === "details";
-    panel.style.width = overlay.matches ? "" : width + "px";
-    panel.classList.toggle("details-sheet", details && sheet.matches);
-    panel.dataset.mode = sheet.matches ? "sheet" : overlay.matches ? "drawer" : "dock";
-    $("details-back").hidden = openedForDetails;
-    if (panel.hidden) return;
-    panel.ariaLabel = destination!;
-    $("git-heading").hidden = destination !== "Git";
-    for (const key of Object.keys(destinations) as DestinationName[]) trigger(key).ariaExpanded = String(key === destination);
-    tabs.showTabs();
-    if (panel.contains(document.activeElement) && (document.activeElement!.closest("[hidden]") ||
-        (panel.dataset.selected !== selected && document.activeElement!.matches('[role="tab"]')))) {
-      $("tab-" + selected).focus({ preventScroll: true });
-    }
-    if (details) activity.markRead();
-    if (panel.dataset.selected !== selected) sidechat.visible(selected === "sidechat");
-    panel.dataset.selected = selected;
-    browser.layout();
-  }
-  const stageWidth = installSplitter(panel, $("workbench-splitter"), {
-    initial: 440, direction: -1, apply: showStage,
-    limits() {
-      return { min: 360, max: Math.max(360, Math.min(720, available())) };
-    },
-  });
-  function restoreWidth() {
-    const { project } = state;
-    stageWidth.restore(project && "penguin-panel-v2:" + project.id + ":" + state.destination,
-      project && "penguin-workbench-width:" + project.id, destinations[state.destination!].width);
-  }
-  const sidebarWidth = installSplitter(sidebar, $("sidebar-splitter"), {
-    initial: 280, direction: 1, limits: () => ({ min: 248, max: 320 }),
-    apply(width) {
-      shell.style.setProperty("--sidebar-width", width + "px");
-      stageWidth.resize();
-    },
-  });
-  sidebarWidth.restore("penguin-sidebar-width");
-  window.addEventListener("resize", () => stageWidth.resize());
-  new ResizeObserver(() => stageWidth.resize()).observe(sidebar);
 
   // ---- Settings, routes and projects ------------------------------------------
   function route(): WorkbenchRoute {
@@ -281,10 +425,10 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
           (views[state.active]?.kind === "turn" ? undefined : views[state.active]?.path) === kept.filePath) {
         panel.hidden = false;
         shell.classList.add("workbench-open");
-        stageWidth.resize();
-        syncOverlay();
-        views[state.active]?.load();
+        widthSplitter.resize();
+        for (const leaf of onScreen()) views[leaf]?.load();
       } else if (kept?.workbenchTab) restore(kept.workbenchTab, kept.filePath);
+      syncOverlay();
     }
     return true;
   }
@@ -299,7 +443,7 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
         if (!panel.hidden) setOpen(false);
         return;
       }
-      setOpen(true, { name });
+      setOpen(true, { name, user: false });
       if ((name === "files" || name === "diffs") && views[name].path !== path) {
         if (path) views[name].navigate({ path, kind: name === "files" ? "file" : "diff", staged: false });
         else views[name].close();
@@ -308,7 +452,17 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
       suppressNavigation = false;
     }
   }
-  function setProject(next: WorkbenchProject | undefined) {
+  /** The layout of a project: the durable one, else what this browser stored, however old. */
+  function loadLayout(projectId: string | undefined, durable: unknown): WorkbenchLayout {
+    if (!projectId) return emptyLayout();
+    const keys = layoutStorageKeys(projectId);
+    return migrateLayout({
+      durable, tabs: tabs.saved() ?? stored(keys.tabs),
+      panels: { Git: stored(keys.panels.Git), Tools: stored(keys.panels.Tools) },
+      projectWidth: stored(keys.projectWidth), globalWidth: stored(keys.globalWidth),
+    });
+  }
+  function setProject(next: WorkbenchProject | undefined, durable?: unknown) {
     const changed = next?.id !== state.project?.id || next?.workspace !== state.project?.workspace;
     state.project = next;
     if (!changed) return;
@@ -316,10 +470,15 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
     terminals.reset();
     closeQuickOpen();
     tabs.restoreTabs();
+    state.layout = loadLayout(next?.id, durable);
+    state.active = focusedLeaf(state.layout) ?? state.active;
+    widthShown = undefined;
+    lowerSize.restore(state.layout.lowerHeight);
+    presented.clear();
     if (state.suspended) {
       suspendedRoute = {};
       delete panel.dataset.selected;
-      sidechat.visible(false);
+      showSidechat(false);
     }
     state.destination = undefined;
     docs.project(next);
@@ -328,76 +487,16 @@ export function mountWorkbenchStage(deps: WorkbenchDeps, state: WorkbenchState, 
     panels.watch();
     if (!panel.hidden) {
       suppressNavigation = true;
-      try { activate(state.active, false); } finally { suppressNavigation = false; }
+      try { activate(state.active, false, false); } finally { suppressNavigation = false; }
       syncOverlay();
     }
   }
 
-  return {
-    activate, reveal, openFile, setOpen, closeDetails, dismissOverlay, notifyNavigation, toggleTerminal, exitBrowserFullscreen,
-    resize: stageWidth.resize, suspend, route, restore, setProject,
-  };
-}
+  syncRail();
 
-// Save only explicit edits. A smaller window must never replace a preferred width.
-function installSplitter(panel: HTMLElement, handle: HTMLElement, { initial, direction, limits, apply }: SplitterOptions) {
-  const shell = panel.closest(".shell")!;
-  const widths = new Map<string, number>();
-  let preferred = initial, key: string | undefined, offset: number, startWidth: number;
-  handle.title = "Drag to resize · Double-click to reset";
-  function resize(value = preferred) {
-    const { min, max } = limits();
-    const width = Math.round(Math.max(min, Math.min(max, value)));
-    handle.ariaValueMin = String(min);
-    handle.ariaValueMax = String(max);
-    handle.ariaValueNow = String(width);
-    apply(width);
-  }
-  function save(value = Number(handle.ariaValueNow)) {
-    preferred = value;
-    if (key) widths.set(key, preferred);
-    try { if (key) localStorage.setItem(key, String(preferred)); } catch { /* Storage is optional. */ }
-  }
-  handle.ondblclick = () => {
-    save(initial);
-    resize();
-  };
-  handle.onpointerdown = event => {
-    if (event.button !== 0) return;
-    startWidth = Number(handle.ariaValueNow);
-    offset = startWidth - direction * event.clientX;
-    handle.setPointerCapture(event.pointerId);
-    panel.classList.add("resizing");
-    shell.classList.add("is-resizing");
-  };
-  handle.onpointermove = event => {
-    if (handle.hasPointerCapture(event.pointerId)) resize(direction * event.clientX + offset);
-  };
-  handle.onlostpointercapture = () => {
-    panel.classList.remove("resizing");
-    shell.classList.remove("is-resizing");
-    if (Number(handle.ariaValueNow) !== startWidth) save();
-  };
-  handle.onkeydown = event => {
-    const width = Number(handle.ariaValueNow);
-    const next = ({ ArrowLeft: width - 24 * direction, ArrowRight: width + 24 * direction, Home: 0, End: innerWidth } as Record<string, number | undefined>)[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    resize(next);
-    if (Number(handle.ariaValueNow) !== width) save();
-  };
   return {
-    resize,
-    restore(storageKey: string | undefined, legacyKey?: string, defaultWidth = initial) {
-      initial = defaultWidth;
-      key = storageKey;
-      preferred = initial;
-      try {
-        const saved = key && Number(widths.get(key) ?? localStorage.getItem(key) ??
-          (legacyKey && localStorage.getItem(legacyKey)) ?? (direction < 0 ? localStorage.getItem("workbench-width") : null));
-        if (Number.isFinite(saved) && (saved as number) > 0) preferred = saved as number;
-      } catch { /* Storage can be disabled. */ }
-      resize();
-    },
+    activate, reveal, openFile, setOpen, closeDetails, dismissOverlay, notifyNavigation, toggle, toggleTerminal, exitBrowserFullscreen,
+    resize: () => widthSplitter.resize(), suspend, route, restore, setProject,
+    layoutFor: (projectId: string) => state.project?.id === projectId ? state.layout : undefined,
   };
 }

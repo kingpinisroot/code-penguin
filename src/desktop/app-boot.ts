@@ -25,7 +25,7 @@ export const reasonLabels: Record<string, string | undefined> = {
 
 type BootDeps = Pick<AppContext,
   "state" | "request" | "stream" | "notice" | "prependPluginIcon" | "activeProject" | "settingsBusy" | "navigation" | "settings" | "models" |
-  "chat" | "keyboard" | "sources" | "composer" | "sidebar" | "runtimePicker" | "permissions" | "cockpit" | "renderer" | "hub" | "plugins" |
+  "chat" | "keyboard" | "sources" | "composer" | "sidebar" | "runtimePicker" | "permissions" | "cockpit" | "renderer" | "runSlots" | "runLanes" | "hub" | "plugins" |
   "mcp" | "skills" | "workbench" | "onboarding">;
 
 export function mountAppBoot(deps: BootDeps) {
@@ -36,7 +36,7 @@ export function mountAppBoot(deps: BootDeps) {
   function renderBoot() {
     const data = state.boot!;
     const project = activeProject();
-    deps.workbench.setProject(project);
+    deps.workbench.setProject(project, project && data.viewState?.projectId === project.id ? data.viewState.layout : undefined);
     deps.sidebar.rememberSearch(false);
     deps.navigation.updateRoute();
     $("workspace-name").textContent = project?.name ?? "Choose a project";
@@ -54,6 +54,12 @@ export function mountAppBoot(deps: BootDeps) {
     deps.permissions.renderPermission();
     deps.settings.syncRuntimeProject();
     deps.settings.renderRunDefaults(deps.settings.settingsUi.locked("defaults") ? Object.fromEntries(new FormData($("defaults"))) as Record<string, string> : undefined);
+    deps.settings.renderUtilityModel(deps.settings.settingsUi.locked("utility-model-form") ? {
+      provider: $<HTMLSelectElement>("utility-provider").value,
+      model: $<HTMLSelectElement>("utility-model").value,
+      autoTitle: $<HTMLInputElement>("utility-auto-title").checked,
+      handoffSummary: $<HTMLInputElement>("utility-handoff-summary").checked,
+    } : undefined);
     $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
     deps.settings.renderBackground(data.background);
     if (!deps.settings.settingsUi.locked("notification-settings")) {
@@ -111,6 +117,8 @@ export function mountAppBoot(deps: BootDeps) {
     deps.hub.renderIntegrationsOverview();
     deps.permissions.renderSettingsDanger();
     deps.onboarding.renderOnboardingSurface();
+    deps.runSlots.sync();
+    deps.runLanes.sync();
     deps.runtimePicker.syncControls();
   }
   async function reloadBoot() {
@@ -138,6 +146,7 @@ export function mountAppBoot(deps: BootDeps) {
     for (const { id, label } of state.runtimes) deps.models.runtimeNames[id] = label;
     state.catalog = null;
     deps.mcp.mcpConnections.clear();
+    deps.mcp.mcpToolCounts.clear();
     renderBoot();
     void loadCapabilities();
     if (state.view === "mcp" && !$("mcp-catalog").hidden) void deps.mcp.loadMcpCatalog();
@@ -260,14 +269,21 @@ export function mountAppBoot(deps: BootDeps) {
     const status = el("p", server ? `Checking ${server}…` : "Checking configured servers…", "muted");
     status.setAttribute("role", "status");
     result.replaceChildren(status);
-    if (server) deps.mcp.mcpConnections.delete(server);
-    else deps.mcp.mcpConnections.clear();
+    if (server) {
+      deps.mcp.mcpConnections.delete(server);
+      deps.mcp.mcpToolCounts.delete(server);
+    } else {
+      deps.mcp.mcpConnections.clear();
+      deps.mcp.mcpToolCounts.clear();
+    }
     let hasResults = false;
+    let discoveredTools: ToolInfo[] = [];
     try {
       await stream("/api/tools", { projectId: activeProject()?.id, mcpServer: server }, ({ type, data }) => {
         if (type === "tools") {
           hasResults = true;
           const tools = (data as ToolInfo[]).filter((tool) => tool.name.startsWith("mcp__"));
+          discoveredTools = tools;
           status.textContent = tools.length ? `${tools.length} MCP tool${tools.length === 1 ? "" : "s"} available` : "No MCP tools were returned.";
           for (const tool of tools) result.append(deps.renderer.activity(tool.name, tool.description));
         } else if (type === "mcp_connection") {
@@ -279,6 +295,14 @@ export function mountAppBoot(deps: BootDeps) {
           result.append(el("p", typeof data === "string" ? data : pretty(data), "connection-issue"));
         }
       });
+      if (hasResults) {
+        const checked = server ? [server] : [...deps.mcp.mcpConnections.keys()];
+        for (const name of checked) {
+          if (deps.mcp.mcpConnections.get(name) !== "connected") continue;
+          const prefix = `mcp__${name.replace(/[^a-zA-Z0-9_-]/g, "_")}__`;
+          deps.mcp.mcpToolCounts.set(name, discoveredTools.filter(tool => tool.name.startsWith(prefix)).length);
+        }
+      }
       if (!hasResults) status.textContent = "Connection check ended before returning tools.";
     } catch (error) { status.textContent = (error as Error).message; }
     finally {
@@ -317,10 +341,16 @@ export function mountAppBoot(deps: BootDeps) {
       // state, while an explicitly collapsed panel stays collapsed.
       if (location.hash) {
         const hashed = deps.navigation.hashRoute();
+        // A chat opened while startup requests were still in flight must not be cleared by an empty #chat hash.
+        if (hashed.view === "chat" && !hashed.chatId && state.session &&
+            (!hashed.projectId || hashed.projectId === state.session.projectId)) {
+          hashed.chatId = state.session.id;
+          if (!hashed.projectId && state.session.projectId) hashed.projectId = state.session.projectId;
+        }
         const saved = route && (!hashed.projectId || hashed.projectId === route.projectId) ? route : null;
-        const state = history.state;
-        const collapsed = Boolean(state && typeof state === "object" &&
-          "workbenchTab" in state && !state.workbenchTab && !state.filePath);
+        const historyState = history.state;
+        const collapsed = Boolean(historyState && typeof historyState === "object" &&
+          "workbenchTab" in historyState && !historyState.workbenchTab && !historyState.filePath);
         if (saved && !collapsed) {
           if (!hashed.workbenchTab && !hashed.filePath && hashed.details === undefined) {
             hashed.workbenchTab = saved.workbenchTab;

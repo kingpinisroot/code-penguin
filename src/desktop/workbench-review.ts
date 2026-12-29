@@ -1,6 +1,7 @@
 import type { ChangeArtifact } from "../core/changes.js";
 import type { ChangesetResponse, FileDiff, GitBlameResponse, GitLogResponse } from "./git-read.js";
 import type { ButtonFn, ElFn } from "./renderer-types.js";
+import { showDiff } from "./tool-ledger.js";
 
 type PageKind = "changes" | "log" | "blame";
 
@@ -189,7 +190,8 @@ export function reviewViews({ el, button, patch, loadInto, openFile }: ReviewVie
       group.append(item);
     }
     if (changes.omittedFiles) group.append(note(`${changes.omittedFiles} more files omitted`));
-    row.firstElementChild!.querySelector(".tool-label")?.append(` · ${changes.files.length} file${changes.files.length > 1 ? "s" : ""}`);
+    row.firstElementChild!.querySelector(".tool-target")?.append(` · ${changes.files.length} file${changes.files.length > 1 ? "s" : ""}`);
+    showDiff(el, row, changes.files, changes.omittedFiles);
     row.append(group);
   }
   return { page, artifact, reset: () => viewed.clear() };

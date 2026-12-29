@@ -1,10 +1,8 @@
 import path from "node:path";
-import fsp from "node:fs/promises";
-import type { Dirent } from "node:fs";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import { relativeInside } from "../util/pathContainment.js";
-import { resolveReadableToolPath, getPathDenyPredicate, isIgnoredDir, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { readTextEntries, resolveReadableToolPath, getPathDenyPredicate, isIgnoredDir, type TextEntry, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 
 export interface ListFilesArgs {
   /** Directory to list, relative to the workspace. Defaults to "." */
@@ -41,13 +39,13 @@ async function walk(
 ): Promise<boolean> {
   let dirents;
   try {
-    dirents = await fsp.readdir(absDir, { withFileTypes: true });
+    dirents = await readTextEntries(absDir);
   } catch {
     // Unreadable directory: skip silently but keep walking elsewhere.
     return false;
   }
-  const dirs: Dirent[] = [];
-  const files: Dirent[] = [];
+  const dirs: TextEntry[] = [];
+  const files: TextEntry[] = [];
   for (const d of dirents) {
     const childAbs = path.join(absDir, d.name);
     // Denied entries are omitted entirely; denied directories are not walked.

@@ -1,4 +1,5 @@
 import { defaultModelFor, MAX_OUTPUT_TOKENS_LIMIT, type EnvLike } from "../llm/provider.js";
+import { takesConcurrentRequests } from "../llm/endpoint.js";
 import { ConfigError, PROVIDER_ALIASES, createConfiguredProvider, endpointAdapter, endpointProvider, legacyProviderBaseUrl, normalizeProviderEndpoint } from "../llm/registry.js";
 import { desktopModelName, modelPreference as catalogPreference, type ModelCatalog } from "../llm/model-names.js";
 import { MODEL_CAPABILITIES, type ModelCapabilities, type ModelReasoningOptions } from "../llm/models.js";
@@ -71,7 +72,14 @@ interface LegacyProvider extends StoredProvider {
   manualModels?: string[];
 }
 
-export type Selection = { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }> };
+export interface UtilityModelSelection {
+  provider: string;
+  model: string;
+  autoTitle?: boolean;
+  handoffSummary?: boolean;
+}
+
+export type Selection = { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; utilityModel?: UtilityModelSelection | null };
 type StoredPreferences = { providers?: LegacyProvider[]; defaults?: Selection };
 
 const modelPreference = (profile: ProviderProfile | StoredProvider | undefined, model: string): DesktopModelPreference | undefined =>
@@ -144,6 +152,9 @@ export function cleanProviderSelections(defaults: Selection | undefined, profile
   }
   if (defaults.fallbacks) defaults.fallbacks = defaults.fallbacks.filter(
     ({ provider, model }) => offersModel(profiles, provider, model));
+  if (defaults.utilityModel && !offersModel(profiles, defaults.utilityModel.provider, defaults.utilityModel.model)) {
+    delete defaults.utilityModel;
+  }
 }
 
 export function migrateProviderPreferences(prefs: StoredPreferences, env: EnvLike = process.env): boolean {
@@ -594,6 +605,7 @@ export function desktopTarget(profile: ProviderProfile, model = profile.models[0
   const adapter = profileAdapter(profile);
   return {
     id: adapter, name: profile.label, profileId: profile.id, model,
+    concurrentRequests: takesConcurrentRequests(profile.legacyProvider ?? adapter, profile.baseUrl),
     async resolve() {
       const baseUrl = normalizeProviderEndpoint(profile.baseUrl);
       let apiKey: string | undefined;

@@ -1,3 +1,5 @@
+import { TOOLS, type WorkbenchDestination } from "./workbench-layout.js";
+
 export type CommandKey =
   | "terminal" | "sidebar" | "commit" | "find" | "newChat" | "search" | "quickOpen" | "detail" | "settings"
   | "shortcuts" | "send" | "alternate" | "after" | "newline" | "cycle" | "history" | "older" | "newer"
@@ -51,23 +53,23 @@ export function releasesKey(event: Pick<KeyboardEvent, "key">, key: CommandKey):
 
 export { keymap, shortcut, ariaShortcut, matchesKey };
 
-export type DestinationName = "Git" | "Tools";
+export type DestinationName = WorkbenchDestination;
 
 export interface Destination {
   id: string;
   button: string;
   label: string;
   symbol: string;
-  width: number;
   /** Workbench tabs that open in this destination. */
   leaves: string[];
 }
 
+const leavesOf = (destination: DestinationName): string[] =>
+  Object.values(TOOLS).filter(tool => tool.destination === destination).flatMap(tool => tool.leaves);
+
 export const destinations: Record<DestinationName, Destination> = {
-  Git: { id: "toggle-stage", button: "workbench-toggle", label: "Toggle Git", symbol: "fork", width: 480,
-    leaves: ["diffs", "review"] },
-  Tools: { id: "toggle-tools", button: "activity-toggle", label: "Toggle tools", symbol: "workbench", width: 440,
-    leaves: ["browser", "sidechat", "files", "terminal", "details", "drafts", "artifacts"] },
+  Git: { id: "toggle-stage", button: "workbench-toggle", label: "Toggle Git", symbol: "fork", leaves: leavesOf("Git") },
+  Tools: { id: "toggle-tools", button: "activity-toggle", label: "Toggle tools", symbol: "workbench", leaves: leavesOf("Tools") },
 };
 
 export function destinationOf(leaf: string): DestinationName | undefined {

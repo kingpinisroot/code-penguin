@@ -1,6 +1,8 @@
 import type { ProviderStatus } from "../llm/provider.js";
 import { describeRunEnd, nativeRunLimit, type RunEnd } from "../sessions/run-end.js";
-import type { HelperAgent } from "./chat-activity.js";
+import { formatClock, type HelperAgent } from "./chat-activity.js";
+import { dockOf, syncDock } from "./run-cockpit-dock.js";
+import { syncSandboxChip } from "./sandbox-chip-ui.js";
 import type { RuntimeId, StreamListener } from "./renderer-types.js";
 import type {
   CockpitLimit, CockpitView, PausedRun, RecoveryEvent, RetryCountdown, RunApiError, RunCockpitDeps, RunEventHandler, RunResultEvent, RunState,
@@ -204,6 +206,9 @@ export function mountRunStatus(deps: RunCockpitDeps, runCommand: (text: string) 
     for (const timer of document.querySelectorAll<HTMLElement>(".run-duration")) {
       timer.textContent = formatDuration(Math.max(0, now - Number(timer.dataset.startedAt)));
     }
+    for (const timer of document.querySelectorAll<HTMLElement>(".session-elapsed[data-started-at]")) {
+      timer.textContent = formatClock(now - Number(timer.dataset.startedAt));
+    }
     for (const timer of document.querySelectorAll<HTMLElement>(".tool-elapsed[data-started-at]")) {
       timer.textContent = formatDuration(Math.max(0, Date.now() - Number(timer.dataset.startedAt)));
     }
@@ -217,8 +222,11 @@ export function mountRunStatus(deps: RunCockpitDeps, runCommand: (text: string) 
       } else if (timer.textContent !== "Expired") {
         const panel = timer.closest("form")!;
         const actions = panel.querySelector(".row-actions")!;
-        if (document.activeElement!.closest(".row-actions, .secret-field")?.closest("form") === panel) panel.querySelector<HTMLElement>(".approval-links button")?.focus();
-        for (const control of actions.children as HTMLCollectionOf<HTMLButtonElement>) control.disabled = true;
+        const focused = document.activeElement!;
+        if (!focused.matches(".inbox-jump") && focused.closest(".row-actions, .secret-field")?.closest("form") === panel) {
+          panel.querySelector<HTMLElement>(".approval-links button, .inbox-jump")?.focus();
+        }
+        for (const control of actions.querySelectorAll<HTMLButtonElement>("button:not(.inbox-jump)")) control.disabled = true;
         // An expired form cannot be sent, so it keeps no secret.
         for (const field of panel.querySelectorAll(".secret-field")) {
           field.querySelector("input")!.value = "";
@@ -226,6 +234,8 @@ export function mountRunStatus(deps: RunCockpitDeps, runCommand: (text: string) 
           for (const control of field.children as HTMLCollectionOf<HTMLInputElement | HTMLButtonElement>) control.disabled = true;
         }
         timer.textContent = "Expired";
+        const owner = deps.runs.get(panel.dataset.runId!);
+        if (owner) dockOf(owner).setPhase(panel.dataset.requestId!, "expired");
         panel.querySelector(".approval-error")!.textContent = "This request expired. Ask the agent to try again.";
       }
     }
@@ -301,6 +311,9 @@ export function mountRunStatus(deps: RunCockpitDeps, runCommand: (text: string) 
   function renderRunNote() {
     const box = $("run-note");
     const { limit, info, running, paused, loopGuard } = deps.currentView;
+    // Drawn whenever a chat is opened and whenever a run starts, pauses or ends, so the dock follows from here.
+    syncDock(deps.currentView);
+    syncSandboxChip(deps.currentView);
     const focusedPause = document.activeElement === $("safe-pause");
     box.replaceChildren();
     if (running && deps.currentView.canPause) {
@@ -329,6 +342,8 @@ export function mountRunStatus(deps: RunCockpitDeps, runCommand: (text: string) 
       }
     }
     box.hidden = !box.childElementCount;
+    // For the request dock: what kind of note this is, the reason to stop first.
+    box.dataset.kind = !running && paused ? "paused" : !running && loopGuard ? "loop-guard" : limit ? "limit" : "running";
   }
 
   return {

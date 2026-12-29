@@ -16,7 +16,7 @@ import {
 } from "./provider.js";
 import { OpenAICompatibleProvider } from "./openaiCompatible.js";
 import { AnthropicProvider } from "./anthropic.js";
-import { assertProviderEndpoint, isLoopbackHostname, vendorKeyName } from "./endpoint.js";
+import { assertProviderEndpoint, isLoopbackHostname, takesConcurrentRequests, vendorKeyName } from "./endpoint.js";
 import { routeProviders, type ProviderTarget } from "./routing.js";
 
 export { ConfigError };
@@ -260,9 +260,12 @@ export async function createConfiguredProvider(
 }
 
 export function configuredTarget(spec: ProviderSpec | undefined, env: NodeJS.ProcessEnv = process.env): ProviderTarget {
+  const id = spec?.provider ?? "openai-compatible";
+  const alias = id.trim().toLowerCase();
   return {
-    id: spec?.provider ?? "openai-compatible",
+    id,
     model: spec?.model ?? spec?.name,
+    concurrentRequests: takesConcurrentRequests(alias, spec?.baseUrl ?? legacyProviderBaseUrl(alias, env)),
     resolve: () => createConfiguredProvider(spec, env),
   };
 }

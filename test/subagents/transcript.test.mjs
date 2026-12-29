@@ -112,6 +112,20 @@ test("the manager captures the helper's conversation, including after a provider
   assert.deepEqual(failed.transcript.entries.map(({ kind }) => kind), ["task", "assistant", "tool"]);
 });
 
+test("saves at the same time respect the limit of a conversation, across stores", async (t) => {
+  const home = await tempdir(t);
+  const directory = path.join(home, "subagent-transcripts", "session-1");
+  const limit = SUBAGENT_TRANSCRIPT_LIMITS.perConversation;
+  await fs.mkdir(directory, { recursive: true });
+  await Promise.all(Array.from({ length: limit - 2 }, (_, index) => fs.writeFile(path.join(directory, `${index}.json`), "{}")));
+  const stores = [new SubagentTranscriptStore(home), new SubagentTranscriptStore(home)];
+  const saved = await Promise.all(["a", "b", "c", "d"].map((id, index) => stores[index % 2].save("session-1", record({ id }))));
+  assert.deepEqual(saved, [true, true, false, false]);
+  assert.equal((await fs.readdir(directory)).length, limit);
+  // A full conversation can still replace a record, and holds up no other one.
+  assert.deepEqual(await Promise.all([stores[0].save("session-1", record({ id: "a" })), stores[1].save("session-2", record())]), [true, true]);
+});
+
 test("the store writes private atomic files, revalidates on read and refuses symlinks", async (t) => {
   const home = await tempdir(t);
   const store = new SubagentTranscriptStore(home);

@@ -11,7 +11,7 @@ import {
 } from "../../src/llm/openaiCompatible.ts";
 import { AnthropicProvider } from "../../src/llm/anthropic.ts";
 import { MockLlmProvider } from "../fixtures/localMock.ts";
-import { routeProviders } from "../../src/llm/routing.ts";
+import { PROVIDER_RETRY, routeProviders } from "../../src/llm/routing.ts";
 import { reasoningCapabilities } from "../../src/llm/reasoning.ts";
 import {
   createConfiguredProvider,
@@ -653,6 +653,8 @@ test("Anthropic: HTTP errors are readable and redact the key", async (t) => {
     baseUrl: server.baseUrl,
     apiKey: secret,
     defaultModel: "claude-test",
+    // Only the waits are left out; the number of attempts stays the production default.
+    retryDelayMs: 0,
   });
   await assert.rejects(
     provider.chat({ messages: [{ role: "user", content: "hi" }] }),
@@ -662,6 +664,7 @@ test("Anthropic: HTTP errors are readable and redact the key", async (t) => {
       return true;
     },
   );
+  assert.equal(server.requests.length, PROVIDER_RETRY.retries + 1, "every attempt reaches the server");
 });
 
 test("mock: deterministic final response and bash/read/write/glob/grep tool prompts", async () => {

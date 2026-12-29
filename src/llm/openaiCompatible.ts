@@ -29,7 +29,7 @@ import {
 import { isRecord, readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
 import { PROVIDER_RETRY, retryProviderRequest } from "./routing.js";
 import { isGeminiEndpoint, listModelMetadata, providerModelId } from "./models.js";
-import { assertProviderEndpoint } from "./endpoint.js";
+import { assertProviderEndpoint, takesConcurrentRequests } from "./endpoint.js";
 import { reasoningSetting } from "./reasoning.js";
 
 export { ProviderHttpError, ProviderNetworkError, ProviderResponseError };
@@ -60,6 +60,7 @@ export const MAX_DECODED_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 export class OpenAICompatibleProvider implements LlmProvider {
   id: string;
+  readonly concurrentRequests: boolean;
   private baseUrl: string;
   private apiKey?: string;
   private defaultModel: string;
@@ -76,6 +77,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
     assertProviderEndpoint(opts.baseUrl);
     this.id = opts.id ?? "openai-compatible";
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+    this.concurrentRequests = takesConcurrentRequests(this.id, this.baseUrl);
     this.apiKey = opts.apiKey;
     this.defaultModel = opts.defaultModel ?? "gpt-4o-mini";
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;

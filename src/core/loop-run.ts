@@ -72,7 +72,7 @@ export async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming)
   const { recovery, recoveryPolicy } = run;
   const requests = createRequests(context, run);
   const toolCalls = createToolCalls(context, run);
-  const { executeCall, commitCall, runCall, batchSize, closeCalls } = toolCalls;
+  const { propose, runCalls, batchSize, closeCalls, closeOpenCalls } = toolCalls;
   let stopReason: LoopResult["stopReason"] = "complete";
   let preTakenGuidance: GuidanceItem[] = [];
   /** Commit waiting guidance as user messages for the next model turn. */
@@ -143,7 +143,8 @@ export async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming)
       const delegation: ChatMessage = { role: "assistant", content: "", toolCalls: [opts.initialTool] };
       messages.push(delegation);
       await opts.onMessage?.(delegation, { turn: run.turns });
-      await runCall(opts.initialTool);
+      propose([opts.initialTool]);
+      await runCalls([opts.initialTool]);
     }
     while (run.turns < turnLimit) {
       if (opts.signal?.aborted) {
@@ -194,6 +195,7 @@ export async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming)
       };
       messages.push(assistant);
       await opts.onMessage?.(assistant, { turn: run.turns, reasoning: response.reasoning });
+      propose([...calls.values()]);
       if (assistant.content) await emit(opts.ui, { type: "agent_thought", data: assistant.content });
 
       if (requests.truncated) {
@@ -245,12 +247,8 @@ export async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming)
         // stays well-formed and a later /continue never mistakes it for an
         // interrupted call that may have had side effects.
         stopReason = "max-turns";
-        for (const call of calls.values()) {
-          const message: ChatMessage = { role: "tool", content: TURN_LIMIT_SKIPPED_RESULT, toolCallId: call.id };
-          messages.push(message);
-          skippedToolCalls++;
-          await opts.onMessage?.(message, { turn: run.turns });
-        }
+        skippedToolCalls += calls.size;
+        await closeCalls([...calls.values()], TURN_LIMIT_SKIPPED_RESULT);
         await emit(opts.ui, { type: "turn_limit", data: { action: "stopped", ...turnLimitState(), skippedToolCalls } });
         break;
       }
@@ -273,8 +271,7 @@ export async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming)
           break;
         }
         size = batchSize(pending, index);
-        // Results are recorded in call order, whichever finishes first.
-        for (const outcome of await Promise.all(pending.slice(index, index + size).map(executeCall))) await commitCall(outcome);
+        await runCalls(pending.slice(index, index + size));
         if (toolCalls.loopGuardTripped) {
           await closeCalls(pending.slice(index + size), LOOP_GUARD_SKIPPED_RESULT);
           stopReason = "loop-guard";
@@ -290,6 +287,7 @@ export async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming)
   } catch (error) {
     loopFailed = true;
     span.fail(error);
+    await closeOpenCalls().catch(() => undefined);
     throw error;
   } finally {
     opts.guidance?.close(opts.signal?.aborted ? "stopped" : loopFailed ? "failed"

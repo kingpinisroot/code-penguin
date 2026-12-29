@@ -1,16 +1,58 @@
 # Desktop workbench contract
 
-This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions, an embedded browser and an integrated terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts` (facade over `workbench-fs.ts`, `git-read.ts` and `turn-checkpoints.ts`), `src/desktop/workbench-api.ts`, `src/desktop/terminals.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `src/electron/main.ts` (plus `browser-view.ts`, `ipc.ts`, `keyring.ts` and `window.ts` beside it, built to `dist/electron/main.mjs`) and `src/electron/preload.ts` (built to `dist/electron/preload.cjs`).
+This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions, an embedded browser and an integrated terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts` (facade over `workbench-fs.ts`, `git-read.ts` and `turn-checkpoints.ts`), `src/desktop/workbench-api.ts`, `src/desktop/terminals.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `src/desktop/browser-layout.ts`, `src/desktop/workbench-layout.ts`, `src/electron/main.ts` (plus `browser-view.ts`, `ipc.ts`, `keyring.ts` and `window.ts` beside it, built to `dist/electron/main.mjs`) and `src/electron/preload.ts` (built to `dist/electron/preload.cjs`).
 
 ## Renderer layout
 
 While a chat is open, the renderer sends its ID as `session` on workspace, preview, Git, review, search and event requests (GET query or POST body) and in reveal/open messages. The new-worktree dialog reads the project branch without a session because it always starts from the project checkout. Chat changes restart the watcher. A folder change clears file previews and Git state. A stream closed with `workspace_changed` reconnects and refreshes the selected chat’s folder and branch badge.
 
-Git and Tools occupy one right-hand slot. The header controls share `aria-controls="workbench"`. Only the visible destination is expanded. Git owns `diffs` and `review`. Tools owns `browser`, `sidechat`, `files`, `terminal` and the Context leaves `details`, `drafts` and `artifacts`. The command registry in `commands.ts` maps each stable `workbenchTab` route to its destination. Files opened from Git can return to the mounted Git view. Browser activity belongs to Tools.
+Git and Tools share one dock on the right. A tool rail opens its tools, and the dock has two slots, one above the other. `workbench-layout.ts` holds the model and all of its rules as pure functions:
 
-The version 2 record under `penguin-tabs:<project>` partitions the old pins and recents by destination and remembers each last leaf. A former Details split seeds Context with Chat Details. Widths use `penguin-panel-v2:<project>:Git` and `penguin-panel-v2:<project>:Tools`, falling back to the old project width and then the original global width. Defaults are 480 and 440 px respectively. Only explicit resize edits persist. The dock reserves 480 px for chat and uses a 360–720 px range. At 1024 px and below it becomes a modal drawer, then a sheet at 700 px and below.
+| Tool | Destination | Slot | Leaves |
+| --- | --- | --- | --- |
+| `changes` | Git | upper | `diffs`, `review` |
+| `files` | Tools | upper | `files` |
+| `browser` | Tools | upper | `browser` |
+| `context` | Tools | upper | `details`, `drafts`, `artifacts` |
+| `terminal` | Tools | lower | `terminal` |
+| `sidechat` | Tools | lower | `sidechat` |
 
-Settings temporarily hides the slot, exits browser fullscreen and clears the modal background. The route retains the requested leaf and file. A workspace change discards the suspended selection. On return, restore the requested destination at its normal width. A drawer or sheet traps focus again. Hide the native browser before switching away, cancel pending frames and ignore late visibility responses. Only show it after measuring the visible viewport.
+- The upper slot shows one leaf. The lower slot shows the terminal, the side chat or both side by side. Either slot may be empty, so a lower tool can be open alone. With both empty the workbench is closed.
+- `lower` lists the open leaves with the one used last at the end. It is not a display order.
+- `focus` names the slot in use. `focusedLeaf(layout)` gives the one leaf the `workbenchTab` route and the breadcrumb name. The command registry in `commands.ts` maps each route to its destination.
+- A rail button toggles its tool. An upper tool replaces the upper leaf and reopens at the leaf it last showed. Closing a slot moves the focus to the other one.
+- Files opened from Git can return to the mounted Git view. Browser activity belongs to Tools.
+- Restoring the lower slot must not take the focus: call the terminal's `show({ focus: false })`. Without options it focuses the terminal.
+
+The stage (`workbench-ui-stage.ts`) draws this model. Every panel stays a flat child of `.wb-slots` with `data-slot`, and `#workbench` carries `data-upper`, `data-lower` (`terminal` before `sidechat`), `data-columns` and `--wb-lower-h`. The dock width follows the destination of the upper leaf, or Tools without one, so opening a lower tool never moves the dock. The tool rail is hidden in drawer and sheet modes and in Settings.
+
+Sizes, in CSS px:
+
+- Width: `widthLimits()` allows 360 to 1040 and keeps 416 for the chat beside the rail. Without a saved width, Git opens at 920 where the limits allow it, otherwise at 480, and Tools at 440.
+- Lower slot height: 333 by default. `clampLowerHeight()` keeps at least 240 for the upper slot and 160 for the lower one; the lower minimum wins where both do not fit.
+- `workbench-splitter.ts` resizes both axes by pointer, arrow keys, Home, End and double-click. Only these edits save. A smaller window shows a smaller panel and keeps the preferred size.
+- During a pointer drag the splitter sets `resizing` on the elements it is given. One of them must contain `#browser-viewport` whenever the drag can reach it, so that the native browser hides.
+- At 1024 px and below the dock becomes a modal drawer, then a sheet at 700 px and below.
+
+The layout is durable per project as the optional `layout` field of `GET`/`PUT /api/view-state`:
+
+```ts
+interface PersistedWorkbenchLayout {
+  upper: "diffs" | "review" | "files" | "browser" | "details" | "drafts" | "artifacts" | null;
+  lower: ("terminal" | "sidechat")[];             // no duplicates
+  focus: "upper" | "lower";
+  lowerHeight: number;                            // finite, stored between 160 and 10000
+  widths: { Git?: number; Tools?: number };       // finite and positive, only widths the user set
+}
+```
+
+A `PUT` with an invalid layout fails with 400 `invalid_parameter` (`parameter: "layout"`). Omitting `layout` keeps the stored one, so a client that saves only the route cannot erase it, and `null` removes it. The response has no `layout` field while none is stored. A damaged stored layout is dropped without losing the rest of the view.
+
+`migrateLayout()` reads older places in this order. The leaves come from the durable layout, then from `penguin-tabs:<project>`. That record stays at version 2 and may carry `upper`, `lower`, `focus` and `lowerHeight` beside its old fields. Without them its `active` leaf fills its slot alone, so an old `terminal` or `sidechat` opens the lower slot with `upper: null`. Each width comes from the durable layout, then `penguin-panel-v2:<project>:<destination>`, `penguin-workbench-width:<project>` and `workbench-width`. A saved width is never widened to a newer default. The route still decides whether the workbench opens.
+
+The version 2 record under `penguin-tabs:<project>` also partitions the old pins and recents by destination and remembers each last leaf. A former Details split seeds Context with Chat Details.
+
+Settings temporarily hides the dock, exits browser fullscreen and clears the modal background. The route retains the requested leaf and file. A workspace change discards the suspended selection. On return, restore the requested destination at its normal width. A drawer or sheet traps focus again. Hide the native browser before switching away, cancel pending frames and ignore late visibility responses. Only show it after measuring the visible viewport.
 
 Mod+B outside editing controls toggles the main sidebar on wide screens and operates the temporary navigation below 1280 px. The global `penguin-sidebar-hidden` preference leaves the existing rail choice and sidebar width intact.
 
@@ -70,7 +112,7 @@ Errors use an HTTP status and this body:
 | `binary_file` | 415 | Contains a NUL byte or is not valid UTF-8; `details.size` |
 | `file_too_large` | 413 | Over the limit; `details: { size, limit }` |
 | `not_a_git_repository` | 409 | Diff requested in a workspace that is not a Git repository |
-| `git_unavailable` | 503 | `git` is not installed or not on `PATH` |
+| `git_unavailable` | 503 | `git` is missing from the trusted directories on `PATH`, older than 2.38, or could not be verified to enforce `safe.bareRepository=explicit` |
 | `git_timeout` | 504 | A Git command took longer than 10 s; `details.limit` in ms |
 | `git_failed` | 500 | Git returned an error, such as a repository owned by another user (`safe.directory`) |
 | `unsupported_preview` | 415 | Preview of a format outside the allowlist, or content that does not match its extension; `details.supported` lists extensions |
@@ -453,7 +495,7 @@ Log and blame paths go through the same validation as the other endpoints, plus:
 
 ### Git safety
 
-Git runs via `spawn("git", args)` with no shell. User input is passed only as a pathspec after `--`, or as a validated revision through `rev-parse --end-of-options`, and is never used to build a command string. Git runs in the workspace with these settings:
+Git runs via `spawn(executable, args)` with the verified absolute host Git path and no shell. Git and `gh` receive the filtered host `PATH` described in [SANDBOX.md](../../docs/SANDBOX.md). User input is passed only as a pathspec after `--`, or as a validated revision through `rev-parse --end-of-options`, and is never used to build a command string. Git runs in the workspace with these settings:
 
 - All inherited `GIT_*` environment variables are removed.
 - `GIT_OPTIONAL_LOCKS=0`, so a read never refreshes the index.
@@ -795,9 +837,9 @@ All methods return Promises. A rejection carries an `Error` whose message is sui
 
 | Method | Resolves | Notes |
 | --- | --- | --- |
-| `show(bounds?)` | `BrowserState` | Creates the active slot's view on first use and shows it. Rejects if no bounds were ever supplied. |
-| `hide()` | `BrowserState` | Hides the view and keeps every page loaded. |
-| `setBounds(bounds)` | `undefined` | Repositions the view. Call it whenever the container moves or resizes. |
+| `show(bounds?, token?)` | `BrowserState` | Creates the active slot's view on first use and shows it. Rejects if no bounds were ever supplied. `token` orders layout calls; see [Layout tokens](#layout-tokens). |
+| `hide(token?)` | `BrowserState` | Hides the view and keeps every page loaded. |
+| `setBounds(bounds, token?)` | `undefined` | Repositions the view. Call it whenever the container moves or resizes. |
 | `navigate(url, context?)` | `BrowserState` | Address-bar input; see URL rules below. `context` is `{ projectId?, sessionId?, label? }`, where the user is: an unowned slot becomes that project's and chat's, and if the active slot belongs to another project the URL opens in a slot of `projectId`, which becomes active. Resolves once navigation starts. Load progress and failures arrive as state events. |
 | `back()` / `forward()` | `BrowserState` | Does nothing when not possible. |
 | `reload()` | `BrowserState` | Does nothing before the first navigation. |
@@ -833,6 +875,7 @@ interface BrowserState {
   httpStatus: number | null;
   activeSlotId: string;   // "primary", "run:<runId>", or "tab:<n>"; the fields above describe this slot
   slots: BrowserSlot[];   // every open slot, primary first
+  layoutToken?: BrowserLayoutToken; // the last accepted layout call; absent before the first one with a token
 }
 interface BrowserSlot {
   id: string;
@@ -849,6 +892,7 @@ interface BrowserSlot {
   agentActive: boolean;
 }
 interface BrowserBounds { x: number; y: number; width: number; height: number }
+interface BrowserLayoutToken { epoch: string; seq: number; viewport: { width: number; height: number } }
 ```
 
 `BrowserState` also has `agent`: `null`, or the run that controls the active slot with its current action and recent activity. Slot lifetimes and capacity are in `BROWSER_AGENT_CONTRACT.md` under "Concurrent browser sessions". Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`. Screenshots of this view (`browserScreenshot`) are described in `BROWSER_AGENT_CONTRACT.md` under "Screenshots". The sidechat is in `SIDECHAT_CONTRACT.md`, and the compact tool-call `display` in `TOOL_EVENTS_CONTRACT.md`.
@@ -875,7 +919,20 @@ The renderer is responsible for keeping the view aligned:
 
 - Call `setBounds` from a `ResizeObserver` on the browser container and from a window `resize` listener. Panel resizes, splitter drags and sidebar toggles change the container without resizing the window. Requesting one update per animation frame is enough.
 - The view is a native layer drawn above all renderer content, so DOM menus, popovers and modals cannot appear over it. Call `hide()`, or set zero-size bounds, while an overlay covers the browser area, and `show()` afterwards. Also call `hide()` when the Browser tab is not active.
-- When the window is resized, the main process re-clamps the last bounds to the new content size, so the view never extends past the window before the renderer's next `setBounds`.
+- `#browser-viewport` belongs to the upper slot. Inside any `[data-slot]` element, the view shows only while the nearest one is `data-slot="upper"`. A dock that supplies its own `browserHost.element` is exempt.
+- Before a `show`, measure until two consecutive frames give the same bounds, so that a slot or width still in motion does not flash the view at a wrong place. While the view is shown, send every change as `setBounds` at once.
+- When the window is resized, the main process moves the last bounds along with the right and bottom edges (`reprojectBounds()`) and clamps them to the new content size. The top, the width and the right and bottom insets stay, so the view covers neither the lower slot nor anything outside the window before the renderer's next `setBounds`.
 - A renderer reload or project switch hides the view automatically, because the old container no longer exists. The page stays loaded. After remounting, call `show(bounds)` and then `getState()` to restore the toolbar.
 - Background slots keep a 1280×800 viewport; the active slot follows `setBounds`. Switching slots applies the bounds to the newly shown view.
 - When the window closes, every slot's view, its WebContents and all IPC handlers are destroyed.
+
+#### Layout tokens
+
+Layout calls and state events cross between two processes, so either side can see a late one. `createLayoutClock()` in `browser-layout.ts` tags every `show`, `hide` and `setBounds`. The token is a separate argument, never part of `bounds`.
+
+- `epoch` identifies one renderer's sequence, a string of 1–64 characters. `seq` is a positive integer that rises with every call. `viewport` is `innerWidth` and `innerHeight` when the bounds were measured.
+- A `show` or `setBounds` whose `seq` is not higher than the last accepted one of the same epoch does nothing; `show` still resolves with the current state. A new epoch, or no token, is always accepted.
+- `hide` always hides, even with an old or malformed token. On the other two calls a malformed token rejects.
+- If the window changed size after the measurement, the main process moves the bounds from `viewport` to the present size. While developer tools are open it uses the content size at the time of the call instead, because docked tools shrink the renderer's viewport.
+- Every state carries the last accepted token as `layoutToken`. The renderer ignores `visible: false` from the epoch of its last `show` with a lower `seq`. Any other `visible: false` is a real hide by the main process, and the renderer lays out again.
+- A main-frame navigation or a crash of the app renderer hides the view and forgets the accepted token.

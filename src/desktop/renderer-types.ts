@@ -380,7 +380,7 @@ export type RuntimeSegment = Omit<RuntimeLink, "threadId"> & { settings: ChatSet
  * a provisional chat for a new conversation and replaces it with the saved one
  * (SavedSessionDetail) when the first run ends or the chat is opened again.
  */
-export interface SessionDetail extends Pick<Session, "id" | "title" | "projectId" | "parentSessionId" | "branchType" | "branchFromEventIndex">,
+export interface SessionDetail extends Pick<Session, "id" | "title" | "titleSource" | "projectId" | "parentSessionId" | "branchType" | "branchFromEventIndex">,
   Partial<Pick<Session, "createdAt" | "updatedAt" | "workspace" | "model" | "attachments" | "messages" | "usage">> {
   events: SessionEvent[];
   settings: ChatSettings;
@@ -414,8 +414,7 @@ export type LiveModel = ResponseMetadata & { turnId?: string };
 
 /**
  * An approval request on its way to a card. The live stream delivers the
- * original arguments; replayed and listed requests are redacted. A plain tool
- * approval has no `kind` in the live event.
+ * original arguments; replayed and listed requests are redacted.
  */
 export interface ApprovalRequest extends Omit<PendingApproval, "kind" | "canRemember" | "eventSeq" | "redacted"> {
   kind?: ApprovalKind;
@@ -748,7 +747,7 @@ export interface BootPayload {
 
 /** IDs of the `.view` sections in index.html. */
 export type ViewName =
-  "chat" | "agents" | "files" | "memory" | "settings" | "integrations" | "mcp" | "skills" | "hooks" | "plugins";
+  "chat" | "runs" | "agents" | "files" | "memory" | "settings" | "integrations" | "mcp" | "skills" | "hooks" | "plugins";
 
 /**
  * The mutable state object every module shares. Optional fields are missing

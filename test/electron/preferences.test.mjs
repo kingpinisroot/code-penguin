@@ -58,6 +58,20 @@ test("overlapping saves keep every change and leave one valid, private file", as
   assert.equal((await stat(profile.file)).mode & 0o777, 0o600);
 });
 
+test("legacy MCP edits preserve Muse sharing only for the same endpoint", async (t) => {
+  const { preferences } = await (await openProfile(t)).open();
+  const save = async (extra) => {
+    await preferences.save({ kind: "mcp", name: "docs", transport: "http", url: "https://docs.example/mcp", authType: "", ...extra }, null);
+    return preferences.get(null).mcp.docs.shareWithRuntimes;
+  };
+  assert.deepEqual(await save({ shareWithRuntimes: ["muse", "opencode"] }), ["opencode", "muse"]);
+  assert.deepEqual(await save({}), ["opencode", "muse"]);
+  assert.equal(await save({ url: "https://different.example/mcp" }), undefined);
+  assert.deepEqual(await save({ shareWithRuntimes: "muse" }), ["muse"]);
+  assert.equal(await save({ shareWithRuntimes: [] }), undefined);
+  await assert.rejects(save({ shareWithRuntimes: ["unknown"] }), /Muse Code/);
+});
+
 test("an MCP server keeps its tool call limit until an update changes or clears it", async (t) => {
   const { preferences } = await (await openProfile(t)).open();
   const save = async (extra) => {

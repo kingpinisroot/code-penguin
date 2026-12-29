@@ -1,0 +1,95 @@
+  <div class="notifications">
+    <span id="run-announcement" class="sr-only" role="status" aria-atomic="true"></span>
+    <div id="alert" role="alert" hidden><span></span><button aria-label="Dismiss message"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+    <div id="toasts" role="status" aria-live="polite"></div>
+  </div>
+  <section id="run-cockpit" popover aria-labelledby="run-cockpit-title">
+    <div class="section-actions"><h2 id="run-cockpit-title">Running conversations</h2>
+      <button type="button" id="run-cockpit-lanes" class="quiet-button" data-view="runs" popovertarget="run-cockpit" popovertargetaction="hide"><svg class="icon-svg" aria-hidden="true"><use href="#i-layers"></use></svg><span>Open runs view</span></button>
+      <button type="button" class="icon" popovertarget="run-cockpit" popovertargetaction="hide" id="run-cockpit-close" autofocus aria-label="Close running conversations"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <div id="run-list"></div>
+  </section>
+  <dialog id="approval-inbox" aria-labelledby="approval-inbox-title">
+    <div class="section-actions"><h2 id="approval-inbox-title">Approval inbox</h2>
+      <button type="button" id="approval-inbox-close" class="icon" aria-label="Close approval inbox"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <div id="approval-feedback" role="alert"></div>
+    <div id="approval-list"></div>
+  </dialog>
+  <button hidden id="thread-picker-open" title="Browse chats" class="quiet-button" aria-label="Resume chat" data-session-control disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-archive"></use></svg>Browse chats</button>
+  <dialog id="command-palette" aria-label="Command palette">
+    <div class="command-bar">
+      <svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>
+      <input id="command-query" role="combobox" aria-label="Search commands, files and chats" aria-controls="command-results" aria-expanded="false" aria-autocomplete="list" aria-describedby="command-status" placeholder="Search commands, files and chats…" maxlength="200" autocomplete="off" spellcheck="false" autofocus>
+      <button type="button" class="icon" id="command-close" aria-label="Close command palette"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <nav id="command-scope" aria-label="Search context"></nav>
+    <div id="command-modes" role="group" aria-label="Search mode">
+      <button type="button" data-prefix=">"><kbd>&gt;</kbd> Commands</button>
+      <button type="button" data-prefix="@"><kbd>@</kbd> Files</button>
+      <button type="button" data-prefix="#"><kbd>#</kbd> Chats</button>
+      <button type="button" data-prefix="/"><kbd>/</kbd> Skills</button>
+      <button type="button" data-prefix=":"><kbd>:</kbd> Settings</button>
+      <button type="button" data-prefix="!"><kbd>!</kbd> Runs</button>
+      <button type="button" data-prefix="~"><kbd>~</kbd> Projects</button>
+      <button type="button" data-prefix="?"><kbd>?</kbd> Help</button>
+    </div>
+    <div id="command-results" role="listbox" aria-label="Search results"></div>
+    <p id="command-empty" class="command-empty" hidden></p>
+    <div class="command-footer"><span id="command-status" role="status"></span><span>↑ ↓ Navigate · Enter Open · Esc Back</span></div>
+  </dialog>
+  <dialog id="quick-dialog" aria-label="Quick Open">
+    <input id="quick-query" role="combobox" aria-label="Find workspace file" aria-controls="quick-results" aria-expanded="true" aria-autocomplete="list" placeholder="Find a file by name or path…" autocomplete="off" spellcheck="false">
+    <div id="quick-results" role="listbox" aria-label="Files"></div>
+    <div class="wb-meta"><span id="quick-count" role="status"></span>Enter to open · Esc to close</div>
+  </dialog>
+  <dialog id="onboarding" class="onboarding-overlay" closedby="none" role="dialog" aria-modal="true" aria-labelledby="onboarding-title" hidden>
+    <div class="onboarding-dialog" tabindex="-1">
+      <header class="onboarding-header">
+        <div><p class="onboarding-kicker">Welcome to Code Penguin</p><h1 id="onboarding-title">Set up Code Penguin</h1></div>
+        <button type="button" id="onboarding-skip" class="quiet-button">Skip for now</button>
+      </header>
+      <ol id="onboarding-progress" class="onboarding-progress" aria-label="Setup progress"></ol>
+      <div id="onboarding-body" class="onboarding-body"></div>
+      <p id="onboarding-status" class="onboarding-status" role="status" aria-live="polite" aria-atomic="true"></p>
+      <footer class="onboarding-footer">
+        <button type="button" id="onboarding-back">Back</button>
+        <button type="button" id="onboarding-next" class="primary">Continue</button>
+      </footer>
+    </div>
+  </dialog>
+  <dialog id="onboarding-checklist" class="onboarding-overlay" closedby="none" role="dialog" aria-modal="true" aria-labelledby="onboarding-checklist-title" hidden>
+    <div class="onboarding-dialog onboarding-checklist-dialog" tabindex="-1">
+      <header class="onboarding-header">
+        <div><p class="onboarding-kicker">Setup</p><h1 id="onboarding-checklist-title">Getting started</h1></div>
+        <button type="button" id="onboarding-checklist-close" class="quiet-button">Close</button>
+      </header>
+      <p class="muted">Finish these steps at your own pace. Progress is saved locally.</p>
+      <p id="onboarding-checklist-status" class="onboarding-status" role="status"></p>
+      <div id="onboarding-checklist-body" class="onboarding-checklist-body"></div>
+      <footer class="onboarding-footer">
+        <button type="button" id="onboarding-checklist-reopen">Open setup</button>
+        <button type="button" id="onboarding-checklist-dismiss" class="quiet-button">Dismiss checklist</button>
+        <button type="button" id="onboarding-checklist-complete" class="primary">Mark setup complete</button>
+      </footer>
+    </div>
+  </dialog>
+  <dialog id="skill-picker" aria-label="Add skills and plugins">
+    <header>
+      <button type="button" data-tab="skills">Skills</button>
+      <button type="button" data-tab="plugins">Plugins</button>
+      <button type="button" id="picker-close" class="quiet-button">Close</button>
+    </header>
+    <input id="skill-search" type="search" role="combobox" aria-label="Search skills and plugins" aria-expanded="true" aria-haspopup="grid" aria-controls="skill-results" placeholder="Search by name, ID, source or description…" autocomplete="off" spellcheck="false">
+    <div id="skill-results" role="grid" aria-label="Skills and plugins"></div>
+    <footer><small id="skill-status" role="status"></small><small class="picker-keys"><kbd>↑</kbd> <kbd>↓</kbd> choose · <kbd>Enter</kbd> insert · <kbd>Esc</kbd> close</small><button type="button" id="picker-manage"></button></footer>
+  </dialog>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form id="dialog-form">
+      <div class="section-actions"><h2 id="dialog-title" tabindex="-1"></h2><button class="icon" id="dialog-x" type="button" aria-label="Close dialog"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+      <div id="dialog-body"></div>
+      <p id="dialog-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" id="cancel">Cancel</button><button type="submit" id="confirm" class="primary"></button></div>
+    </form>
+  </dialog>

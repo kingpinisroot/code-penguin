@@ -3,6 +3,7 @@
 // Every Electron IPC contract the renderer uses is typed here. Browser method
 // semantics are in WORKBENCH_CONTRACT.md.
 import type { BrowserPoolState } from "../browser/pool.js";
+import type { BrowserLayoutToken } from "./browser-layout.js";
 import type { BrowserBounds } from "./browser-policy.js";
 import type { FileActionResult } from "./file-actions.js";
 import type { PastedImageError } from "./pasted-images.js";
@@ -56,18 +57,25 @@ export interface BrowserNavigationContext {
   label?: string;
 }
 
+/** The pool's state as the window reports it. */
+export interface BrowserViewState extends BrowserPoolState {
+  /** The last layout call the main process accepted from this renderer. Absent before the first one with a token. */
+  layoutToken?: BrowserLayoutToken;
+}
+
 export interface BrowserBridge {
-  show(bounds?: BrowserBounds): Promise<BrowserPoolState>;
-  hide(): Promise<BrowserPoolState>;
-  setBounds(bounds: BrowserBounds): Promise<void>;
-  navigate(url: string, context?: BrowserNavigationContext | null): Promise<BrowserPoolState>;
-  back(): Promise<BrowserPoolState>;
-  forward(): Promise<BrowserPoolState>;
-  reload(): Promise<BrowserPoolState>;
-  getState(): Promise<BrowserPoolState>;
-  select(slotId: string): Promise<BrowserPoolState>;
-  closeSlot(slotId: string): Promise<BrowserPoolState>;
-  onState(callback: (state: BrowserPoolState) => void): Unsubscribe;
+  /** The token orders `show`, `hide` and `setBounds`; a `show` or `setBounds` older than an accepted call does nothing. */
+  show(bounds?: BrowserBounds, token?: BrowserLayoutToken): Promise<BrowserViewState>;
+  hide(token?: BrowserLayoutToken): Promise<BrowserViewState>;
+  setBounds(bounds: BrowserBounds, token?: BrowserLayoutToken): Promise<void>;
+  navigate(url: string, context?: BrowserNavigationContext | null): Promise<BrowserViewState>;
+  back(): Promise<BrowserViewState>;
+  forward(): Promise<BrowserViewState>;
+  reload(): Promise<BrowserViewState>;
+  getState(): Promise<BrowserViewState>;
+  select(slotId: string): Promise<BrowserViewState>;
+  closeSlot(slotId: string): Promise<BrowserViewState>;
+  onState(callback: (state: BrowserViewState) => void): Unsubscribe;
 }
 
 /** The run an OS notification or tray entry points to. */

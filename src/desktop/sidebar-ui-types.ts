@@ -18,7 +18,7 @@ export interface Worktree {
 
 /** A row of the chat list. A chat the current run has just created has only an ID, a title and a numeric `updatedAt`. */
 export interface SessionItem extends Pick<ThreadSummary, "id">,
-  Partial<Pick<ThreadSummary, "title" | "runtime" | "archived" | "pinned" | "unread" | "tags" | "preview" | "attachmentCount" |
+  Partial<Pick<ThreadSummary, "title" | "titleSource" | "runtime" | "archived" | "pinned" | "unread" | "tags" | "preview" | "attachmentCount" |
     "parentSessionId" | "parentSessionDeleted">> {
   updatedAt?: string | number;
   worktree?: Worktree;
@@ -42,7 +42,7 @@ interface SessionSettings {
 
 /** The open chat. A provisional one has no timeline yet. */
 export interface OpenSession extends Pick<ThreadSummary, "id">,
-  Partial<Pick<ThreadSummary, "title" | "projectId" | "runtime" | "parentSessionId" | "branchType" | "branchFromEventIndex">> {
+  Partial<Pick<ThreadSummary, "title" | "titleSource" | "projectId" | "runtime" | "parentSessionId" | "branchType" | "branchFromEventIndex">> {
   settings?: SessionSettings;
   events: unknown[];
   messages?: Array<{ role: string }>;
@@ -109,6 +109,8 @@ interface RunView {
   session?: OpenSession | null;
   running?: boolean;
   pendingApprovals?: number;
+  /** Epoch milliseconds of the server, for the elapsed time of a running chat. */
+  startedAt?: number;
   error?: unknown;
 }
 

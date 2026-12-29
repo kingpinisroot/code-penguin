@@ -1,4 +1,5 @@
-import { findingCard, fixPrompt } from "./review-findings.js";
+import { safeFixPrompt } from "./review-anchors.js";
+import { findingCard } from "./review-findings.js";
 import type { Finding, Rejection, REVIEW_LIMITS } from "../review/findings.js";
 import type { InvalidReviewer, ReviewerDefinition } from "../review/instructions.js";
 import type { appendReviewRecord, FileCoverage, ReviewRecord, StaleReason } from "../review/record.js";
@@ -81,6 +82,8 @@ interface AIReviewDeps extends Pick<RendererDeps, "$" | "el" | "button" | "reque
   visible(): boolean;
   close(): void;
   openFinding(finding: Finding): void;
+  /** The findings that apply may differ now: another chat, or a finished review. */
+  reviewsChanged?(): void;
 }
 
 export interface AIReview {
@@ -89,6 +92,12 @@ export interface AIReview {
   invalidate(): void;
   refresh(): void;
   syncChat(id: string | null | undefined, busy: boolean): void;
+  /** Findings of the chat's newest current review for one side of a file. Never those of a stale one. */
+  findingsFor(path: string, staged: boolean): Promise<{ reviewId: string; findings: Finding[] } | undefined>;
+  /** Drafts the fix of a finding that the server still lists as current. */
+  applyFix(reviewId: string, findingId: string): Promise<"drafted" | "busy" | "outdated">;
+  /** True while a fix cannot be drafted. */
+  busy(): boolean;
 }
 
 /** `nothing_to_review` lists the skipped files in its details. */
@@ -178,6 +187,7 @@ export function mountAIReview(ui: AIReviewDeps): AIReview {
     refresh.disabled = reviewer.disabled = history.disabled = Boolean(loading || running);
     focus.disabled = Boolean(running);
     for (const fix of results.querySelectorAll<HTMLButtonElement>(".review-fix")) fix.disabled = Boolean(locked || loading || running);
+    for (const fix of $("workbench").querySelectorAll<HTMLButtonElement>(".ai-banner-fix")) fix.disabled = busy();
     const reason = loading ? "Loading reviewers and changes…" : wait ||
       (!changes?.totalFiles ? "No changes to review." : !reviewer.value ? "Select a reviewer." : "");
     if (start.disabled) start.setAttribute("aria-description", reason || "Review unavailable.");
@@ -254,10 +264,37 @@ export function mountAIReview(ui: AIReviewDeps): AIReview {
     results.append(coverage(record));
     for (const f of record.findings) results.append(findingCard(ui, f, stale ? null : changes!.files.get(f.path), stale ? null : draft, ui.openFinding));
   }
+  function compose(finding: Finding) {
+    if (innerWidth <= 1024) close();
+    chat.draft(safeFixPrompt(finding));
+  }
   function draft(finding: Finding) {
     if (locked || running || loading || dirty) return;
-    if (innerWidth <= 1024) close();
-    chat.draft(fixPrompt(finding));
+    compose(finding);
+  }
+  // A load that was given up leaves `loading` set until the next one.
+  const busy = () => Boolean(locked || running || (loading && !pending?.signal.aborted));
+  /** The chat's reviews as the server judges them now. Undefined when the chat or project moved on. */
+  async function listing(): Promise<ReviewListing | undefined> {
+    const id = projectId(), chatId = session;
+    if (!id || !chatId) return;
+    const data = await request<ReviewListing>("/api/review?" + new URLSearchParams({ projectId: id, session: chatId }), "GET", undefined, false);
+    if (data.projectId === id && data.sessionId === chatId && projectId() === id && session === chatId) return data;
+  }
+  async function findingsFor(path: string, staged: boolean) {
+    const review = (await listing())?.reviews.find(item => !item.stale && !item.staleReason);
+    if (!review) return;
+    const side = staged ? "staged" : "unstaged";
+    return { reviewId: review.id, findings: review.findings.filter(finding => finding.path === path && finding.diff === side) };
+  }
+  async function applyFix(reviewId: string, findingId: string) {
+    if (busy()) return "busy";
+    const review = (await listing())?.reviews.find(item => item.id === reviewId);
+    const finding = review && !review.stale && !review.staleReason ? review.findings.find(item => item.id === findingId) : undefined;
+    if (!finding) return "outdated";
+    if (busy()) return "busy";
+    compose(finding);
+    return "drafted";
   }
   function showHistory() {
     $("review-history").hidden = !records.length;
@@ -421,6 +458,8 @@ export function mountAIReview(ui: AIReviewDeps): AIReview {
       if (completed.record && selected === completed.record.id && completed.activity.childElementCount > 1) {
         results.append(completed.activity);
       }
+      controls();
+      ui.reviewsChanged?.();
     }
   }
   stop.onclick = async () => {
@@ -459,14 +498,15 @@ export function mountAIReview(ui: AIReviewDeps): AIReview {
   start.onclick = runReview;
   refresh.onclick = refreshView;
   return {
-    load, reset, invalidate, refresh: refreshView,
-    syncChat(id, busy) {
+    load, reset, invalidate, refresh: refreshView, findingsFor, applyFix, busy,
+    syncChat(id, chatBusy) {
       const changed = session !== id;
-      locked = busy;
+      locked = chatBusy;
       if (changed) {
         session = id;
         reset();
         void load();
+        ui.reviewsChanged?.();
       } else controls();
     },
   };

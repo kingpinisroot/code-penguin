@@ -2,7 +2,7 @@
 // next to the project and sees the project as /workspace; one that runs on the host can and does not.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { access, chmod, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -81,6 +81,22 @@ test("a rejected commit can only leave the sandbox after a separate approval", {
   assert.equal(approved.cards.length, 1);
   assert.match(approved.results.c3, /feat: add b/);
   assert.equal(await exists(join(root, "escaped-pre-commit")), true, "the approved hook ran on the host");
+});
+
+test("hooks in a folder whose name is not valid UTF-8 never run on the host unasked", { timeout: 60_000 }, async (t) => {
+  const { root, project, model, run } = await setup(t, { prepare: async ({ project }) => {
+    await hook(join(project, "hooks"), "pre-commit");
+    await rename(join(project, "hooks"), Buffer.concat([Buffer.from(join(project, "hooks")), Buffer.of(0xff)]));
+    await appendFile(join(project, ".git", "config"), Buffer.concat([Buffer.from("[core]\n\thooksPath = hooks"), Buffer.of(0xff, 0x0a)]));
+  } });
+  await writeFile(join(project, "b.txt"), "two\n");
+  model.script.push(commitStep("c1", { message: "feat: add b", paths: ["b.txt"] }), { content: "Done." });
+  const { cards, results } = await run({ prompt: "Commit", ...WRITE });
+  assert.deepEqual(cards, []);
+  assert.match(results.c1, /hooks are in a folder whose name is not valid UTF-8/);
+  assert.equal(await exists(join(project, ".hook-pre-commit")), false);
+  assert.equal(await exists(join(root, "escaped-pre-commit")), false);
+  assert.equal(git(project, "log", "--format=%s"), "first");
 });
 
 test("a deny rule also refuses the way out of the sandbox", { timeout: 60_000 }, async (t) => {

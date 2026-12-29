@@ -9,6 +9,7 @@ import type { NativeProvider, OrchestratorOptions } from "./orchestrator.js";
 
 const RUNTIME_LABELS: Record<RuntimeId, string> = {
   penguin: "Penguin", codex: "Codex", antigravity: "Antigravity", opencode: "OpenCode", claude: "Claude Code",
+  muse: "Muse Code",
 };
 
 export interface DelegateArgs {

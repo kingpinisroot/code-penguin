@@ -255,6 +255,20 @@ test("a Claude Code or OpenCode delegate gets Penguin's shell on a token of its 
   assert.equal(codex.turns[0].orchestratorMcp, undefined);
 });
 
+test("Muse delegate shell setup and launch share the current trust decision", async (t) => {
+  const muse = fakeRuntime("muse", "Muse Code");
+  let trusted = true;
+  const decisions = [];
+  const { orchestrator } = orchestratorFor(t, { trusted: async () => trusted, runtimes: { muse: muse.runtime },
+    penguinShell: async (runtime, signal, approve, current) => { decisions.push(current); } });
+  const run = () => orchestrator.delegate({ task: "Find it", target: { runtime: "muse" } });
+  assert.equal((await run()).status, "completed");
+  trusted = false;
+  assert.equal((await run()).status, "completed");
+  assert.deepEqual(decisions, [true, false]);
+  assert.deepEqual(muse.turns.map((turn) => turn.trusted), decisions);
+});
+
 test("delegates and their model lists get the project's trust", async (t) => {
   for (const trusted of [true, false]) {
     const claude = fakeRuntime("claude", "Claude Code");
