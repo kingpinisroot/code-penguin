@@ -163,6 +163,17 @@ test("missing CLIs and signed-out accounts say why there are no limits", async (
   assert.equal(result.muse.unavailable, "Muse Code reports no plan limits for this sign-in.");
 });
 
+test("Muse distinguishes an unsupported plan from a signed-out account", async (t) => {
+  const { install, read } = await setup(t, {});
+  for (const stderr of ["already logged in; plan unsupported", "not logged in", "run `muse login` first"]) {
+    await install("muse", { code: 1, stderr });
+    resetSubscriptionLimitsCache();
+    assert.equal((await read()).muse.unavailable, stderr.startsWith("already")
+      ? "Muse Code could not report its limits. Update its CLI if this continues."
+      : "Not signed in. Run muse login.");
+  }
+});
+
 test("vendor errors, invalid output and empty answers never become limits or leak", async (t) => {
   const { read } = await setup(t, {
     codex: codex(undefined),

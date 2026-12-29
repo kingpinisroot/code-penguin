@@ -283,7 +283,6 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
     async function select(category: string, value: string | undefined, required = true) {
       if (!value) return;
       const option = configOption(advertised, category);
-      if (category === "thought_level" && profile.effortViaArgs && !option.id) return;
       if (!option.id || !option.choices.some(({ id }) => id === value)) {
         if (!required) return;
         throw new Error(`${profile.label} does not advertise that ${category === "model" ? "model" : "reasoning level"} in this session.`);
@@ -299,13 +298,36 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
     if (mode) {
       // Modes are advertised either as a config option or through the legacy `modes` field.
       const modes = object(opened.modes);
-      if (configOption(advertised, "mode").choices.some(({ id }) => id === mode)) await select("mode", mode, false);
-      else if (array(modes.availableModes).map(object).some(({ id }) => id === mode) && modes.currentModeId !== mode) {
-        await rpc.request("session/set_mode", { sessionId, modeId: mode });
+      if (configOption(advertised, "mode").choices.some(({ id }) => id === mode)) {
+        await select("mode", mode, Boolean(profile.requireMode));
+      } else if (array(modes.availableModes).map(object).some(({ id }) => id === mode)) {
+        if (modes.currentModeId !== mode) {
+          const updated = await rpc.request("session/set_mode", { sessionId, modeId: mode });
+          if (profile.requireMode) {
+            const option = configOption(updated.configOptions, "mode");
+            const confirmations = [updated.currentModeId, object(updated.modes).currentModeId, option.id ? option.current : undefined]
+              .filter((value) => value !== undefined);
+            if (!confirmations.length || confirmations.some((value) => value !== mode)) {
+              throw new Error(`${profile.label} did not confirm the requested permission mode.`);
+            }
+            if (updated.configOptions) configuration(updated.configOptions);
+          }
+        }
+      } else if (profile.requireMode) {
+        throw new Error(`${profile.label} did not advertise the requested permission mode.`);
       }
     }
     await select("model", turn.selection?.model);
-    await select("thought_level", turn.selection?.effort === "default" ? undefined : turn.selection?.effort);
+    const requestedEffort = turn.selection?.effort === "default" ? undefined : turn.selection?.effort;
+    if (requestedEffort !== undefined) {
+      if (profile.effortViaArgs && !configOption(advertised, "thought_level").id) {
+        if (profile.validateEffort?.(model, requestedEffort) !== true) {
+          throw new Error(`${profile.label} did not advertise that reasoning level in this session.`);
+        }
+      } else {
+        await select("thought_level", requestedEffort, true);
+      }
+    }
     await turn.onThread(sessionId);
     turn.signal.throwIfAborted();
     const prompt: Array<Record<string, string>> = [{ type: "text", text: turn.prompt }];

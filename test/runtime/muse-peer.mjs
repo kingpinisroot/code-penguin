@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 
@@ -7,10 +7,11 @@ record({ args: process.argv.slice(2), update: process.env.MUSE_NO_AUTO_UPDATE, l
 const send = (payload) => console.log(JSON.stringify({ jsonrpc: "2.0", ...payload }));
 const option = (category, currentValue, values) => ({ id: category, category, type: "select", currentValue,
   options: values.map((value) => ({ value, name: value })) });
-const configOptions = [
-  option("mode", "onRequest", ["allowAll", "promptUnmatched", "onRequest", "denyUnmatched"]),
-  option("model", "muse-wonder-1.0", ["muse-wonder-1.0", "muse-spark-1.2", "muse-ember-1.1"]),
-];
+const peer = existsSync(".muse-peer.json") ? JSON.parse(readFileSync(".muse-peer.json", "utf8")) : {};
+const modeIds = ["allowAll", "promptUnmatched", "onRequest", "denyUnmatched"];
+const modes = peer.legacyReply ? { currentModeId: "onRequest", availableModes: modeIds.map((id) => ({ id })) } : undefined;
+const configOptions = [option("model", peer.model ?? "muse-wonder-1.0", ["muse-wonder-1.0", "muse-spark-1.2", "muse-ember-1.1"])];
+if (!modes && !peer.omitMode) configOptions.unshift(option("mode", "onRequest", modeIds));
 const sessionId = "muse-session";
 const locations = [{ path: join(process.cwd(), "a.txt") }];
 const permissions = [
@@ -28,9 +29,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} }, mcpCapabilities: { http: true } } });
   } else if (method === "session/new" || method === "session/resume") {
     if (existsSync("signed-out")) send({ id, error: { code: -32000, message: "log in to Muse before opening a session" } });
-    else reply({ sessionId, configOptions });
+    else reply({ sessionId, configOptions, modes });
+  } else if (method === "session/set_mode") {
+    reply(peer.legacyReply);
   } else if (method === "session/set_config_option") {
-    configOptions.find(({ id }) => id === params.configId).currentValue = params.value;
+    if (params.configId !== "mode" || !peer.ignoreMode) {
+      configOptions.find(({ id }) => id === params.configId).currentValue = params.value;
+    }
     if (params.configId === "model" && existsSync("dynamic")) {
       configOptions.push(option("thought_level", "default", ["default", "low", "high"]));
     }

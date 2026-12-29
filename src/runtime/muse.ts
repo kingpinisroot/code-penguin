@@ -27,20 +27,25 @@ export const museProfile: AcpProfile = {
   probeArgs: ["acp", "--no-session-log", "--disable-write", "--disable-shell"],
   args(policy, options) {
     const args = ["acp"];
-    if (policy === "read-only") args.push("--disable-write", "--disable-shell");
+    if (policy === "read-only") args.push("--disable-write", "--disable-shell", "--sandbox-network", "restricted");
     else if (policy === "full-access") args.push("--disable-sandbox");
     else if (options?.penguinShell) args.push("--disable-shell");
     if (options?.trusted === true) args.push("--trust-workspace");
     const effort = options?.selection?.effort;
-    if (effort && effortsFor(options?.selection?.model).includes(effort)) {
+    if (effort && effort !== "default") {
+      if (!effortsFor(options?.selection?.model).includes(effort)) {
+        throw new Error("Muse Code does not advertise that reasoning level in this session.");
+      }
       args.push("-c", `reasoning_effort=${JSON.stringify(effort)}`);
     }
     return args;
   },
   env: () => ({ MUSE_NO_AUTO_UPDATE: "1", MUSE_LOGIN: "0" }),
   mode: (policy) => policy === "full-access" ? "allowAll" : "promptUnmatched",
+  requireMode: true,
   autoAllow: (policy, kind) => AUTO_ALLOW[policy].has(kind),
   effortViaArgs: true,
+  validateEffort: (model, effort) => effortsFor(model).includes(effort),
   authError: acpAuthError,
   probe: MUSE_MODEL_PROBE,
 };
@@ -68,11 +73,11 @@ export const museRuntime = defineRuntime({
   command: "muse",
   loginCommand: "muse login",
   // Even a memory-only probe can load project settings through Muse's own trust.json.
-  models: (cwd, context) => context?.trusted === false ? Promise.resolve([])
-    : catalog.models(cwd, context?.configuration).then(withMuseEfforts),
+  models: (cwd, context) => context?.trusted !== true ? Promise.resolve([])
+    : catalog.models(cwd, context.configuration).then(withMuseEfforts),
   run(turn) {
-    // A follow-up can reuse a run's endpoint after trust was revoked. Don't advertise its shell or disable Muse's.
-    if (turn.trusted !== true && turn.orchestratorMcp?.toolNames.includes("shell")) {
+    // A follow-up can reuse a run's endpoint after trust was revoked.
+    if (turn.trusted !== true && turn.orchestratorMcp) {
       return runAcpTurn(museProfile, { ...turn, orchestratorMcp: undefined });
     }
     return runAcpTurn(museProfile, turn);

@@ -22,7 +22,7 @@ test("Muse Code uses vendor sessions, a shared ACP catalog and opt-in configured
 
 test("Muse flags enforce the policy, require explicit trust and accept only known effort values", () => {
   const args = museProfile.args;
-  assert.deepEqual(args("read-only"), ["acp", "--disable-write", "--disable-shell"]);
+  assert.deepEqual(args("read-only"), ["acp", "--disable-write", "--disable-shell", "--sandbox-network", "restricted"]);
   assert.deepEqual(args("workspace-write", { trusted: false }), ["acp"]);
   assert.deepEqual(args("workspace-write", { trusted: true, penguinShell: true }), ["acp", "--disable-shell", "--trust-workspace"]);
   assert.deepEqual(args("full-access", { trusted: false, penguinShell: true }), ["acp", "--disable-sandbox"]);
@@ -30,10 +30,12 @@ test("Muse flags enforce the policy, require explicit trust and accept only know
   for (const effort of MUSE_EFFORTS) {
     assert.deepEqual(args("workspace-write", { selection: { effort } }), ["acp", "-c", `reasoning_effort="${effort}"`]);
   }
-  for (const effort of ["default", "LOW", "low ", "low\"\nfoo=true", "--disable-sandbox", "", undefined]) {
+  for (const effort of ["default", "", undefined]) {
     assert.deepEqual(args("workspace-write", { trusted: "true", selection: { effort } }), ["acp"]);
   }
-  assert.deepEqual(args("workspace-write", { selection: { model: "muse-spark-1.2", effort: "max" } }), ["acp"]);
+  for (const effort of ["LOW", "low ", "low\"\nfoo=true", "--disable-sandbox"]) {
+    assert.throws(() => args("workspace-write", { selection: { effort } }), /does not advertise that reasoning level/);
+  }
   for (const [policy, allowed] of [["read-only", ["read", "search", "think"]],
     ["workspace-write", ["read", "search", "think", "edit", "delete", "move"]], ["full-access", []]]) {
     for (const kind of ["read", "search", "think", "edit", "delete", "move", "execute", "fetch", "other"]) {
@@ -57,7 +59,7 @@ test("Muse gets only its vendor variables and never auto-updates or prompts for 
   }
 });
 
-async function setup(t) {
+async function setup(t, peer) {
   const cwd = await mkdtemp(join(tmpdir(), "penguin-muse-"));
   const before = process.env.PATH;
   t.after(async () => {
@@ -66,6 +68,7 @@ async function setup(t) {
     await rm(cwd, { force: true, recursive: true });
   });
   await writeFile(join(cwd, "muse"), nodeLauncher(fileURLToPath(new URL("./muse-peer.mjs", import.meta.url))), { mode: 0o700 });
+  if (peer) await writeFile(join(cwd, ".muse-peer.json"), JSON.stringify(peer));
   process.env.PATH = cwd;
   const events = [];
   const approvals = [];
@@ -81,7 +84,10 @@ async function setup(t) {
 test("Muse catalog gates untrusted folders, shares memory-only probes, preserves advertised efforts and retries failures", async (t) => {
   const { cwd, log } = await setup(t);
   const list = () => museRuntime.models(cwd, { trusted: true });
+  assert.deepEqual(await museRuntime.models(cwd), []);
+  assert.deepEqual(await museRuntime.models(cwd, {}), []);
   assert.deepEqual(await museRuntime.models(cwd, { trusted: false }), []);
+  await assert.rejects(log(), { code: "ENOENT" });
   const [models] = await Promise.all([list(), list()]);
   assert.deepEqual(await list(), models);
   assert.deepEqual(models.map(({ efforts }) => efforts), [MUSE_EFFORTS, MUSE_EFFORTS.slice(0, -1), MUSE_EFFORTS]);
@@ -98,6 +104,64 @@ test("Muse catalog gates untrusted folders, shares memory-only probes, preserves
   await assert.rejects(list(), { message: MUSE_SIGN_IN });
   await rm(join(cwd, "signed-out"));
   assert.deepEqual(await list(), models);
+});
+
+for (const [scenario, peer, error] of [
+  ["missing mode", { omitMode: true }, /did not advertise the requested permission mode/],
+  ["ignored mode change", { ignoreMode: true }, /did not confirm the requested session setting/],
+  ["legacy mismatch", { legacyReply: { currentModeId: "allowAll" } }, /did not confirm the requested permission mode/],
+  ["missing legacy confirmation", { legacyReply: {} }, /did not confirm the requested permission mode/],
+  ["conflicting legacy confirmation", { legacyReply: { currentModeId: "promptUnmatched", configOptions: [
+    { type: "select", category: "mode", id: "mode", currentValue: "allowAll" },
+  ] } }, /did not confirm the requested permission mode/],
+]) {
+  test(`Muse refuses to prompt on ${scenario}`, async (t) => {
+    const { run, log } = await setup(t, peer);
+    const result = await run({ policy: "read-only" });
+    assert.equal(result.state, "failed");
+    assert.match(result.error, error);
+    const entries = await log();
+    assert.equal(entries.some(({ method }) => method === "session/prompt"), false);
+    if (peer.legacyReply) assert.equal(entries.find(({ method }) => method === "session/set_mode").params.modeId, "promptUnmatched");
+  });
+}
+
+for (const legacyReply of [{ currentModeId: "promptUnmatched" }, { configOptions: [
+  { type: "select", category: "mode", id: "mode", currentValue: "promptUnmatched" },
+] }]) {
+  test(`Muse accepts a legacy mode confirmed by ${Object.keys(legacyReply)[0]}`, async (t) => {
+    const { run, log } = await setup(t, { legacyReply });
+    const result = await run({ threadId: "muse-session" });
+    assert.equal(result.state, "completed", result.error);
+    assert.deepEqual((await log()).slice(1).map(({ method }) => method),
+      ["initialize", "session/resume", "session/set_mode", "session/prompt", "session/close"]);
+  });
+}
+
+test("Muse rejects invalid launch efforts and rechecks the implicit session model before prompting", async (t) => {
+  const { run, log } = await setup(t, { model: "muse-spark-1.2" });
+  for (const selection of [{ effort: "bogus" }, { model: "muse-spark-1.2", effort: "max" }]) {
+    const result = await run({ selection });
+    assert.equal(result.state, "failed");
+    assert.match(result.error, /does not advertise that reasoning level/);
+  }
+  await assert.rejects(log(), { code: "ENOENT" });
+  const result = await run({ selection: { effort: "max" } });
+  assert.equal(result.state, "failed");
+  assert.match(result.error, /did not advertise that reasoning level/);
+  assert.equal((await log()).some(({ method }) => method === "session/prompt"), false);
+});
+
+test("Muse passes valid explicit and default model efforts at launch", async (t) => {
+  const { run, log } = await setup(t);
+  for (const selection of [{ model: "muse-spark-1.2", effort: "xhigh" }, { effort: "low" }]) {
+    const result = await run({ selection });
+    assert.equal(result.state, "completed", result.error);
+  }
+  const entries = await log();
+  assert.deepEqual(entries.filter(({ args }) => args).map(({ args }) => args.slice(-2)),
+    [["-c", 'reasoning_effort="xhigh"'], ["-c", 'reasoning_effort="low"']]);
+  assert.equal(entries.filter(({ method }) => method === "session/prompt").length, 2);
 });
 
 test("Muse sends MCP servers, uses launch effort without thought_level, and checks ACP permissions", async (t) => {
@@ -118,15 +182,18 @@ test("Muse sends MCP servers, uses launch effort without thought_level, and chec
   assert.equal(events.find(({ details }) => details?.kind === "mcpToolCall")?.details.tool, "shell");
 });
 
-test("revoked trust drops a previously attached Penguin shell before a follow-up starts", async (t) => {
+test("revoked trust drops shell and delegation-only endpoints and hints before a follow-up starts", async (t) => {
   const { run, log } = await setup(t);
-  const result = await run({ trusted: false, threadId: "muse-session", orchestratorMcp: {
-    name: "penguin_orchestrator", url: "http://127.0.0.1:9/mcp", token: "fixture", toolNames: ["shell"] } });
-  assert.equal(result.state, "completed", result.error);
+  for (const toolNames of [["shell"], ["delegate_task"]]) {
+    const result = await run({ trusted: false, threadId: "muse-session", orchestratorMcp: {
+      name: "penguin_orchestrator", url: "http://127.0.0.1:9/mcp", token: "fixture", toolNames } });
+    assert.equal(result.state, "completed", result.error);
+  }
   const entries = await log();
-  assert.deepEqual(entries[0].args, ["acp"]);
-  assert.deepEqual(entries.find(({ method }) => method === "session/resume").params.mcpServers, []);
-  assert.deepEqual(entries.find(({ method }) => method === "session/prompt").params.prompt, [{ type: "text", text: "hello" }]);
+  assert.deepEqual(entries.filter(({ args }) => args).map(({ args }) => args), [["acp"], ["acp"]]);
+  assert.deepEqual(entries.filter(({ method }) => method === "session/resume").map(({ params }) => params.mcpServers), [[], []]);
+  const prompt = [{ type: "text", text: "hello" }];
+  assert.deepEqual(entries.filter(({ method }) => method === "session/prompt").map(({ params }) => params.prompt), [prompt, prompt]);
 });
 
 test("Muse resumes by ID, selects allowAll and uses thought_level if it appears after switching models", async (t) => {

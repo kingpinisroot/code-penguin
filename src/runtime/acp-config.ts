@@ -75,6 +75,7 @@ export interface AcpProfile {
   args(policy: RuntimePolicy, options?: { penguinShell?: boolean; trusted?: boolean; selection?: RuntimeSelection }): string[];
   /** Startup arguments select effort when the session has no thought_level option. */
   effortViaArgs?: boolean;
+  validateEffort?(model: string | undefined, effort: string): boolean;
   probeArgs: string[];
   /**
    * Explicit variables for the spawned process (undefined removes an inherited key).
@@ -86,6 +87,8 @@ export interface AcpProfile {
   clientMeta?: Record<string, unknown>;
   /** The session mode to select for a policy, when the session advertises it. */
   mode?(policy: RuntimePolicy): string | undefined;
+  /** Refuse to prompt unless the session advertises and confirms the requested mode. */
+  requireMode?: boolean;
   /**
    * Restricted policies: whether a permitted, in-scope operation of this kind
    * is allowed without asking. Anything else needs an explicit `turn.approve`.

@@ -275,6 +275,9 @@ export function createRunTools(run: ActiveRun) {
     /** Sets up delegation and the desktop tools: `hostTools` for Penguin, `orchestratorMcp` for vendors that reach tools over MCP. */
     async open(approvals: RunApprovals, { chatSecrets, forms }: RunSecrets, canEdit: RuntimeTurn["canEdit"]): Promise<{
       hostTools?: HostToolProvider; orchestratorMcp?: RuntimeOrchestratorMcp }> {
+      const museChat = isChatRun && runtime.id === "muse";
+      const trusted = museChat && await ctx.assertReviewed(plan.runWorkspace);
+      if (museChat && trusted !== true) return {};
       const shell = createRunShell(run, chatSecrets);
       if (isChatRun) {
         run.orchestrator = createDelegation(run, mcp, shell, approvals, canEdit);
@@ -287,7 +290,6 @@ export function createRunTools(run: ActiveRun) {
       const hostTools = isChatRun && runtime.id === defaultRuntime.id
         ? desktopTools({ ...toolBinding, orchestrator, ask: createAskUser(approvals), ...(git ? { git } : {}) }) : undefined;
       if (orchestrator && runtime.id !== defaultRuntime.id) {
-        const trusted = runtime.id === "muse" && await ctx.assertReviewed(plan.runWorkspace);
         orchestrator.attachTools?.(externalDesktopTools(toolBinding, shell.shellPermissions(), run.signal,
           await shell.penguinShellFor(runtime.id, approvals.approve, trusted)));
       }

@@ -51,7 +51,8 @@ interface PermissionsState {
   runtimes?: RuntimeDescriptor[];
 }
 
-const museTrustNotice = "Penguin omits --trust-workspace, but Muse Code still honors folders trusted in ~/.config/muse/trust.json.";
+const museTrustNotice = "Penguin omits --trust-workspace, but Muse Code still honors folders trusted in " +
+  "$XDG_CONFIG_HOME/muse/trust.json (or ~/.config/muse/trust.json when XDG_CONFIG_HOME is unset).";
 
 /** What the folder's trust means, including the limits of vendor controls (SECURITY.md). */
 export function trustDescription(trust?: ProjectTrustState | null): string {
@@ -233,17 +234,24 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
     if (preset === "custom" && (runtime === "claude" || runtime === "opencode" || runtime === "muse")) {
       return permissionNote(permissionShell(preset));
     }
+    if (runtime === "muse") {
+      const trusted = (shownTrust ?? state.boot?.trust)?.trusted === true;
+      const rules = "Muse Code applies its own permission rules first and asks Penguin before unmatched tools. ";
+      if (preset === "read-only") {
+        return "Muse disables writes, its built-in shell and sandbox network access (--disable-write --disable-shell --sandbox-network restricted). " +
+          rules + (trusted
+            ? "Commands run without approval in Penguin’s read-only sandbox when available. Otherwise no shell commands run."
+            : "Penguin’s shell is not attached in untrusted workspaces, so no shell commands run.");
+      }
+      return rules + (trusted
+        ? "When Penguin’s sandbox is available, Muse disables its built-in shell (--disable-shell) and commands run in Penguin’s sandbox. Otherwise "
+        : "Penguin’s shell is not attached in untrusted workspaces. ") +
+        "Muse keeps its own sandboxed shell and asks Penguin before unmatched commands.";
+    }
     // Eligible runtimes use Penguin's shell when its sandbox is available.
     const sandboxedShell = preset === "read-only"
       ? "Shell commands run in Penguin’s read-only sandbox without approval. "
       : "Shell commands run in Penguin’s sandbox, limited to the project, without approval. ";
-    if (runtime === "muse") {
-      return preset === "read-only"
-        ? "Muse Code disables writes and its own shell (--disable-write --disable-shell) and asks Penguin before unmatched tools. " +
-          sandboxedShell + "Read-only tools inside the workspace run directly. Fetches need approval."
-        : "Muse Code asks Penguin before unmatched tools. " + sandboxedShell +
-          "Workspace reads and edits run directly. Fetches and other tools need approval.";
-    }
     if (runtime === "opencode") {
       const gate = "OpenCode asks Penguin before each tool. " + sandboxedShell;
       return gate + (preset === "read-only" ? "Plan mode limits files to workspace reads. Fetches need approval."
@@ -281,7 +289,6 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
 
   function renderTrust(trust?: ProjectTrustState | null) {
     shownTrust = trust;
-    renderTrustBanner();
     $("review-trust").textContent = trust?.review ? "Review changes" : "Review trust";
     $("settings-trust").textContent = trustDescription(trust);
     $("project-trust").textContent = trust?.review ? "Review changes" : trust?.trusted ? "Trusted" : "Review trust";
@@ -290,7 +297,11 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
     const restricted = !trust?.trusted || Boolean(trust.review);
     $("project-card").dataset.trust = restricted ? "restricted" : "trusted";
     feedDockTrust(trust && restricted ? { projectId: activeProject()?.id ?? null, state: trust.review ? "review" : "untrusted" } : null);
-    syncSandboxChip();
+    if (state.boot) renderPermission();
+    else {
+      renderTrustBanner();
+      syncSandboxChip();
+    }
   }
 
   const { reviewTrust } = mountTrustReview({ $, el, button, modal, notice, request, reloadBoot, manageFolders: () => manageFolders() });

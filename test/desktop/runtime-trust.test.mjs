@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { startDesktop } from "../../dist/desktop/server.mjs";
+import { createRunTools } from "../../src/desktop/runs-api-tools.ts";
 import { nodeLauncher } from "../fixtures/childProcess.mjs";
 
 const peer = fileURLToPath(new URL("../runtime/claude-peer.mjs", import.meta.url));
@@ -102,6 +103,18 @@ test("model list, turns, runtime switch and AI review use the project's current 
   assert.deepEqual(await starts(), [true], "the environment override counts here too");
 });
 
+test("untrusted Muse chats skip orchestrator setup and loopback registration", async () => {
+  const run = {
+    ctx: { assertReviewed: async () => false, orchestrators: { register: () => assert.fail("unexpected registration") } },
+    plan: { isChatRun: true, runtime: { id: "muse", mcp: "shared-https" }, turn: { policy: "workspace-write" } },
+    signal: new AbortController().signal,
+  };
+  const tools = createRunTools(run);
+  assert.deepEqual(await tools.open({}, { forms: () => [] }), {});
+  assert.equal(run.orchestrator, undefined);
+  await tools.close();
+});
+
 test("untrusted Muse turns keep their workspace shell and never promise Penguin's replacement", async (t) => {
   const { workspace, send, trust } = await setup(t);
   const turn = { runtime: "muse", permissionPreset: "workspace-write" };
@@ -116,8 +129,9 @@ test("untrusted Muse turns keep their workspace shell and never promise Penguin'
   const prompts = log.filter(({ method }) => method === "session/prompt").map(({ params }) => JSON.stringify(params.prompt));
   for (const i of [0, 2]) {
     assert.deepEqual(starts[i], ["acp"]);
-    assert.doesNotMatch(prompts[i], /your built-in shell is turned off/);
+    assert.doesNotMatch(prompts[i], /your built-in shell is turned off|Delegation is available/);
   }
+  assert.match(prompts[1], /Delegation is available/);
   assert.equal(starts[1].includes("--disable-shell"), prompts[1].includes("your built-in shell is turned off"));
 });
 

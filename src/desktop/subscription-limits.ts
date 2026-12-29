@@ -117,7 +117,7 @@ function jsonCommand(command: string, args: string[], environment: RuntimeEnviro
   return new Promise((resolve, reject) => {
     const child = execFile(command, args, { cwd: os.homedir(), env: runtimeEnvironment(environment, env), signal,
       maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
-      if (error && /sign in|log ?in|logged in|not authenticated/i.test(stderr)) return resolve({ data: {}, signedOut: true });
+      if (error && /sign in|log ?in|not logged in|not authenticated/i.test(stderr)) return resolve({ data: {}, signedOut: true });
       if (error) return reject(error);
       try { resolve({ data: object(JSON.parse(stdout)), signedOut: false }); } catch (invalid) { reject(invalid); }
     });

@@ -314,7 +314,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     for (const [runtime, model, logo, gate] of [
       ["opencode", "opencode/deepseek-v3", "#i-brand-deepseek", /OpenCode asks Penguin before each tool/],
       ["claude", "sonnet", "#i-claude", /can_use_tool/],
-      ["muse", "muse-wonder-1.0", "#i-brand-meta", /Muse Code .*asks Penguin before unmatched tools/],
+      ["muse", "muse-wonder-1.0", "#i-brand-meta", /Muse Code .*own permission rules first.*asks Penguin before unmatched tools/],
     ]) {
       await click(`#runtime-tabs [data-runtime=${runtime}]`);
       const row = `#model-choices [data-model="${model}"]`;
