@@ -40,7 +40,7 @@ test("a low file limit permits 100 checkouts and fails closed on spawn exhaustio
         console.log(JSON.stringify({ kind: error.kind, message: error.message }));
       }
     `;
-    const result = spawnSync("/bin/bash", ["-c", 'ulimit -n "$1" && shift && exec "$@"', "limit", String(limit),
+    const result = spawnSync("/usr/bin/prlimit", [`--nofile=${limit}:${limit}`, "--",
       process.execPath, "--import", "tsx", "-e", script, workspace, command], {
       env, cwd: fileURLToPath(new URL("../../", import.meta.url)), encoding: "utf8", timeout: 60_000,
     });

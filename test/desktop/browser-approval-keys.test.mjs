@@ -85,7 +85,7 @@ test("Shift+Tab in the composer leads to a waiting approval and never allows it 
   await press("a");
   assert.deepEqual(await decisions(), []);
   await press("Enter");
-  await until("decisions.length === 1 && !q('[data-request-id=\"one\"]')");
+  await until('decisions.length === 1 && !q(\'[data-request-id="one"]\') && focused() === "composer"');
   assert.deepEqual(await decisions(), [["one", false]], "Enter there denies");
   assert.equal(await focused(), "composer", "an answer returns to the composer");
 

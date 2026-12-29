@@ -341,10 +341,16 @@ export function mountAppBoot(deps: BootDeps) {
       // state, while an explicitly collapsed panel stays collapsed.
       if (location.hash) {
         const hashed = deps.navigation.hashRoute();
+        // A chat opened while startup requests were still in flight must not be cleared by an empty #chat hash.
+        if (hashed.view === "chat" && !hashed.chatId && state.session &&
+            (!hashed.projectId || hashed.projectId === state.session.projectId)) {
+          hashed.chatId = state.session.id;
+          if (!hashed.projectId && state.session.projectId) hashed.projectId = state.session.projectId;
+        }
         const saved = route && (!hashed.projectId || hashed.projectId === route.projectId) ? route : null;
-        const state = history.state;
-        const collapsed = Boolean(state && typeof state === "object" &&
-          "workbenchTab" in state && !state.workbenchTab && !state.filePath);
+        const historyState = history.state;
+        const collapsed = Boolean(historyState && typeof historyState === "object" &&
+          "workbenchTab" in historyState && !historyState.workbenchTab && !historyState.filePath);
         if (saved && !collapsed) {
           if (!hashed.workbenchTab && !hashed.filePath && hashed.details === undefined) {
             hashed.workbenchTab = saved.workbenchTab;

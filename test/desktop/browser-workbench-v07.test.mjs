@@ -303,7 +303,7 @@ test("Git review docks two columns at 1600x900 and stacks when the dock is narro
     await evaluate('q(".session").click()');
     await until('q(".session-row[aria-current]") && !q("#new").disabled');
     await send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
-    await until('innerWidth === 1600 && q("#workbench").dataset.mode === "dock"');
+    await until('innerWidth === 1600 && q("#workbench").dataset.mode === "dock" && q(".shell").dataset.sidebar === "expanded"');
     // Collapse the main sidebar so the default Git width (920px) fits.
     await evaluate('q("#menu").click()');
     await until('q(".shell").dataset.sidebar === "rail" && q("#sidebar").offsetWidth <= 60');
@@ -418,7 +418,7 @@ test("inline review banners sit above their hunk, reject stale reviews and draft
     await evaluate('q(".session").click()');
     await until('q(".session-row[aria-current]") && !q("#new").disabled');
     await send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
-    await until('innerWidth === 1600 && q("#workbench").dataset.mode === "dock"');
+    await until('innerWidth === 1600 && q("#workbench").dataset.mode === "dock" && q(".shell").dataset.sidebar === "expanded"');
     await evaluate('q("#menu").click()');
     await until('q(".shell").dataset.sidebar === "rail" && q("#sidebar").offsetWidth <= 60');
 

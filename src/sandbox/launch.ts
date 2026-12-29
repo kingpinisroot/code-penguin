@@ -22,7 +22,7 @@ export const BWRAP = "/usr/bin/bwrap";
 const MOUNTED = "/dev/.sandbox-mounted";
 /** Bubblewrap waits for the content of this one, then runs it with the command and its arguments. */
 const START = "/dev/.sandbox-start";
-const START_SCRIPT = '#!/bin/sh\nexec "$@"\n';
+const START_SCRIPT = '#!/bin/bash -p\n{\n  for f in /proc/self/fd/*; do\n    n=${f##*/}\n    case $n in ""|*[!0-9]*) ;; *) [ "$n" -gt 2 ] && eval "exec $n>&-" 2>/dev/null ;; esac\n  done\n  exec "$@"\n}\n';
 
 export type ToolChild = ChildProcessByStdio<Writable | null, Readable, Readable>;
 

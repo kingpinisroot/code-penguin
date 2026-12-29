@@ -17,12 +17,13 @@ const HIDDEN = "private placeholder";
 async function setup(t, stores, objects) {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "penguin-budget-")));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
-  const home = path.join(temp, "home"), workspace = path.join(home, "project"), outside = path.join(temp, "object");
+  const home = path.join(temp, "home"), workspace = path.join(home, "project");
   fs.mkdirSync(workspace, { recursive: true });
   const probe = await new SandboxManager("workspace-write", [], workspace).diagnose();
   if (probe.status !== "available") t.skip(probe.detail);
-  fs.writeFileSync(outside, HIDDEN);
   for (let store = 0; store < stores; store++) {
+    const outside = path.join(temp, `object-${store}`);
+    fs.writeFileSync(outside, HIDDEN);
     const git = path.join(workspace, `r${store}`, ".git");
     fs.mkdirSync(path.join(git, "objects", "ab"), { recursive: true });
     fs.mkdirSync(path.join(git, "refs"));

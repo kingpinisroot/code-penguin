@@ -115,8 +115,8 @@ test("the start changes neither arguments, environment nor the exit code", { ski
   const shown = await run("/usr/bin/python3", ["-c", "import json, os, sys; print(json.dumps([sys.argv[1:], os.getpid() > 1, sys.stdin.read(), sorted(os.listdir('/proc/self/fd'))]))", ...odd], {}, "typed");
   const [args, , input, descriptors] = JSON.parse(shown.stdout);
   assert.deepEqual([args, input], [odd, "typed"]);
-  // The standard streams, the listing itself and an unused /dev/null.
-  assert.deepEqual(descriptors, ["0", "1", "2", "3", "5"]);
+  // The standard streams and the listing itself; any inherited parent descriptors are closed before exec.
+  assert.deepEqual(descriptors, ["0", "1", "2", "3"]);
   const env = Object.fromEntries((await run("/usr/bin/env", [], { SOME_VALUE: "a b\"c" })).stdout.trim().split("\n").map((line) => line.split(/=(.*)/s).slice(0, 2)));
   assert.deepEqual([env.SOME_VALUE, env.PWD, env.HOME], ["a b\"c", "/workspace", "/tmp/penguin-home"]);
   assert.deepEqual(Object.keys(env).filter((name) => !["SOME_VALUE", "PWD", "HOME", "PATH", "LANG", "TMPDIR", "SHLVL", "OLDPWD", "_"].includes(name)), []);
