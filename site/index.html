@@ -1,24 +1,25 @@
 <!doctype html>
-<html lang="en" data-system="penguin" data-accent="green" data-mode="dive">
+<html lang="en" data-system="penguin" data-accent="blue" data-mode="dive">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Code Penguin: five coding agents, one Linux desktop</title>
-  <meta name="description" content="Code Penguin is a Linux desktop workspace for coding agents. Run Penguin, Claude Code, Codex, OpenCode and Antigravity in one chat, with shell commands kept inside your project.">
+  <title>Code Penguin: six coding agents, one Linux desktop</title>
+  <meta name="description" content="Code Penguin is a Linux desktop workspace for coding agents. Switch between Penguin, Claude Code, Codex, OpenCode, Antigravity and Muse Code in one chat.">
   <link rel="canonical" href="https://kingpinisroot.github.io/code-penguin/">
   <meta property="og:url" content="https://kingpinisroot.github.io/code-penguin/">
-  <meta property="og:title" content="Code Penguin">
-  <meta property="og:description" content="Five coding agents, one Linux desktop.">
+  <meta property="og:title" content="Code Penguin: six coding agents, one Linux desktop">
+  <meta property="og:description" content="Switch runtimes in one chat, delegate tasks and review changes side by side.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://kingpinisroot.github.io/code-penguin/assets/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Code Penguin landing page showing five coding agent penguins standing on an ice floe above a dark waterline">
+  <meta property="og:image:alt" content="Code Penguin landing page showing six coding agent penguins standing on an ice floe above a dark waterline">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Code Penguin">
-  <meta name="twitter:description" content="Five coding agents, one Linux desktop.">
+  <meta name="twitter:title" content="Code Penguin: six coding agents, one Linux desktop">
+  <meta name="twitter:description" content="Switch runtimes in one chat, delegate tasks and review changes side by side.">
   <meta name="twitter:image" content="https://kingpinisroot.github.io/code-penguin/assets/og-card.png">
-  <meta name="theme-color" content="#f6f8f9">
+  <meta name="twitter:image:alt" content="Six coding agent penguins on an ice floe above a dark waterline.">
+  <meta name="theme-color" content="#ffffff">
   <link rel="icon" type="image/png" href="./assets/code-penguin.png">
   <link rel="stylesheet" href="./styles.css">
   <script defer src="./app.js"></script>
@@ -41,6 +42,13 @@
   </symbol>
   <symbol id="i-antigravity" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd">
     <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>
+  </symbol>
+
+  <symbol id="i-muse" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" stroke="none">
+    <use href="#i-brand-meta"></use>
+  </symbol>
+  <symbol id="i-brand-meta" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" stroke="none">
+    <path d="M6.897 4c1.915 0 3.516.932 5.43 3.376l.282-.373c.19-.246.383-.484.58-.71l.313-.35C14.588 4.788 15.792 4 17.225 4c1.273 0 2.469.557 3.491 1.516l.218.213c1.73 1.765 2.917 4.71 3.053 8.026l.011.392.002.25c0 1.501-.28 2.759-.818 3.7l-.14.23-.108.153c-.301.42-.664.758-1.086 1.009l-.265.142-.087.04a3.493 3.493 0 01-.302.118 4.117 4.117 0 01-1.33.208c-.524 0-.996-.067-1.438-.215-.614-.204-1.163-.56-1.726-1.116l-.227-.235c-.753-.812-1.534-1.976-2.493-3.586l-1.43-2.41-.544-.895-1.766 3.13-.343.592C7.597 19.156 6.227 20 4.356 20c-1.21 0-2.205-.42-2.936-1.182l-.168-.184c-.484-.573-.837-1.311-1.043-2.189l-.067-.32a8.69 8.69 0 01-.136-1.288L0 14.468c.002-.745.06-1.49.174-2.23l.1-.573c.298-1.53.828-2.958 1.536-4.157l.209-.34c1.177-1.83 2.789-3.053 4.615-3.16L6.897 4zm-.033 2.615l-.201.01c-.83.083-1.606.673-2.252 1.577l-.138.199-.01.018c-.67 1.017-1.185 2.378-1.456 3.845l-.004.022a12.591 12.591 0 00-.207 2.254l.002.188c.004.18.017.36.04.54l.043.291c.092.503.257.908.486 1.208l.117.137c.303.323.698.492 1.17.492 1.1 0 1.796-.676 3.696-3.641l2.175-3.4.454-.701-.139-.198C9.11 7.3 8.084 6.616 6.864 6.616zm10.196-.552l-.176.007c-.635.048-1.223.359-1.82.933l-.196.198c-.439.462-.887 1.064-1.367 1.807l.266.398c.18.274.362.56.55.858l.293.475 1.396 2.335.695 1.114c.583.926 1.03 1.6 1.408 2.082l.213.262c.282.326.529.54.777.673l.102.05c.227.1.457.138.718.138.176.002.35-.023.518-.073.338-.104.61-.32.813-.637l.095-.163.077-.162c.194-.459.29-1.06.29-1.785l-.006-.449c-.08-2.871-.938-5.372-2.2-6.798l-.176-.189c-.67-.683-1.444-1.074-2.27-1.074z"></path>
   </symbol>
 
   <symbol id="bird" viewBox="0 0 120 150">
@@ -97,13 +105,13 @@
 
   <section class="zone hero" id="top" data-depth="light" data-scheme="light" aria-labelledby="hero-title">
     <div class="wrap hero-copy">
-      <h1 id="hero-title"><span>Five coding agents. </span><span>One Linux desktop.</span></h1>
-      <p class="lede">Code Penguin runs its own agent and the official Claude Code, Codex, OpenCode and Antigravity CLIs in one chat. Unless you choose Full Access, shell commands run in a sandbox that hides the rest of your files.</p>
+      <h1 id="hero-title"><span>Six coding agents. </span><span>One Linux desktop.</span></h1>
+      <p class="lede">Start with Penguin, Claude Code, Codex, OpenCode, Antigravity or Muse Code. Switch agents in one chat, delegate tasks and review changes side by side.</p>
       <div class="actions">
         <a class="btn" href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download for Linux</a>
         <a class="link" href="https://github.com/kingpinisroot/code-penguin">Read the source</a>
       </div>
-      <p class="fine">Early access, MIT licensed, for Ubuntu and Debian on amd64. This page describes version 0.6.1.</p>
+      <p class="fine">Early access, MIT licensed, for Ubuntu and Debian on amd64. This page describes version 0.6.1. It also previews changes on <a class="link" href="https://github.com/kingpinisroot/code-penguin/tree/main">main</a>.</p>
     </div>
 
     <div class="shelf">
@@ -120,6 +128,7 @@
         <label class="bird"><input type="radio" name="lead" value="codex"><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-codex" x="46" y="90" width="28" height="28"/></svg><span class="sr">Codex</span></label>
         <label class="bird"><input type="radio" name="lead" value="opencode"><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-opencode" x="46" y="90" width="28" height="28"/></svg><span class="sr">OpenCode</span></label>
         <label class="bird"><input type="radio" name="lead" value="antigravity"><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-antigravity" x="46" y="90" width="28" height="28"/></svg><span class="sr">Antigravity</span></label>
+        <label class="bird"><input type="radio" name="lead" value="muse"><svg viewBox="0 0 120 150" aria-hidden="true"><use href="#bird"/><use class="mark" href="#i-muse" x="46" y="90" width="28" height="28"/></svg><span class="sr">Muse Code</span></label>
       </fieldset>
       <p class="carving" id="carving" aria-live="polite"><strong>Penguin goes first.</strong> <span>The built-in agent loop, using the model providers you set up. Pick another bird, then scroll.</span></p>
     </div>
@@ -136,16 +145,17 @@
       </g>
     </svg>
     <div class="wrap">
-      <p class="statement">The chat is only the surface. Every command an agent runs passes through layers on its way down, and you can check each one.</p>
+      <p class="statement">The chat is only the surface. Follow a task from one agent to the next, then see what a shell command can reach.</p>
     </div>
   </section>
 
   <section class="zone lanes" id="runtimes" data-depth="dark" data-scheme="dark" aria-labelledby="lanes-title">
     <div class="wrap split">
       <h2 id="lanes-title" style="--w:560">One leads. The&nbsp;others swim in the background.</h2>
-      <p>Any runtime can hand a task to another. Up to four work at once, and sixteen more can wait in line. A delegate starts fresh, keeps the chat’s permissions and can’t delegate any further.</p>
+      <p>A lead can run up to four delegates at once and queue sixteen more. Each starts fresh with the chat’s permissions and can’t delegate further. Penguin can also run read-only helpers in parallel when the model and tool rules allow it.</p>
     </div>
 
+    <div class="wrap lane-note"><p class="fine">The examples below are scripted. Muse Code needs project trust and review in Penguin before it can delegate.</p></div>
     <div class="lane-track" id="lane-track">
       <div class="lane-stage" id="lane-stage">
         <div class="wrap lane-inner">
@@ -159,7 +169,6 @@
           </div>
           <div class="pool" id="pool"></div>
           <ol class="log" id="log"></ol>
-          <p class="fine">A scripted example. The runtimes, tool names and limits are real. The tasks are made up.</p>
         </div>
       </div>
     </div>
@@ -167,8 +176,8 @@
     <div class="wrap split handoff">
       <h3>Or give the whole chat to another runtime.</h3>
       <div>
-        <p>Pick a different one in the composer and the chat carries on, with the same title, draft and transcript. The new runtime gets a summary of up to 12&nbsp;KiB: the goal, decisions, open tasks and recent messages.</p>
-        <p>The summary sits in the transcript, so you can open it and read what was passed on. Private reasoning and attachments are left out.</p>
+        <p>Switch in the composer while the chat is idle. Your draft and transcript stay put. The handoff includes the chat title and four sections covering the goal, task summary, current state and recent messages. It fits in 12&nbsp;KiB of text.</p>
+        <p>Expand the handoff in the transcript to see what went across. Private reasoning and attachments stay out. An optional utility model can write chat titles and summarize handoffs.</p>
       </div>
     </div>
   </section>
@@ -176,7 +185,7 @@
   <section class="zone sandbox" id="sandbox" data-depth="dark" data-scheme="dark" aria-labelledby="sandbox-title">
     <div class="wrap">
       <h2 id="sandbox-title" style="--w:640">A bubble closes around your project.</h2>
-      <p class="lede">Under Read Only and Workspace Write, Code Penguin starts shell commands inside Bubblewrap. This is what a command can reach, one layer at a time.</p>
+      <p class="lede">Penguin runs its shell inside Bubblewrap under Read Only and Workspace Write. Follow a Workspace Write command through the default setup.</p>
     </div>
     <div class="wrap bubble-grid" id="bubble-grid">
       <div class="bubble-stage" aria-hidden="true">
@@ -187,18 +196,25 @@
       </div>
       <ol class="steps" id="steps">
         <li><h3>On the host, a shell can reach everything you can.</h3><p>Keys, sign-ins, other projects. A command that runs as you has your account’s permissions.</p></li>
-        <li><h3>The project moves to <code>/workspace</code>.</h3><p>Each command gets its own user, mount, process, IPC, hostname and cgroup namespaces. System tools under <code>/usr</code> come along, read-only.</p></li>
-        <li><h3>Your home folder isn’t there.</h3><p>It isn’t mounted at all. <code>ls ~/.ssh</code> answers “No such file or directory”. The shell gets a fresh home and temp folder of its own.</p></li>
-        <li><h3>Credentials in the project stay shut.</h3><p><code>.env</code>, <code>.npmrc</code>, <code>.netrc</code> and similar files are masked before the shell starts. <code>.env.example</code> stays readable.</p></li>
-        <li><h3>Git works. What Git runs is locked.</h3><p>With Workspace Write, agents commit under your own name and email. Hooks and repository config can’t be changed.</p></li>
-        <li><h3>Some calls never reach the kernel.</h3><p>A seccomp filter refuses keyring calls, <code>ptrace</code>, <code>bpf</code>, <code>perf</code> and <code>io_uring</code>, and any socket that isn’t IP.</p></li>
+        <li><h3>The project appears at <code>/workspace</code>.</h3><p>Each command gets its own user, mount, process, IPC, hostname and cgroup namespaces. System tools under <code>/usr</code> come along, read-only.</p></li>
+        <li><h3>The shell gets a fresh home.</h3><p>Your home and the host’s temp folder stay outside by default. Inside, <code>ls ~/.ssh</code> finds no keys. You can grant read-only access to extra folders.</p></li>
+        <li><h3>Protected files stay hidden.</h3><p>Penguin masks existing files such as <code>.env</code> and <code>.npmrc</code>, including their hard links. It also hides project files hard-linked outside the allowed tree. A regular <code>.env.example</code> stays readable.</p></li>
+        <li><h3>You can commit. Hooks stay read-only.</h3><p>Git uses your configured name and email. Penguin protects hook folders, shows a read-only copy of sanitized config and guards against redirects through <code>commondir</code> and included config files. Hooks can still call scripts the agent can edit.</p></li>
+        <li><h3>The kernel filters system calls.</h3><p>A seccomp filter blocks keyring calls, <code>ptrace</code>, <code>bpf</code>, <code>perf</code> and <code>io_uring</code>. It also blocks new non-IP sockets.</p></li>
       </ol>
     </div>
     <div class="wrap split">
       <h3>If the bubble can’t form, the command doesn’t run.</h3>
       <div>
-        <p>A missing Bubblewrap, a failed mount or a failed filter blocks the command. The sandbox never quietly falls back to the host.</p>
-        <p>Claude Code, OpenCode and Antigravity use the same shell. Where it isn’t available, they keep their own and you’re asked about every command. Codex has its own sandbox, under permission profiles from Code Penguin that hide the rest of your disk too.</p>
+        <p>Penguin checks the finished mounts against its scan before releasing the command. The launcher closes inherited file descriptors above 2. If a folder moves, setup can try up to three times. If verification, Bubblewrap or the filter fails, the command never falls back to the host.</p>
+        <p>Under the two protected presets, Claude Code, OpenCode and Antigravity use Penguin’s shell when available. Otherwise their command requests need approval. Codex uses its own sandbox with permission profiles Penguin checks before sending the prompt.</p>
+      </div>
+    </div>
+    <div class="wrap split muse-trust">
+      <h3>Muse Code has its own trust list.</h3>
+      <div>
+        <p>Under both protected presets, Muse applies its permission rules first. Only unmatched requests reach Penguin for approval over ACP. Muse can still load project settings if it trusts the folder in <code>$XDG_CONFIG_HOME/muse/trust.json</code> or, if <code>XDG_CONFIG_HOME</code> is unset, <code>~/.config/muse/trust.json</code>. To keep those settings off, revoke trust in Muse too.</p>
+        <p>Once you trust and review the project in Penguin, Muse gets Penguin’s sandboxed shell when fully enforced. Otherwise Workspace Write keeps Muse’s own sandboxed shell. Read Only disables Muse’s writes and built-in shell and adds <code>--sandbox-network restricted</code> to Muse, even if its rules allow more.</p>
       </div>
     </div>
   </section>
@@ -226,10 +242,10 @@
             <div class="stratum"><b>Your kernel</b><span>The command runs</span></div>
             <div class="plumb" id="plumb"><i></i></div>
           </div>
-          <div class="verdict" id="verdict" aria-live="polite"></div>
+          <div class="verdict" id="verdict" aria-live="polite" aria-atomic="true"></div>
         </div>
       </div>
-      <p class="fine">Results are for Penguin’s own runtime in 0.6.1.</p>
+      <p class="fine">These examples simulate Penguin’s own tools in a trusted Git checkout with default settings. No commands run here.</p>
     </div>
     <div class="wrap seabed">
       <h2 style="--w:840">The seabed is your kernel, and it’s shared.</h2>
@@ -237,8 +253,9 @@
         <p class="lede">So here is what the sandbox doesn’t do.</p>
         <ul class="plain">
           <li>It doesn’t limit CPU, memory or disk use.</li>
-          <li>In the desktop app, its shells can use the network. The CLI blocks that by default.</li>
-          <li>The dangerous-command check is a heuristic. It can miss things.</li>
+          <li>Normal desktop shell runs share the host network, including local services. Plan runs and the CLI default to a private network.</li>
+          <li>Penguin’s built-in read tools can read absolute paths outside the project, subject to file checks and deny rules.</li>
+          <li>The dangerous-command check can miss things. Use a dedicated checkout with trusted writers. Files can change during setup.</li>
           <li>For code you don’t trust at all, use a VM or a container.</li>
         </ul>
       </div>
@@ -250,17 +267,21 @@
     <div class="wrap">
       <div class="split">
         <h2 id="workbench-title" style="--w:640">Your hands stay on the keyboard.</h2>
-        <p>The lit keys are Code Penguin’s default shortcuts. Click one, or click the keyboard and press the letter. You can record your own combinations in Settings.</p>
+        <p>Pick a lit key to see every default shortcut it uses. With the keyboard focused, try a letter or an arrow. Record your own combinations in Settings.</p>
       </div>
       <div class="board" id="board" role="group" aria-label="Keyboard shortcuts">
-        <div class="readout" id="readout" aria-live="polite"></div>
+        <div class="readout" id="readout" aria-live="polite" aria-atomic="true"></div>
         <div class="keys" id="keys"></div>
       </div>
       <dl class="aboard">
+        <div><dt>Two slots on the tool rail</dt><dd>Open a two-column Git review, Files, the Embedded Browser or Context above. Keep Terminal and Side Chat below, separately or side by side.</dd></div>
+        <div><dt>Three lanes in Runs</dt><dd>Watch up to three chats side by side. Select a lane to focus it without answering a pending request.</dd></div>
+        <div><dt>Requests above the composer</dt><dd>The Request Dock keeps approvals, questions and secret forms in a fixed spot. The Approval Inbox lists waiting requests across chats, oldest first.</dd></div>
         <div><dt>A worktree for each chat</dt><dd>A new chat can work on its own <code>penguin/&lt;chat&gt;</code> branch, so several chats share a project without touching each other’s files.</dd></div>
-        <div><dt>Git with a preview</dt><dd>Stage files, hunks or single lines. A push or pull request shows what it will send first. The panel never resets or discards your changes.</dd></div>
-        <div><dt>Secrets by name</dt><dd>Agents ask for a key through a private form. They see its name, never its value, and it stays in memory for that chat.</dd></div>
-        <div><dt>Browser, skills, plugins, MCP, hooks</dt><dd>The browser runs in its own isolated session. Hooks and servers from a project stay off until you trust that project. Only Antigravity’s CLI decides for itself what it loads.</dd></div>
+        <div><dt>Git with a preview</dt><dd>Stage files, hunks or single lines. Preview a push or pull request. Under protected presets, Penguin’s agent runs project commit hooks in the sandbox unless you approve a card naming the hooks for a host run.</dd></div>
+        <div><dt>Secrets by name</dt><dd>Penguin keeps a key in memory for the chat and passes it by name to one command at a time. It redacts the exact value from output. A command can still send it over the network.</dd></div>
+        <div><dt>A separate browser session</dt><dd>Open a local preview alongside the chat. The embedded browser keeps cookies in memory, separate from the app, and clears them when you quit.</dd></div>
+        <div><dt>Project trust</dt><dd>Penguin keeps project hooks and MCP servers off until you trust the project. If their configuration changes, you review it again. Antigravity decides what it loads, and Muse Code also checks its own trust list.</dd></div>
       </dl>
     </div>
   </section>
@@ -292,14 +313,15 @@
     <div class="wrap install-grid">
       <div class="install-side">
         <h2 id="install-title" style="--w:500">Back on the ice. Install&nbsp;it.</h2>
-        <p>You need Linux on x86_64. Protected shells need Bubblewrap from your distribution, which the desktop package recommends.</p>
+        <p>Use Linux on x86_64. Protected shells need Bubblewrap from your distribution. Both protected shells and Penguin’s own Git operations require Git 2.38+ with <code>safe.bareRepository</code> support.</p>
         <h3>Bring your own CLIs</h3>
-        <p>Penguin works on its own with a model provider. For the other four, install the official CLI and sign in once:</p>
+        <p>Penguin works on its own with a model provider. For any of the other five, install its official CLI and sign in once.</p>
         <ul class="logins" id="logins">
           <li><svg aria-hidden="true"><use href="#i-claude"/></svg><span>Claude Code</span><code>claude auth login</code></li>
           <li><svg aria-hidden="true"><use href="#i-codex"/></svg><span>Codex</span><code>codex login</code></li>
           <li><svg aria-hidden="true"><use href="#i-opencode"/></svg><span>OpenCode</span><code>opencode auth login</code></li>
           <li><svg aria-hidden="true"><use href="#i-antigravity"/></svg><span>Antigravity</span><code>agy acp --login</code></li>
+          <li><svg aria-hidden="true"><use href="#i-muse"/></svg><span>Muse Code</span><code>muse login</code></li>
         </ul>
       </div>
       <div class="install-main">
@@ -310,9 +332,9 @@
         </div>
         <div class="panel" role="tabpanel" id="panel-deb" aria-labelledby="tab-deb" tabindex="0">
           <h3>From a release</h3>
-          <p>Get the <code>.deb</code> and <code>SHA256SUMS</code> from the <a class="link" href="https://github.com/kingpinisroot/code-penguin/releases/latest">latest release</a>, then run this in the same folder with the version you downloaded:</p>
+          <p>Get the <code>.deb</code> and <code>SHA256SUMS</code> from the <a class="link" href="https://github.com/kingpinisroot/code-penguin/releases/latest">latest release</a>, then verify the checksum and install the matching file. Replace <code>VERSION</code> with the number you downloaded.</p>
           <pre class="cmd"><code>sha256sum --check --ignore-missing SHA256SUMS
-sudo apt install ./code-penguin-desktop_&lt;version&gt;_amd64.deb</code></pre>
+sudo apt install ./code-penguin-desktop_VERSION_amd64.deb</code></pre>
           <h3>Or build 0.6.1 yourself</h3>
           <p>Needs Node.js 22.12+, Bun 1.4.5+, <code>python3</code>, <code>make</code> and <code>g++</code>.</p>
           <pre class="cmd"><code>git clone https://github.com/kingpinisroot/code-penguin.git
@@ -359,7 +381,7 @@ penguin run "Explain the failing test and propose a fix"</code></pre>
         <a href="https://github.com/kingpinisroot/code-penguin/blob/main/docs/SANDBOX.md">Sandbox</a>
         <a href="https://github.com/kingpinisroot/code-penguin/blob/main/docs/ARCHITECTURE.md">Architecture</a>
       </nav>
-      <p>Claude Code, Codex, OpenCode and Antigravity belong to their own makers. Code Penguin starts the copies you installed.</p>
+      <p>Claude Code, Codex, OpenCode, Antigravity and Muse Code belong to their own makers. Code Penguin starts the copies you installed.</p>
     </div>
   </div>
 </footer>
