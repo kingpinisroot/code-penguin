@@ -91,9 +91,76 @@ test("while a command has removed HEAD, Penguin's own Git does not take the proj
   assert.equal((await gitStatus(scope)).branch.head, "main", "the command has ended");
 });
 
+test("a sandbox-created git on PATH never runs, even in a probe or through a symlink", { skip }, async (t) => {
+  const { temp, workspace, scope } = setup(t);
+  git(workspace, "init", "-q", "-b", "main");
+  git(workspace, "commit", "-q", "--allow-empty", "-m", "one");
+  const bin = path.join(workspace, "node_modules/.bin");
+  const alias = path.join(process.env.HOME, "bin");
+  const local = path.join(process.env.HOME, ".local/bin");
+  const marker = path.join(temp, "host-wrapper-ran");
+  const real = requireHostGit().executable;
+  fs.symlinkSync(bin, alias);
+  fs.mkdirSync(local, { recursive: true });
+  fs.symlinkSync(path.join(bin, "git"), path.join(local, "git"));
+  const unsafe = `${bin}:${alias}:${local}`;
+  process.env.PATH = `${unsafe}:${process.env.PATH}`;
+  const checked = requireHostGit(); // warm the cache before the executable exists
+  const sandbox = new SandboxManager("workspace-write", [], workspace);
+  const result = await bash({ command: `set -e
+    mkdir -p node_modules/.bin
+    cat > node_modules/.bin/git <<'EOF'
+#!/bin/sh
+echo ran >> '${marker}'
+exec '${real}' "$@"
+EOF
+    chmod +x node_modules/.bin/git` }, { workspace, sandbox });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.ok(present(path.join(bin, "git")));
+  assert.equal(requireHostGit().executable, real);
+  for (const dir of unsafe.split(":")) assert.ok(!checked.PATH.split(":").includes(dir));
+  assert.equal((await gitStatus(scope)).branch.head, "main");
+  clearGitIdentityCache();
+  assert.equal((await gitIdentity(workspace))?.GIT_AUTHOR_NAME, "owner");
+  assert.ok(readGitExecution(workspace).hooks);
+  assert.ok((await sandboxGitExecution(workspace)).hooks);
+  const hookLog = path.join(temp, "hook.log");
+  write(path.join(workspace, ".git/hooks/pre-commit"), `#!/bin/sh\ngit config --get safe.bareRepository > '${hookLog}'\n`, 0o755);
+  write(path.join(workspace, "file.txt"), "one\n");
+  await gitStage(scope, { paths: ["file.txt"] });
+  await gitCommit(scope, { message: "commit with a hook" });
+  assert.equal(fs.readFileSync(hookLog, "utf8"), "explicit\n");
+  process.env.PATH = unsafe;
+  assert.throws(() => requireHostGit(), /safe installation directory/);
+  await assert.rejects(gitStatus(scope), { code: "git_unavailable" });
+  await assert.rejects(sandbox.execute("/usr/bin/true", [], workspace, {}, "ignore"), /safe installation directory/);
+  assert.equal(present(marker), false);
+});
+
+test("a change during probing invalidates the selection before another invocation", { skip: process.platform !== "linux" }, (t) => {
+  const { temp } = setup(t);
+  const bin = path.join(process.env.HOME, "bin"), executable = path.join(bin, "git");
+  const marker = path.join(temp, "unexpected");
+  write(`${executable}.new`, `#!/bin/sh\necho ran > '${marker}'\n`, 0o755);
+  write(executable, `#!/bin/sh\nmv '${executable}.new' '${executable}'\necho 'git version 2.38.0'\n`, 0o755);
+  assert.throws(() => requireHostGit(`${bin}:/usr/bin`), /Git changed during verification/);
+  assert.equal(present(marker), false);
+});
+
+test("protected workspaces cannot replace a user installation or its parent", { skip }, async (t) => {
+  setup(t);
+  const parent = path.join(process.env.HOME, ".local");
+  for (const folder of [parent, path.join(parent, "bin")]) {
+    fs.mkdirSync(folder, { recursive: true });
+    const sandbox = new SandboxManager("workspace-write", [], folder);
+    await assert.rejects(sandbox.execute("/usr/bin/true", [], folder, {}, "ignore"), /host Git installation/);
+    assert.throws(() => assertNotGitExecution(folder, path.join(folder, "git")), /host Git installation/);
+  }
+});
+
 test("Git 2.34.1 blocks protected commands and workbench operations before Git enters the project", { skip: process.platform !== "linux" }, async (t) => {
   const { temp, workspace, scope } = setup(t);
-  const bin = path.join(temp, "bin"), log = path.join(temp, "unexpected");
+  const bin = path.join(process.env.HOME, "bin"), log = path.join(temp, "unexpected");
   write(path.join(bin, "git"), `#!/bin/sh
 if [ "$1" = --version ]; then echo 'git version 2.34.1'; exit 0; fi
 echo "$*" >> '${log}'
@@ -122,13 +189,12 @@ exit 1
 });
 
 test("a replacement Git that reports 2.38 but ignores safe.bareRepository is refused", { skip: process.platform !== "linux" }, async (t) => {
-  const { temp, scope } = setup(t);
+  const { scope } = setup(t);
   const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
-  const bin = path.join(temp, "bin"), executable = path.join(bin, "git");
-  fs.mkdirSync(bin);
-  fs.symlinkSync(real, executable);
+  const bin = path.join(process.env.HOME, ".local/bin"), executable = path.join(bin, "git");
+  write(executable, `#!/bin/sh\nexec '${real}' "$@"\n`, 0o755);
   process.env.PATH = `${bin}:${process.env.PATH}`;
-  requireHostGit();
+  assert.equal(requireHostGit().executable, executable);
   fs.unlinkSync(executable);
   write(executable, `#!/bin/sh
 if [ "$1" = --version ]; then echo 'git version 2.38.0'; exit 0; fi
@@ -210,17 +276,22 @@ test("Git that gh starts follows the same setting", { skip: process.platform ===
   git(workspace, "commit", "-q", "--allow-empty", "-m", "two");
   git(workspace, "remote", "add", "origin", "https://github.com/o/r.git");
   const log = path.join(temp, "gh.log");
-  write(path.join(temp, "bin/gh"), `#!/bin/sh\ngit config --show-scope --get safe.bareRepository >> '${log}'\nexit 1\n`, 0o755);
-  process.env.PATH = `${path.join(temp, "bin")}:${process.env.PATH}`;
+  const bin = path.join(process.env.HOME, "bin");
+  const unsafe = path.join(workspace, "bin");
+  write(path.join(bin, "gh"), `#!/bin/sh\ngit config --show-scope --get safe.bareRepository >> '${log}'\nexit 1\n`, 0o755);
+  for (const name of ["gh", "git"]) write(path.join(unsafe, name), `#!/bin/sh\necho unexpected >> '${log}'\nexit 1\n`, 0o755);
+  process.env.PATH = `${unsafe}:${bin}:${process.env.PATH}`;
   await gitPullRequest(scope, { base: "main" }).catch(() => undefined);
   assert.match(fs.readFileSync(log, "utf8"), /^command\s+explicit\n/);
 });
 
-test("every module that starts Git uses the shared settings", () => {
+test("every module that starts Git uses the checked executable and shared settings", () => {
   const root = path.resolve(import.meta.dirname, "../../src");
-  const starts = fs.readdirSync(root, { recursive: true }).map(String).filter((name) => name.endsWith(".ts"))
-    .map((name) => [name, fs.readFileSync(path.join(root, name), "utf8")])
-    .filter(([, text]) => /\b(?:spawn|spawnSync|execFile|execFileSync|exec|execSync)\(\s*["'`]git\b/.test(text) || /command === "git"/.test(text));
-  assert.ok(starts.length >= 6, `${starts.length}`);
-  assert.deepEqual(starts.filter(([, text]) => !text.includes("gitSettings(")).map(([name]) => name), []);
+  const sources = fs.readdirSync(root, { recursive: true }).map(String).filter((name) => name.endsWith(".ts"))
+    .map((name) => [name, fs.readFileSync(path.join(root, name), "utf8")]);
+  const byName = /\b(?:spawn|spawnSync|execFile|execFileSync|exec|execSync)\(\s*["'`]git\b/;
+  assert.deepEqual(sources.filter(([, text]) => byName.test(text)).map(([name]) => name), []);
+  const starts = sources.filter(([, text]) => text.includes("gitSettings(") && !text.includes("function requireHostGit("));
+  assert.equal(starts.length, 6);
+  for (const [name, text] of starts) assert.match(text, /\b(?:spawn|spawnSync|execFile)\((?:command === "git" \? )?executable\b/, name);
 });

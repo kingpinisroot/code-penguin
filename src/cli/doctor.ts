@@ -121,8 +121,8 @@ export async function runDoctor(ctx: Ctx): Promise<number> {
     });
     const { sandbox } = await buildSecurity(ctx, config);
     try {
-      const { version } = requireHostGit(ctx.env.PATH);
-      checks.push({ name: "tool:git", status: "ok", detail: `Git ${version} enforces safe.bareRepository=explicit` });
+      const { version, executable } = requireHostGit(ctx.env.PATH);
+      checks.push({ name: "tool:git", status: "ok", detail: `Git ${version} (${executable}) enforces safe.bareRepository=explicit` });
     } catch (error) {
       checks.push({ name: "tool:git", status: sandbox.getMode() === "off" ? "warn" : "fail", detail: messageOf(error) });
     }

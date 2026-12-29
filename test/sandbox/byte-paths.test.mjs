@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { requireHostGit } from "../../src/sandbox/host-git.ts";
 import { fsPath, pathText } from "../../src/sandbox/path-bytes.ts";
 import { resolveRuntimeVisibility } from "../../src/sandbox/runtime.ts";
 import { compare, currentOutcome, referenceOutcome, sandboxFor } from "../fixtures/scan-compare.mjs";
@@ -242,9 +243,10 @@ test("Git discovery uses bounded asynchronous children and refreshes includes on
   const config = join(workspace, "repo9/.git/config");
   for (const name of ["first", "next"]) fs.writeFileSync(join(workspace, name), "");
   const spawn = ChildProcess.prototype.spawn;
+  const { executable } = requireHostGit();
   let running = 0, peak = 0;
   t.mock.method(ChildProcess.prototype, "spawn", function (options) {
-    if (options.file === "git" && !options.args.includes("--file")) {
+    if (options.file === executable && !options.args.includes("--file")) {
       peak = Math.max(peak, ++running);
       this.once("close", () => running--);
     }

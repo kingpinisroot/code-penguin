@@ -22,10 +22,11 @@ async function configValue(workspace: string, key: string): Promise<string> {
 function askGit(workspace: string, key: string, repository: Partial<typeof THIS_FOLDER> = {}): Promise<string> {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) if (!name.startsWith("GIT_")) env[name] = value;
-  Object.assign(env, gitSettings(), repository, { GIT_TERMINAL_PROMPT: "0" });
+  const { executable, env: settings } = gitSettings();
+  Object.assign(env, settings, repository, { GIT_TERMINAL_PROMPT: "0" });
   return new Promise((resolve) => {
     // `git config --get` reads configuration only: no hooks, filters or helpers run.
-    execFile("git", ["-C", workspace, "config", "--get", key], { env, timeout: 5000, maxBuffer: 16 * 1024, windowsHide: true },
+    execFile(executable, ["-C", workspace, "config", "--get", key], { env, timeout: 5000, maxBuffer: 16 * 1024, windowsHide: true },
       (error, stdout) => resolve(error ? "" : String(stdout).trim()));
   });
 }

@@ -30,9 +30,10 @@ async function fakeGh(t, root, { signedIn, url = "https://github.com/o/r/pull/7"
   const log = join(root, "gh.log");
   await writeFile(join(bin, "gh"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nif [ "$1" = auth ]; then exit ${signedIn ? 0 : 1}; fi\nif [ "$1" = pr ]; then echo '${url}'; exit 0; fi\nexit 1\n`);
   await chmod(join(bin, "gh"), 0o755);
-  const saved = process.env.PATH;
+  const { PATH: saved, HOME } = process.env;
+  process.env.HOME = root;
   process.env.PATH = `${bin}:${saved}`;
-  t.after(() => { process.env.PATH = saved; });
+  t.after(() => { process.env.PATH = saved; process.env.HOME = HOME; });
   return { calls: async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean) };
 }
 

@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -6,7 +6,8 @@ import { join } from "node:path";
 
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 
-const workspace = "/home/leon211/project";
+const workspace = realpathSync(mkdtempSync(join(tmpdir(), "penguin-manager-")));
+after(() => rmSync(workspace, { recursive: true, force: true }));
 
 test("workspace modes constrain writes while reads may leave the workspace", () => {
   const sandbox = new SandboxManager("workspace-write", [], workspace);

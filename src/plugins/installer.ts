@@ -281,9 +281,9 @@ const PASSTHROUGH_ENV = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy
 /** A minimal environment: no user or system git config, no prompts, https only. */
 function gitEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: home, XDG_CONFIG_HOME: home,
+    HOME: home, XDG_CONFIG_HOME: home,
     GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "https", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull,
-    GIT_ASKPASS: "true", SSH_ASKPASS: "true", GIT_LFS_SKIP_SMUDGE: "1", LC_ALL: "C", ...gitSettings(),
+    GIT_ASKPASS: "true", SSH_ASKPASS: "true", GIT_LFS_SKIP_SMUDGE: "1", LC_ALL: "C",
   };
   for (const key of PASSTHROUGH_ENV) if (process.env[key]) env[key] = process.env[key];
   return env;
@@ -299,9 +299,11 @@ function gitError(error: { code?: string | number | null }, stderr: string, sign
   return new PluginRegistryError(502, `Could not clone the plugin repository${detail ? `: ${detail}` : "."}`);
 }
 
-function runGit(args: string[], cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string> {
+function runGit(args: string[], cwd: string, base: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", [...GIT_CONFIG, ...args], { cwd, env, signal, maxBuffer: 1024 * 1024, windowsHide: true, killSignal: "SIGKILL" },
+    const { executable, env: settings } = gitSettings();
+    const env = { ...base, ...settings };
+    execFile(executable, [...GIT_CONFIG, ...args], { cwd, env, signal, maxBuffer: 1024 * 1024, windowsHide: true, killSignal: "SIGKILL" },
       (error, stdout, stderr) => {
         if (error) reject(gitError(error, String(stderr ?? ""), signal));
         else resolve(String(stdout));

@@ -63,7 +63,6 @@ export function withHooksFolder<T>(folder: string | undefined, action: () => Pro
 const UNSAFE_LOCAL_CONFIG = /^(?:core\.(?:sshcommand|fsmonitor|askpass|gitproxy|pager|editor|attributesfile|excludesfile|alternaterefscommand)|credential\..*|url\..*\.(?:insteadof|pushinsteadof)|gpg\..*|commit\.gpgsign|tag\.gpgsign|filter\..*|diff\..*\.(?:command|textconv)|diff\.external|merge\..*\.driver|protocol\..*|http\..*|remote\..*\.(?:receivepack|uploadpack|proxy|vcs|mirror)|include\..*|includeif\..*|uploadpack\..*|receive\..*|sequence\.editor|interactive\..*|alias\..*)$/i;
 function writeEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  const hooks = hooksFolder.getStore();
   for (const [key, value] of Object.entries(process.env)) {
     // GH_REPO / GH_HOST would point gh at another repository than the one previewed.
     if (!key.startsWith("GIT_") && key !== "SSH_ASKPASS" && key !== "GH_REPO" && key !== "GH_HOST") env[key] = value;
@@ -83,8 +82,6 @@ function writeEnvironment(): NodeJS.ProcessEnv {
     GH_SPINNER_DISABLED: "1",
     NO_COLOR: "1",
     LC_ALL: "C",
-    // In the environment rather than as an argument, so that Git started by gh follows it too.
-    ...gitSettings(hooks === undefined ? {} : { "core.hooksPath": hooks }),
   };
 }
 
@@ -94,12 +91,14 @@ const SAFETY = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
   "-c", "push.recurseSubmodules=no", "-c", "push.followTags=false", "-c", "push.gpgSign=false"];
 
 /** Run a program with an argument array (no shell), bounded in time and output. Never rejects for a non-zero exit. */
-function run(command: string, cwd: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<GitResult> {
+function run(command: "git" | "gh", cwd: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<GitResult> {
   const name = command === "git" ? "Git" : "gh";
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new WorkbenchError(409, "git_failed", "The request was cancelled.")); return; }
-    const child = spawn(command, command === "git" ? [...SAFETY, ...args] : args, {
-      cwd, env: writeEnvironment(), stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, detached: process.platform !== "win32",
+    const hooks = hooksFolder.getStore();
+    const { executable, env } = gitSettings(hooks === undefined ? {} : { "core.hooksPath": hooks });
+    const child = spawn(command === "git" ? executable : "gh", command === "git" ? [...SAFETY, ...args] : args, {
+      cwd, env: { ...writeEnvironment(), ...env }, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, detached: process.platform !== "win32",
     });
     let stdout = "";
     let stderr = "";

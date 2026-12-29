@@ -15,8 +15,8 @@ export interface GitQuestion {
   bare?: boolean;
 }
 
-/** What Git wrote before it ended, with an error code or without; undefined when Git is not installed. */
-export type GitAnswer = { text: string; failed: boolean } | undefined;
+/** A completed Git invocation. Failure to verify or start Git throws. */
+export type GitAnswer = { text: string; failed: boolean };
 
 export interface ConfigEntry {
   scope: string;
@@ -76,7 +76,7 @@ class ConfigFiles {
     if (!input?.length) return;
     if (++this.count > MAX_CONFIG_FILES) throw unknownHooks(file, "is one of too many included files");
     const answer = yield { args: ["config", "--file", "-", "--no-includes", "--null", "--list"], input };
-    if (!answer || answer.failed) {
+    if (answer.failed) {
       // Without these words nothing in the file can name a hooks folder.
       if (this.strict && /hookspath|include/i.test(input.toString("latin1"))) throw unknownHooks(file, "has a mistake");
       return;

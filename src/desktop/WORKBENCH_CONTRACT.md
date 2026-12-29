@@ -112,7 +112,7 @@ Errors use an HTTP status and this body:
 | `binary_file` | 415 | Contains a NUL byte or is not valid UTF-8; `details.size` |
 | `file_too_large` | 413 | Over the limit; `details: { size, limit }` |
 | `not_a_git_repository` | 409 | Diff requested in a workspace that is not a Git repository |
-| `git_unavailable` | 503 | `git` is missing from `PATH`, older than 2.38, or could not be verified to enforce `safe.bareRepository=explicit` |
+| `git_unavailable` | 503 | `git` is missing from the trusted directories on `PATH`, older than 2.38, or could not be verified to enforce `safe.bareRepository=explicit` |
 | `git_timeout` | 504 | A Git command took longer than 10 s; `details.limit` in ms |
 | `git_failed` | 500 | Git returned an error, such as a repository owned by another user (`safe.directory`) |
 | `unsupported_preview` | 415 | Preview of a format outside the allowlist, or content that does not match its extension; `details.supported` lists extensions |
@@ -495,7 +495,7 @@ Log and blame paths go through the same validation as the other endpoints, plus:
 
 ### Git safety
 
-Git runs via `spawn("git", args)` with no shell. User input is passed only as a pathspec after `--`, or as a validated revision through `rev-parse --end-of-options`, and is never used to build a command string. Git runs in the workspace with these settings:
+Git runs via `spawn(executable, args)` with the verified absolute host Git path and no shell. Git and `gh` receive the filtered host `PATH` described in [SANDBOX.md](../../docs/SANDBOX.md). User input is passed only as a pathspec after `--`, or as a validated revision through `rev-parse --end-of-options`, and is never used to build a command string. Git runs in the workspace with these settings:
 
 - All inherited `GIT_*` environment variables are removed.
 - `GIT_OPTIONAL_LOCKS=0`, so a read never refreshes the index.

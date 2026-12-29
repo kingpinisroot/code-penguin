@@ -7,7 +7,7 @@ import { execFile, spawnSync } from "node:child_process";
 import path from "node:path";
 import { isInside } from "../util/pathContainment.js";
 import { configEntry, expandHome, firstLine, includedPath, readConfiguration, readOnOtherBranches, type ConfigEntry, type GitAnswer, type GitQuestion } from "./git-config-files.js";
-import { gitSettings, mayBeBare, THIS_FOLDER } from "./host-git.js";
+import { assertOutsideHostBins, gitSettings, mayBeBare, THIS_FOLDER } from "./host-git.js";
 import { nativeFs, nativeFsSync } from "./native-fs.js";
 import { fsPath, pathText, realPathSync } from "./path-bytes.js";
 
@@ -23,7 +23,7 @@ export interface GitHooksFolder {
 }
 
 export interface GitExecution {
-  /** Undefined outside a repository and when Git is not installed. */
+  /** Undefined outside a repository. */
   hooks?: GitHooksFolder;
   /** Hooks folders that count on another branch. */
   branchHooks?: GitHooksFolder[];
@@ -60,7 +60,7 @@ function remembered<T>(answers: Cache<T>, directory: string, read: () => T): T {
 function gitEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_")) env[key] = value;
-  return { ...env, ...gitSettings(), LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
+  return { ...env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
 }
 
 /** As many as Linux follows in one path. */
@@ -74,26 +74,26 @@ const GIT_OPTIONS = { encoding: "buffer", timeout: 3000, killSignal: "SIGKILL", 
 const BYTE_PATH_ERROR = "Cannot inspect Git protections in a non-UTF-8 directory.";
 
 /** Text for Git to parse must not meet a configuration that Git refuses, nor a repository around the current folder. */
-function gitCall(directory: string, { input, bare }: GitQuestion): { target: string | Buffer; env: NodeJS.ProcessEnv } {
-  return input ? { target: "/", env: { ...gitEnvironment(), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }
-    : { target: fsPath(directory), env: { ...gitEnvironment(), ...(bare ? THIS_FOLDER : {}) } };
+function gitCall(directory: string, { input, bare }: GitQuestion) {
+  const { executable, env } = gitSettings();
+  return { executable, target: input ? "/" : fsPath(directory), env: { ...gitEnvironment(), ...env,
+    ...(input ? { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } : bare ? THIS_FOLDER : {}) } };
 }
 
 /**
- * Ask the host's Git. Undefined when it is missing; an unanswered question must not pass for "no hooks".
+ * Ask the host's Git. An unanswered question must not pass for "no hooks".
  * Node converts a spawn cwd to UTF-8 even for a Buffer, so the child enters any other directory through procfs.
  */
 function askGit(directory: string, question: GitQuestion): GitAnswer {
-  const { target, env } = gitCall(directory, question);
+  const { executable, target, env } = gitCall(directory, question);
   const fd = typeof target === "string" ? undefined : nativeFsSync.openSync(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   try {
     const cwd = typeof target === "string" ? target : `/proc/${process.pid}/fd/${fd}`;
     const { input } = question;
-    const result = spawnSync("git", question.args, { ...GIT_OPTIONS, cwd, env, stdio: [input ? "pipe" : "ignore", "pipe", "ignore"], ...(input ? { input } : {}) });
+    const result = spawnSync(executable, question.args, { ...GIT_OPTIONS, cwd, env, stdio: [input ? "pipe" : "ignore", "pipe", "ignore"], ...(input ? { input } : {}) });
     const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
     // ENOENT could mean that the child could not enter the procfs directory.
     if (code === "ENOENT" && fd !== undefined) throw new Error(BYTE_PATH_ERROR);
-    if (code === "ENOENT") return undefined;
     if (result.error || result.signal) throw new Error("Git did not say which hooks this project uses.");
     return { text: pathText(result.stdout), failed: result.status !== 0 };
   } finally {
@@ -133,15 +133,12 @@ export async function sandboxGitExecution(directory: string, signal?: AbortSigna
   try {
     const ask = (question: GitQuestion) => new Promise<GitAnswer>((resolve, reject) => {
       signal?.throwIfAborted();
-      const { target, env } = gitCall(directory, question);
+      const { executable, target, env } = gitCall(directory, question);
       const cwd = typeof target === "string" ? target : `/proc/${process.pid}/fd/${handle!.fd}`;
-      const child = execFile("git", question.args, { ...GIT_OPTIONS, cwd, env, signal }, (error, stdout) => {
+      const child = execFile(executable, question.args, { ...GIT_OPTIONS, cwd, env, signal }, (error, stdout) => {
         if (signal?.aborted) return reject(signal.reason);
         if (!error) return resolve({ text: pathText(stdout), failed: false });
-        if (error.code === "ENOENT") {
-          if (typeof target !== "string") return reject(new Error(BYTE_PATH_ERROR));
-          return resolve(undefined);
-        }
+        if (error.code === "ENOENT" && typeof target !== "string") return reject(new Error(BYTE_PATH_ERROR));
         // Git exits nonzero outside a checkout, or for --show-toplevel in a bare repo.
         if (typeof error.code === "number" && error.code > 0 && !error.killed && !error.signal) return resolve({ text: pathText(stdout), failed: true });
         reject(new Error("Git did not say which hooks this project uses."));
@@ -161,20 +158,19 @@ export async function sandboxGitExecution(directory: string, signal?: AbortSigna
 /** What to ask Git about `directory`, and what follows from its answers. */
 function* inspectGitExecution(directory: string): Generator<GitQuestion, GitExecution, GitAnswer> {
   let hooks = yield { args: HOOKS };
-  const bare = !!hooks?.failed && mayBeBare(directory);
+  const bare = hooks.failed && mayBeBare(directory);
   if (bare) hooks = yield { args: HOOKS, bare };
-  if (!hooks) return { includes: [] };
   const root = yield { args: TOP, bare };
   const config = yield { args: CONFIG, bare };
-  if (config?.failed) return yield* inspectConfigFiles(directory);
+  if (config.failed) return yield* inspectConfigFiles(directory);
   // Text loses all space at its end. For byte paths remove only Git's delimiter, never part of the name.
-  const lines = (answer: GitAnswer) => !answer || answer.failed ? "" : answer.text.isWellFormed() ? answer.text.trimEnd() : answer.text.replace(/\n$/, "");
+  const lines = (answer: GitAnswer) => answer.failed ? "" : answer.text.isWellFormed() ? answer.text.trimEnd() : answer.text.replace(/\n$/, "");
   const top = lines(root) || directory;
   // Git before 2.31 does not know --path-format, repeats it as a line of output and answers relative to the directory.
   const location = hooks.text.isWellFormed() ? lines(hooks).split("\n").at(-1) : lines(hooks).replace(/^--path-format=absolute\n/, "");
   const entries: ConfigEntry[] = [];
   // Three fields per entry: scope, origin ("file:<path>") and "key\nvalue".
-  const fields = (config?.text ?? "").split("\0");
+  const fields = config.text.split("\0");
   for (let index = 0; index + 2 < fields.length; index += 3) {
     const [scope, origin, entry] = fields.slice(index, index + 3) as [string, string, string];
     entries.push(configEntry(scope, origin.startsWith("file:") ? path.resolve(top, origin.slice(5)) : undefined, entry));
@@ -355,6 +351,7 @@ export const realOf = (target: string) => {
  * `workspace`; the caller passes the path as named and again as resolved through links.
  */
 export function assertNotGitExecution(workspace: string, target: string): void {
+  assertOutsideHostBins(workspace);
   const parts = path.relative(workspace, target).split(path.sep).filter(Boolean);
   // Case-insensitive filesystems open .git under any spelling. Git itself refuses all of them in a tree.
   if (parts.some((part) => part.toLowerCase() === ".git")) throw new Error(`Sandbox: Git metadata is protected: ${target.toWellFormed()}`);

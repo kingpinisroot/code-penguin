@@ -112,10 +112,11 @@ export async function sanitizedGitConfig(content: Buffer, signal?: AbortSignal):
 }
 
 function parseSanitized(content: Buffer, signal?: AbortSignal): Promise<SanitizedConfig> {
-  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C", GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null", HOME: "/nonexistent", ...gitSettings() };
+  const { executable, env: settings } = gitSettings();
+  const env: NodeJS.ProcessEnv = { LANG: "C", GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null", HOME: "/nonexistent", ...settings };
   return new Promise((resolve, reject) => {
-    const child = execFile("git", ["config", "--file", "-", "--no-includes", "--null", "--list"],
+    const child = execFile(executable, ["config", "--file", "-", "--no-includes", "--null", "--list"],
       // Git reads the configuration around its working directory first and fails when that has a mistake.
       { cwd: "/", env, encoding: "buffer", timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, ...(signal ? { signal } : {}) },
       (error, stdout) => {

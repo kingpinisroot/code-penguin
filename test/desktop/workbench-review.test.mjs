@@ -131,9 +131,10 @@ if grep -qx "$file" '${broken}' 2>/dev/null; then code=128; case "$file" in f04*
 echo "end $file" >> '${log}'
 exit $code
 `, { mode: 0o755 });
-    const PATH = process.env.PATH;
+    const { PATH, HOME } = process.env;
+    process.env.HOME = root;
     process.env.PATH = `${join(root, "bin")}:${PATH}`;
-    t.after(() => { process.env.PATH = PATH; });
+    t.after(() => { process.env.PATH = PATH; process.env.HOME = HOME; });
     const page = (limit) => gitChangeset({ workspace, isDenied: () => false }, { cursor: null, limit, fingerprint: null });
     const finished = async () => {
       let running = 0;

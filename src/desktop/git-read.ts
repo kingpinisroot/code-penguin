@@ -28,7 +28,7 @@ import {
 
 interface GitResult { stdout: Buffer; stderr: string; code: number | null; truncated: boolean }
 
-export function gitSettings(further?: Readonly<Record<string, string>>): Record<string, string> {
+export function gitSettings(further?: Readonly<Record<string, string>>) {
   try { return hostGitSettings(further); }
   catch (error) {
     throw new WorkbenchError(503, "git_unavailable", error instanceof Error ? error.message : "Could not verify Git.");
@@ -42,7 +42,6 @@ function gitEnvironment(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_")) env[key] = value;
   return {
     ...env,
-    ...gitSettings(),
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
     GIT_ALLOW_PROTOCOL: "",
@@ -63,9 +62,11 @@ const GIT_SAFETY = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=fal
   "-c", "submodule.recurse=false", "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false"];
 
 /** Run git with an argument array (no shell), bounded in time and output. */
-function spawnGit(cwd: string, args: string[], maxBytes: number, timeoutMs: number, env = gitEnvironment()): Promise<GitResult> {
+function spawnGit(cwd: string, args: string[], maxBytes: number, timeoutMs: number, extra?: NodeJS.ProcessEnv): Promise<GitResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...GIT_SAFETY, ...args], {
+    const { executable, env: settings } = gitSettings();
+    const env = { ...gitEnvironment(), ...extra, ...settings };
+    const child = spawn(executable, [...GIT_SAFETY, ...args], {
       cwd, env, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true,
     });
     const chunks: Buffer[] = [];
@@ -119,7 +120,7 @@ export async function runGit(cwd: string, args: string[], maxBytes: number,
       !isInside(tree, cwd) || !["sha1", "sha256"].includes(format)) throw gitFailure(discovery);
   const dir = await fs.mkdtemp(path.join(tmpdir(), "penguin-git-"));
   try {
-    const env = { ...gitEnvironment(), GIT_DIR: dir, GIT_WORK_TREE: tree, GIT_INDEX_FILE: path.join(local, "index") };
+    const env = { GIT_DIR: dir, GIT_WORK_TREE: tree, GIT_INDEX_FILE: path.join(local, "index") };
     const settings: string[] = [];
     if (format === "sha256") await fs.writeFile(path.join(dir, "config"),
       "[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n", { flag: "wx" });
@@ -168,7 +169,7 @@ export async function gitDirectoryFor(workspace: string): Promise<string | null>
   try {
     const ask = (env?: NodeJS.ProcessEnv) => spawnGit(root, ["rev-parse", "--absolute-git-dir"], 8192, WORKBENCH_LIMITS.gitTimeoutMs, env);
     let result = await ask();
-    if (result.code !== 0 && mayBeBare(root)) result = await ask({ ...gitEnvironment(), ...THIS_FOLDER });
+    if (result.code !== 0 && mayBeBare(root)) result = await ask(THIS_FOLDER);
     const directory = result.stdout.toString("utf8").trim();
     return result.code === 0 && path.isAbsolute(directory) ? directory : null;
   } catch {

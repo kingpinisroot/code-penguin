@@ -12,7 +12,7 @@ import { isInside as inside } from "../util/pathContainment.js";
 import { isDenied, type DenyRules } from "./deny-rules.js";
 import { hookFolders, hookScriptsFolder, isGitFolder, placeOf, sandboxGitExecution, type GitExecution } from "./git-execution.js";
 import { sanitizedGitConfig, serializeConfig } from "./git-metadata.js";
-import { requireHostGit } from "./host-git.js";
+import { assertOutsideHostBins, requireHostGit } from "./host-git.js";
 import { GitRedirects, ignoreLines, isPlaceholder, type Repository } from "./git-redirects.js";
 import type { ExposedTrees, MountedPath } from "./exposed-trees.js";
 import type { WalkedFolders } from "./launch-check.js";
@@ -77,6 +77,7 @@ export function mountsPluginRoot(root: string, workspace: string): boolean {
 export async function dedicatedWorkspace(directory: string): Promise<string> {
   const workspace = await realPath(directory);
   const userHome = await realPath(homedir());
+  assertOutsideHostBins(workspace);
   if (workspace.split("/").filter(Boolean).length < 2 || inside(workspace, userHome) ||
       ["/usr", "/etc", "/proc", "/sys", "/dev", "/run", "/bin", "/lib", "/lib64"].some((root) => inside(root, workspace))) {
     throw new Error("Choose a dedicated project directory outside system paths and the account home root.");
@@ -94,8 +95,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("Linux amd64 is required for the Bubblewrap sandbox.");
   }
-  requireHostGit();
   const workspace = await dedicatedWorkspace(options.workspace);
+  requireHostGit();
   const workspaceInfo = await fs.stat(fsPath(workspace), { bigint: true });
   if (!workspaceInfo.isDirectory()) throw new Error("The project must be a directory.");
   const cwd = await realPath(options.cwd);
@@ -204,6 +205,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: F
   await bindRoot(workspace, VISIBLE_WORKSPACE, workspaceInfo, options.mode === "workspace-write");
   views.add(VISIBLE_WORKSPACE, workspace);
   const linked = await findLinkedGit(workspace, deniedPath);
+  if (linked) assertOutsideHostBins(linked.common.host);
   // Its other worktrees and submodules stay hidden.
   const covered = linked?.covered ?? [];
   /** Hide a host path, wherever the sandbox shows it. A folder that holds an approved plugin becomes empty before the plugin is mounted. */
