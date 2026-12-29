@@ -153,6 +153,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     // A collapsed sidebar has no visible row, so the pending search refresh would drop the preview.
     await evaluate(`if (document.querySelector(".shell").dataset.sidebar !== "expanded") document.querySelector("#menu").click()`);
     await waitFor(() => evaluate(`document.querySelector(".shell").dataset.sidebar === "expanded" && document.querySelector(".session-row .session")?.getClientRects().length > 0`), "visible chat row");
+    // Let the reflow scroll event from expanding the sidebar finish before hovering or focusing a row.
+    await send("Runtime.evaluate", { expression: "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))", awaitPromise: true });
     await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseenter"))`);
     await waitFor(() => evaluate(`document.querySelector(".session-preview")?.textContent.includes("Original answer.")`), "session hover preview");
     const preview = await evaluate(`(() => {
