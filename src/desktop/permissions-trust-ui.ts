@@ -235,13 +235,20 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
       return permissionNote(permissionShell(preset));
     }
     if (runtime === "muse") {
-      const trusted = (shownTrust ?? state.boot?.trust)?.trusted === true;
+      const trust = shownTrust ?? state.boot?.trust;
+      const reviewPending = Boolean(trust?.review);
+      const trusted = trust?.trusted === true && !reviewPending;
       const rules = "Muse Code applies its own permission rules first and asks Penguin before unmatched tools. ";
       if (preset === "read-only") {
         return "Muse disables writes, its built-in shell and sandbox network access (--disable-write --disable-shell --sandbox-network restricted). " +
-          rules + (trusted
-            ? "Commands run without approval in Penguin’s read-only sandbox when available. Otherwise no shell commands run."
-            : "Penguin’s shell is not attached in untrusted workspaces, so no shell commands run.");
+          rules + (reviewPending
+            ? "Changed project settings are waiting for your review; no agent starts and Penguin’s shell is withheld until you review them."
+            : trusted
+              ? "Commands run without approval in Penguin’s read-only sandbox when available. Otherwise no shell commands run."
+              : "Penguin’s shell is not attached in untrusted workspaces, so no shell commands run.");
+      }
+      if (reviewPending) {
+        return rules + "Changed project settings are waiting for your review; no agent starts and Penguin’s shell is withheld until you review them.";
       }
       return rules + (trusted
         ? "When Penguin’s sandbox is available, Muse disables its built-in shell (--disable-shell) and commands run in Penguin’s sandbox. Otherwise "

@@ -24,7 +24,7 @@ export const museProfile: AcpProfile = {
   environment: "muse",
   missing: "Install Muse Code (muse) and restart Code Penguin.",
   signIn: MUSE_SIGN_IN,
-  probeArgs: ["acp", "--no-session-log", "--disable-write", "--disable-shell"],
+  probeArgs: ["acp", "--no-session-log", "--disable-write", "--disable-shell", "--sandbox-network", "restricted"],
   args(policy, options) {
     const args = ["acp"];
     if (policy === "read-only") args.push("--disable-write", "--disable-shell", "--sandbox-network", "restricted");
@@ -32,10 +32,7 @@ export const museProfile: AcpProfile = {
     else if (options?.penguinShell) args.push("--disable-shell");
     if (options?.trusted === true) args.push("--trust-workspace");
     const effort = options?.selection?.effort;
-    if (effort && effort !== "default") {
-      if (!effortsFor(options?.selection?.model).includes(effort)) {
-        throw new Error("Muse Code does not advertise that reasoning level in this session.");
-      }
+    if (effort && effort !== "default" && effortsFor(options?.selection?.model).includes(effort)) {
       args.push("-c", `reasoning_effort=${JSON.stringify(effort)}`);
     }
     return args;

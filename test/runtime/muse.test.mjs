@@ -34,8 +34,9 @@ test("Muse flags enforce the policy, require explicit trust and accept only know
     assert.deepEqual(args("workspace-write", { trusted: "true", selection: { effort } }), ["acp"]);
   }
   for (const effort of ["LOW", "low ", "low\"\nfoo=true", "--disable-sandbox"]) {
-    assert.throws(() => args("workspace-write", { selection: { effort } }), /does not advertise that reasoning level/);
+    assert.deepEqual(args("workspace-write", { selection: { effort } }), ["acp"]);
   }
+  assert.deepEqual(args("workspace-write", { selection: { model: "muse-spark-1.2", effort: "max" } }), ["acp"]);
   for (const [policy, allowed] of [["read-only", ["read", "search", "think"]],
     ["workspace-write", ["read", "search", "think", "edit", "delete", "move"]], ["full-access", []]]) {
     for (const kind of ["read", "search", "think", "edit", "delete", "move", "execute", "fetch", "other"]) {
@@ -92,7 +93,7 @@ test("Muse catalog gates untrusted folders, shares memory-only probes, preserves
   assert.deepEqual(await list(), models);
   assert.deepEqual(models.map(({ efforts }) => efforts), [MUSE_EFFORTS, MUSE_EFFORTS.slice(0, -1), MUSE_EFFORTS]);
   const entries = await log();
-  assert.deepEqual(entries[0], { args: ["acp", "--no-session-log", "--disable-write", "--disable-shell"], update: "1", login: "0" });
+  assert.deepEqual(entries[0], { args: ["acp", "--no-session-log", "--disable-write", "--disable-shell", "--sandbox-network", "restricted"], update: "1", login: "0" });
   assert.deepEqual(entries.slice(1).map(({ method }) => method), ["initialize", "session/new", "session/close"]);
   assert.deepEqual(entries[2].params, { cwd, mcpServers: [] });
   const config = { model: models[1].id, models, effort: "low", efforts: [{ id: "low", name: "Low" }] };
@@ -108,7 +109,12 @@ test("Muse catalog gates untrusted folders, shares memory-only probes, preserves
 
 for (const [scenario, peer, error] of [
   ["missing mode", { omitMode: true }, /did not advertise the requested permission mode/],
-  ["ignored mode change", { ignoreMode: true }, /did not confirm the requested session setting/],
+  ["ignored mode change", { ignoreMode: true }, /did not confirm the requested permission mode/],
+  ["conflicting initial modes", {
+    modeOption: { id: "mode", category: "mode", type: "select", currentValue: "allowAll", options: [{ value: "allowAll", name: "allowAll" }] },
+    modes: { currentModeId: "promptUnmatched", availableModes: [{ id: "promptUnmatched" }] },
+  }, /reported conflicting permission modes/],
+  ["conflicting config reply", { modeConfigReply: { currentModeId: "allowAll" } }, /did not confirm the requested permission mode/],
   ["legacy mismatch", { legacyReply: { currentModeId: "allowAll" } }, /did not confirm the requested permission mode/],
   ["missing legacy confirmation", { legacyReply: {} }, /did not confirm the requested permission mode/],
   ["conflicting legacy confirmation", { legacyReply: { currentModeId: "promptUnmatched", configOptions: [
@@ -138,18 +144,28 @@ for (const legacyReply of [{ currentModeId: "promptUnmatched" }, { configOptions
   });
 }
 
-test("Muse rejects invalid launch efforts and rechecks the implicit session model before prompting", async (t) => {
+test("Muse omits unsupported launch efforts and still rejects them before prompting without thought_level", async (t) => {
   const { run, log } = await setup(t, { model: "muse-spark-1.2" });
-  for (const selection of [{ effort: "bogus" }, { model: "muse-spark-1.2", effort: "max" }]) {
+  for (const selection of [{ effort: "bogus" }, { model: "muse-spark-1.2", effort: "max" }, { effort: "max" }]) {
     const result = await run({ selection });
     assert.equal(result.state, "failed");
-    assert.match(result.error, /does not advertise that reasoning level/);
+    assert.match(result.error, /did not advertise that reasoning level/);
   }
-  await assert.rejects(log(), { code: "ENOENT" });
-  const result = await run({ selection: { effort: "max" } });
-  assert.equal(result.state, "failed");
-  assert.match(result.error, /did not advertise that reasoning level/);
-  assert.equal((await log()).some(({ method }) => method === "session/prompt"), false);
+  const entries = await log();
+  // The implicit-model case cannot know the session uses Spark 1.2 until session/new replies; acp.ts still rejects it before prompting.
+  assert.deepEqual(entries.filter(({ args }) => args).map(({ args }) => args.includes("-c")), [false, false, true]);
+  assert.equal(entries.some(({ method }) => method === "session/prompt"), false);
+});
+
+test("Muse accepts future ACP-advertised efforts that are not in the launch allowlist", async (t) => {
+  const { run, log, cwd } = await setup(t, { dynamicEfforts: ["default", "ultra"] });
+  await writeFile(join(cwd, "dynamic"), "");
+  const result = await run({ selection: { model: "muse-ember-1.1", effort: "ultra" } });
+  assert.equal(result.state, "completed", result.error);
+  const entries = await log();
+  assert.equal(entries[0].args.includes("-c"), false);
+  assert.deepEqual(entries.filter(({ method }) => method === "session/set_config_option").map(({ params }) => params.value),
+    ["promptUnmatched", "muse-ember-1.1", "ultra"]);
 });
 
 test("Muse passes valid explicit and default model efforts at launch", async (t) => {

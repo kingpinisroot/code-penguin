@@ -63,6 +63,9 @@ test("Muse permission notes follow boot trust and refresh immediately when trust
       assert.match(trusted, /sandbox is available.*--disable-shell.*commands run in Penguin’s sandbox/);
       assert.doesNotMatch(restricted, /--disable-shell/);
     }
+    ui.renderTrust({ trusted: true, review: true });
+    assert.match(note, /Changed project settings are waiting for your review; no agent starts and Penguin’s shell is withheld/);
+    assert.doesNotMatch(note, /Penguin’s (?:read-only )?sandbox/);
     ui.renderTrust({ trusted: true });
     assert.equal(note, trusted);
   }

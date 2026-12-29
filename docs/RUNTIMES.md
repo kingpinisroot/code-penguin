@@ -78,7 +78,7 @@ The review shows the changes file by file. **Trust changes** approves exactly th
 
 Files in the project folder count, and those in the folders above it up to the repository’s top folder or the trusted folder, but never those in your home folder. Links count with their target. A chat in its own worktree has its own files; content you approved in the project counts as approved there too. Projects trusted before this check existed are taken over when none of these files was touched since; otherwise Penguin asks once.
 
-Listing Antigravity or Muse Code models opens an ACP session. Neither CLI can guarantee that workspace settings stay disabled, so both lists require project trust and review. For Muse, Penguin runs `muse acp --no-session-log --disable-write --disable-shell` with no MCP servers or prompt. The probe leaves no session in Muse’s index. It times out after 15 seconds and shares successful results for 60 seconds per workspace, up to 32 entries.
+Listing Antigravity or Muse Code models opens an ACP session. Neither CLI can guarantee that workspace settings stay disabled, so both lists require project trust and review. For Muse, Penguin runs `muse acp --no-session-log --disable-write --disable-shell --sandbox-network restricted` with no MCP servers or prompt. The probe leaves no session in Muse’s index. It times out after 15 seconds and shares successful results for 60 seconds per workspace, up to 32 entries.
 
 What the check does not cover:
 

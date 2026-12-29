@@ -9,9 +9,10 @@ const option = (category, currentValue, values) => ({ id: category, category, ty
   options: values.map((value) => ({ value, name: value })) });
 const peer = existsSync(".muse-peer.json") ? JSON.parse(readFileSync(".muse-peer.json", "utf8")) : {};
 const modeIds = ["allowAll", "promptUnmatched", "onRequest", "denyUnmatched"];
-const modes = peer.legacyReply ? { currentModeId: "onRequest", availableModes: modeIds.map((id) => ({ id })) } : undefined;
+const modes = peer.modes ?? (peer.legacyReply ? { currentModeId: "onRequest", availableModes: modeIds.map((id) => ({ id })) } : undefined);
 const configOptions = [option("model", peer.model ?? "muse-wonder-1.0", ["muse-wonder-1.0", "muse-spark-1.2", "muse-ember-1.1"])];
-if (!modes && !peer.omitMode) configOptions.unshift(option("mode", "onRequest", modeIds));
+if (peer.modeOption) configOptions.unshift(peer.modeOption);
+else if (!modes && !peer.omitMode) configOptions.unshift(option("mode", "onRequest", modeIds));
 const sessionId = "muse-session";
 const locations = [{ path: join(process.cwd(), "a.txt") }];
 const permissions = [
@@ -37,9 +38,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       configOptions.find(({ id }) => id === params.configId).currentValue = params.value;
     }
     if (params.configId === "model" && existsSync("dynamic")) {
-      configOptions.push(option("thought_level", "default", ["default", "low", "high"]));
+      configOptions.push(option("thought_level", "default", peer.dynamicEfforts ?? ["default", "low", "high"]));
     }
-    reply({ configOptions });
+    reply(params.configId === "mode" && peer.modeConfigReply ? { ...peer.modeConfigReply, configOptions } : { configOptions });
   } else if (method === "session/prompt" && params.prompt[0].text === "permissions") {
     prompting = id;
     pending = permissions.length;
