@@ -146,6 +146,7 @@ test("jumps, search and the reading position reach turns that are not drawn yet"
   });
   const { send, evaluate, until } = page;
   await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until('innerWidth === 1500 && q(".shell").dataset.sidebar === "expanded"');
   const switchChat = async () => {
     await evaluate('openChat("Other chat")');
     await until('q("#messages").textContent.includes("Something else")');
@@ -161,8 +162,10 @@ test("jumps, search and the reading position reach turns that are not drawn yet"
   await evaluate(`${dash}.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }))`);
   assert.deepEqual(await evaluate('[q(".turn-preview strong").textContent, q(".turn-preview p").textContent.slice(0, 11)]'), ["Question 30", "Answer 30. "]);
   assert.equal(await evaluate(DRAWN), 50, "a preview draws nothing");
-  await evaluate(`${dash}.focus(); ${dash}.click()`);
-  await until(`offset(58) > -4 && offset(58) < 60 && ${dash}.classList.contains("visible")`);
+  await evaluate(`window.jumpDone = false;
+    q("#scroll").addEventListener("scrollend", () => { if (offset(58) > -4 && offset(58) < 60) jumpDone = true; });
+    ${dash}.focus(); ${dash}.click()`);
+  await until(`jumpDone && offset(58) > -4 && offset(58) < 60 && ${dash}.classList.contains("visible")`);
   assert.deepEqual(await evaluate(`[${DRAWN}, document.activeElement.ariaLabel]`), [TURNS - 4, "Go to: Question 30"], "with some turns above it");
 
   // Coming back to the chat shows the same text in the same place.
