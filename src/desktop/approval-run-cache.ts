@@ -17,7 +17,7 @@ const NON_REMEMBERABLE_TOOLS = new Set([
   "git_commit",
 ]);
 /** Labels runtimes use for a tool they cannot name. */
-export const GENERIC_FALLBACK_TOOL = /^(?:Antigravity|OpenCode|Claude Code|Codex) tool$/;
+export const GENERIC_FALLBACK_TOOL = /^(?:Antigravity|OpenCode|Claude Code|Codex|Muse Code) tool$/;
 const LAZY_SERVER_KEYS = ["ServerName", "serverName", "server"] as const;
 const LAZY_TOOL_KEYS = ["ToolName", "toolName", "tool"] as const;
 /** Argument names that name a file or folder a tool touches. */

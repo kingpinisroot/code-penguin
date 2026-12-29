@@ -51,11 +51,13 @@ interface PermissionsState {
   runtimes?: RuntimeDescriptor[];
 }
 
-/** What the folder's trust means. Antigravity's CLI has no switch for project files (SECURITY.md), so nothing here may promise otherwise. */
+const museTrustNotice = "Penguin omits --trust-workspace, but Muse Code still honors folders trusted in ~/.config/muse/trust.json.";
+
+/** What the folder's trust means, including the limits of vendor controls (SECURITY.md). */
 export function trustDescription(trust?: ProjectTrustState | null): string {
   if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled. " +
     "Claude Code also skips the project’s CLAUDE.md, Codex and OpenCode its AGENTS.md. " +
-    "Antigravity is the exception: its CLI decides itself what it loads from the project.";
+    "Antigravity decides for itself what it loads from the project. " + museTrustNotice;
   if (trust.review) return "This project’s hooks, tools or permission settings changed since you trusted it. No agent starts here until you review them.";
   const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
     : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
@@ -67,6 +69,7 @@ export function trustBannerText(trust: ProjectTrustState | null | undefined, run
   if (!trust) return "";
   if (trust.review) return "Project settings changed · Agents wait for your review.";
   if (trust.trusted) return "";
+  if (runtime === "muse") return "Untrusted workspace · " + museTrustNotice;
   return "Untrusted workspace · " + (runtime === "antigravity"
     ? "Antigravity can still load this project’s hooks, tools and settings. Code Penguin cannot prevent that."
     : "Project settings are restricted.");
@@ -216,6 +219,7 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
       switch (runtime) {
         case "codex": return "Codex runs without a sandbox (danger-full-access) and approves tool requests automatically.";
         case "opencode": return "OpenCode keeps its own rules and Penguin allows ACP permission requests automatically. No OS sandbox.";
+        case "muse": return "Muse Code runs without a sandbox (--disable-sandbox, allowAll) and allows ACP tool permissions automatically.";
         case "antigravity": return "Antigravity runs without a sandbox (--dangerously-skip-permissions) and allows ACP tool permissions automatically.";
         case "claude": return "Claude Code bypasses permissions (bypassPermissions). No OS sandbox.";
         default: return "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.";
@@ -226,13 +230,20 @@ export function mountPermissionsTrust(deps: PermissionsTrustDeps) {
       return permissionShell(preset) === "read-only" ? "Codex sandbox: read-only. Commands see only the project."
         : "Codex sandbox: workspace-write. Commands see and change only the project.";
     }
-    if (preset === "custom" && (runtime === "claude" || runtime === "opencode")) {
+    if (preset === "custom" && (runtime === "claude" || runtime === "opencode" || runtime === "muse")) {
       return permissionNote(permissionShell(preset));
     }
-    // Shell commands of Claude Code, OpenCode and Antigravity run in Penguin's sandbox (PENGUIN_SHELL_RUNTIMES) when it is available.
+    // Eligible runtimes use Penguin's shell when its sandbox is available.
     const sandboxedShell = preset === "read-only"
       ? "Shell commands run in Penguin’s read-only sandbox without approval. "
       : "Shell commands run in Penguin’s sandbox, limited to the project, without approval. ";
+    if (runtime === "muse") {
+      return preset === "read-only"
+        ? "Muse Code disables writes and its own shell (--disable-write --disable-shell) and asks Penguin before unmatched tools. " +
+          sandboxedShell + "Read-only tools inside the workspace run directly. Fetches need approval."
+        : "Muse Code asks Penguin before unmatched tools. " + sandboxedShell +
+          "Workspace reads and edits run directly. Fetches and other tools need approval.";
+    }
     if (runtime === "opencode") {
       const gate = "OpenCode asks Penguin before each tool. " + sandboxedShell;
       return gate + (preset === "read-only" ? "Plan mode limits files to workspace reads. Fetches need approval."

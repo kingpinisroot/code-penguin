@@ -145,19 +145,16 @@ type RunMcp = ReturnType<typeof createRunMcp>;
 
 // ---- Shell ----------------------------------------------------------------------
 
-/**
- * Claude Code and OpenCode have no working OS sandbox of their own here, and Antigravity asks for
- * every command: in a chat and in its delegates their shell is replaced by Penguin's, which runs
- * in the same sandbox as a Penguin run. Without a fully enforced sandbox they keep their own
- * shell, which asks for every command.
- */
+/** Chats and delegates can replace the vendor shell only with a fully enforced Penguin sandbox. */
 function createRunShell({ ctx, plan }: ActiveRun, chatSecrets: ChatSecrets | undefined) {
   const { penguinHome } = ctx;
   const { runWorkspace, config } = plan;
   const { policy, permissionPreset, approval } = plan.turn;
   return {
-    async penguinShellFor(runtimeId: string, approveShell: ExternalShell["approve"]): Promise<ExternalShell | undefined> {
+    async penguinShellFor(runtimeId: string, approveShell: ExternalShell["approve"], trusted?: boolean): Promise<ExternalShell | undefined> {
       if (!PENGUIN_SHELL_RUNTIMES.has(runtimeId) || policy === "full-access") return undefined;
+      // Muse skips ACP-supplied MCP servers in folders it doesn't trust.
+      if (runtimeId === "muse" && trusted !== true) return undefined;
       const shellSandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, policy === "read-only", "workspace-write");
       // A workspace a Penguin run could not use (such as the home folder) keeps the runtime's own shell too.
       if (shellSandbox.enforcement().status !== "full" ||
@@ -218,8 +215,8 @@ function createDelegation(run: ActiveRun, { nativeSecurity, proxyStdioMcp }: Run
         cleanup: proxied.cleanup };
     },
     // A delegate's shell is served on its own token, without delegation (OrchestratorEndpoint).
-    penguinShell: async (item, signal, approveDelegate) => {
-      const shell = await penguinShellFor(item.id, approveDelegate);
+    penguinShell: async (item, signal, approveDelegate, trusted) => {
+      const shell = await penguinShellFor(item.id, approveDelegate, trusted);
       if (!shell) return undefined;
       const registration = orchestrators.register({ tools: externalShellTools(shell, shellPermissions(), signal),
         addSecrets: (secrets) => run.orchestrator?.addSecrets(secrets), scrub: (value) => run.orchestrator?.scrub(value) ?? value }, signal);
@@ -290,13 +287,14 @@ export function createRunTools(run: ActiveRun) {
       const hostTools = isChatRun && runtime.id === defaultRuntime.id
         ? desktopTools({ ...toolBinding, orchestrator, ask: createAskUser(approvals), ...(git ? { git } : {}) }) : undefined;
       if (orchestrator && runtime.id !== defaultRuntime.id) {
+        const trusted = runtime.id === "muse" && await ctx.assertReviewed(plan.runWorkspace);
         orchestrator.attachTools?.(externalDesktopTools(toolBinding, shell.shellPermissions(), run.signal,
-          await shell.penguinShellFor(runtime.id, approvals.approve)));
+          await shell.penguinShellFor(runtime.id, approvals.approve, trusted)));
       }
       // Vendor runtimes that reach tools over MCP get a loopback server with a
       // bearer token for this run only; Codex receives dynamic tools instead.
       let orchestratorMcp: RuntimeOrchestratorMcp | undefined;
-      if (orchestrator && (runtime.id === "antigravity" || runtime.id === "opencode" || runtime.id === "claude")) {
+      if (orchestrator && (runtime.mcp === "shared-https" || runtime.id === "claude")) {
         const registration = orchestrators.register(orchestrator, run.signal);
         revokeOrchestrator = registration.revoke;
         run.knownSecrets.push(registration.token, `Bearer ${registration.token}`);

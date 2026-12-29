@@ -55,7 +55,7 @@ function durationLabel(minutes: unknown) {
   return minutes % 60 === 0 ? `${minutes / 60}-hour limit` : `${minutes}-minute limit`;
 }
 
-const signIn = (id: "codex" | "claude" | "antigravity" | "opencode") =>
+const signIn = (id: "codex" | "claude" | "antigravity" | "opencode" | "muse") =>
   new Unavailable(`Not signed in. Run ${runtimes[id].loginCommand}.`);
 
 /** Codex app-server: `account/rateLimits/read`. */
@@ -117,7 +117,7 @@ function jsonCommand(command: string, args: string[], environment: RuntimeEnviro
   return new Promise((resolve, reject) => {
     const child = execFile(command, args, { cwd: os.homedir(), env: runtimeEnvironment(environment, env), signal,
       maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
-      if (error && /sign in|log ?in|not authenticated/i.test(stderr)) return resolve({ data: {}, signedOut: true });
+      if (error && /sign in|log ?in|logged in|not authenticated/i.test(stderr)) return resolve({ data: {}, signedOut: true });
       if (error) return reject(error);
       try { resolve({ data: object(JSON.parse(stdout)), signedOut: false }); } catch (invalid) { reject(invalid); }
     });
@@ -160,7 +160,22 @@ async function opencodeLimits(command: string, signal: AbortSignal) {
   });
 }
 
-const PROBES = { codex: codexLimits, claude: claudeLimits, antigravity: antigravityLimits, opencode: opencodeLimits } satisfies Record<string, Probe>;
+async function museLimits(command: string, signal: AbortSignal) {
+  const { data, signedOut } = await jsonCommand(command, ["usage", "--json"], "muse", signal,
+    { MUSE_NO_AUTO_UPDATE: "1", MUSE_LOGIN: "0" });
+  if (signedOut) throw signIn("muse");
+  if (!data.allowance) throw new Unavailable("Muse Code reports no plan limits for this sign-in.");
+  const allowance = object(data.allowance);
+  const window = object(allowance.window);
+  const weekly = object(allowance.weekly);
+  return [
+    ...limitWindow("Rolling limit", window.usedPercent, window.resetsAtMs),
+    ...limitWindow("Weekly limit", weekly.usedPercent, weekly.resetsAtMs),
+  ];
+}
+
+const PROBES = { codex: codexLimits, claude: claudeLimits, antigravity: antigravityLimits, opencode: opencodeLimits,
+  muse: museLimits } satisfies Record<string, Probe>;
 
 async function readProvider(id: keyof typeof PROBES): Promise<SubscriptionProvider> {
   const { label: name, command, searchDirectories } = runtimes[id];

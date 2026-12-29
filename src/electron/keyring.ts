@@ -512,20 +512,23 @@ export async function createPreferencesStore({
             serverConfig.timeoutMs = update.timeoutMs;
           }
           // Shared ACP runtimes: an explicit `shareWithRuntimes` list wins; otherwise the
-          // per-runtime checkboxes, keeping an earlier OpenCode choice the form did not show.
-          const shareable = ["antigravity", "opencode"];
+          // per-runtime checkboxes, keeping earlier choices the legacy form did not show.
+          const shareable = ["antigravity", "opencode", "muse"];
           const sharedBefore = servers[name]?.shareWithRuntimes;
+          const sameEndpoint = transport === "stdio"
+            ? servers[name]?.transport === "stdio" && servers[name]?.command === command
+            : servers[name]?.url === url;
+          const keepShare = (id: string) => sameEndpoint && (Array.isArray(sharedBefore)
+            ? sharedBefore.includes(id) : typeof sharedBefore === "string" && sharedBefore.split(",").some((item) => item.trim() === id));
           const requested = update.shareWithRuntimes !== undefined
             ? (Array.isArray(update.shareWithRuntimes) ? update.shareWithRuntimes : String(update.shareWithRuntimes).split(","))
               .map((item) => String(item).trim()).filter(Boolean)
             : [
               ...(update.shareWithAntigravity === "on" ? ["antigravity"] : []),
-              ...(update.shareWithOpenCode === "on" || (update.shareWithOpenCode === undefined &&
-                (Array.isArray(sharedBefore) || typeof sharedBefore === "string") && sharedBefore.includes("opencode") && (transport === "stdio"
-                  ? servers[name]?.transport === "stdio" && servers[name]?.command === command
-                  : servers[name]?.url === url)) ? ["opencode"] : []),
+              ...(update.shareWithOpenCode === "on" || (update.shareWithOpenCode === undefined && keepShare("opencode")) ? ["opencode"] : []),
+              ...(keepShare("muse") ? ["muse"] : []),
             ];
-          if (requested.some((item) => !shareable.includes(item))) throw bad("Choose Antigravity or OpenCode to share this server with.");
+          if (requested.some((item) => !shareable.includes(item))) throw bad("Choose Antigravity, OpenCode or Muse Code to share this server with.");
           const shareWith = shareable.filter((item) => requested.includes(item));
           if (shareWith.length) {
             if (isReservedOrchestratorName(name)) {

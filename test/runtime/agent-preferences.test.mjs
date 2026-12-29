@@ -56,7 +56,7 @@ async function desktop(t) {
 }
 
 for (const [runtime, command, script] of [["codex", "codex", "./peer.mjs"], ["antigravity", "agy", "./peer.mjs"],
-  ["opencode", "opencode", "./peer.mjs"], ["claude", "claude", "./claude-peer.mjs"]]) {
+  ["opencode", "opencode", "./peer.mjs"], ["claude", "claude", "./claude-peer.mjs"], ["muse", "muse", "./peer.mjs"]]) {
   test(`saved autonomy reaches ${runtime} on new and resumed turns without custom text`, async (t) => {
     const { root, bin, send, settings } = await desktop(t);
     const log = join(root, "stdin.log");

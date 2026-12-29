@@ -128,7 +128,7 @@ test("desktop resolves persisted choices per runtime and workspace without retur
 
 test("HTTPS and local MCP sharing is per runtime; the legacy Antigravity flag keeps its meaning", async () => {
   const { mcpShareRuntimes, sharedMcpRuntimes, sharedMcpNames } = await import("../../src/desktop/runtime-mcp.ts");
-  const { opencodeCapabilities, claudeCapabilities, acpCapabilitiesFor } = await import("../../src/runtime/capabilities.ts");
+  const { opencodeCapabilities, claudeCapabilities, museCapabilities, acpCapabilitiesFor } = await import("../../src/runtime/capabilities.ts");
   const { MCP_GRANT_RUNTIMES } = await import("../../src/desktop/mcp-preferences.ts");
   const { runtimeFor, runtimeDescriptors } = await import("../../src/runtime/registry.ts");
   const servers = {
@@ -137,13 +137,13 @@ test("HTTPS and local MCP sharing is per runtime; the legacy Antigravity flag ke
     opencode: { transport: "http", url: "https://opencode.test", shareWithRuntimes: ["opencode"], authType: "bearer" },
     insecure: { transport: "http", url: "http://insecure.test", shareWithRuntimes: ["opencode"] },
     credentials: { transport: "http", url: "https://user:pass@creds.test", shareWithRuntimes: ["opencode"] },
-    local: { transport: "stdio", command: "x", shareWithRuntimes: ["opencode"] },
+    local: { transport: "stdio", command: "x", shareWithRuntimes: ["opencode", "muse"] },
     blank: { transport: "stdio", command: "  ", shareWithRuntimes: ["opencode"] },
   };
   assert.deepEqual(mcpShareRuntimes(servers.legacy), ["antigravity"]);
   assert.deepEqual(mcpShareRuntimes(servers.both), ["antigravity", "opencode"], "only ACP runtimes can be listed");
   assert.deepEqual([...sharedMcpRuntimes(servers)], [["legacy", ["antigravity"]], ["both", ["antigravity", "opencode"]],
-    ["opencode", ["opencode"]], ["local", ["opencode"]]], "local servers with a command are shared through the loopback proxy");
+    ["opencode", ["opencode"]], ["local", ["opencode", "muse"]]], "local servers with a command are shared through the loopback proxy");
   assert.deepEqual([...sharedMcpNames(servers)], ["legacy", "both", "opencode", "local"]);
   const entries = capabilityInventory({ mcpServers: servers, skills: [skill] }, [], [], sharedMcpRuntimes(servers));
   const states = (adapter) => Object.fromEntries(resolveCapabilities(entries, adapter, { "skill:guide": entries[0].revision })
@@ -155,6 +155,9 @@ test("HTTPS and local MCP sharing is per runtime; the legacy Antigravity flag ke
     "mcp:opencode": "active", "mcp:insecure": "unsupported", "mcp:credentials": "unsupported", "mcp:local": "active",
     "mcp:blank": "unsupported" });
   assert.equal(resolveCapabilities(entries, opencodeCapabilities)[0].reason, "opt-in");
+  assert.equal(resolveCapabilities(entries, museCapabilities)[0].reason, "opt-in");
+  assert.equal(states(museCapabilities)["mcp:local"], "active");
+  assert.equal(states(museCapabilities)["mcp:legacy"], "unsupported");
   assert.deepEqual(new Set(Object.values(states(claudeCapabilities))), new Set(["active", "vendor-managed"]));
   const opencode = await prepareRuntimeMcp(runtimes.opencode, new Set(["mcp:legacy", "mcp:both", "mcp:opencode", "mcp:insecure"]), servers,
     { oauth: async () => undefined, token: async (name) => name === "opencode" ? "fixture-token" : undefined });
@@ -175,11 +178,12 @@ test("HTTPS and local MCP sharing is per runtime; the legacy Antigravity flag ke
     "the delegation server name is reserved regardless of case or punctuation normalization");
   assert.equal(sharedMcpRuntimes({ ...servers, penguin_orchestrator: { ...servers.both },
     "penguin-orchestrator": { ...servers.both }, "Penguin.Orchestrator": { ...servers.both } }).size, 4);
-  assert.deepEqual([...MCP_GRANT_RUNTIMES], ["penguin", "antigravity", "opencode"]);
+  assert.deepEqual([...MCP_GRANT_RUNTIMES], ["penguin", "antigravity", "opencode", "muse"]);
+  assert.equal(runtimeFor("muse"), runtimes.muse);
   assert.equal(runtimeFor("opencode"), runtimes.opencode);
   assert.equal(runtimeFor("claude"), runtimes.claude);
   const descriptors = await runtimeDescriptors();
-  assert.deepEqual(descriptors.map(({ id }) => id), ["penguin", "codex", "antigravity", "opencode", "claude"]);
+  assert.deepEqual(descriptors.map(({ id }) => id), ["penguin", "codex", "antigravity", "opencode", "claude", "muse"]);
   assert.ok(descriptors.every((descriptor) => !("searchDirectories" in descriptor) && !("command" in descriptor)));
 });
 

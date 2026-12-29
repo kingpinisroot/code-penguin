@@ -93,7 +93,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.deepEqual(await pending(), []);
     assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`),
       ["runtime", "codex-model", "codex-effort", "antigravity-model", "antigravity-effort",
-        "opencode-model", "opencode-effort", "claude-model", "claude-effort", "provider", "model", "reasoning-mode"]);
+        "opencode-model", "opencode-effort", "claude-model", "claude-effort", "muse-model", "muse-effort", "provider", "model", "reasoning-mode"]);
     // No configured profile means no pseudo-provider entry (the old DeepSeek leak).
     assert.deepEqual(await evaluate(`[...${get("#provider")}.options].map(({ textContent, disabled }) => [textContent, disabled])`),
       [["No provider configured", true]]);
@@ -107,7 +107,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#runtime")}.disabled`), false);
     await click("#model-picker summary");
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("#runtime-tabs [data-runtime]")].map((item) => item.dataset.runtime)`),
-      ["penguin", "codex", "antigravity", "opencode", "claude"]);
+      ["penguin", "codex", "antigravity", "opencode", "claude", "muse"]);
     await click("#model-picker summary");
     const mention = async (value, label) => {
       await evaluate(`(() => {

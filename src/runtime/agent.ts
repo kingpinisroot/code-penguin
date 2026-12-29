@@ -7,7 +7,7 @@ import type { SourceReference } from "../sources.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
 import type { ToolSpec } from "../tools/types.js";
 
-export type RuntimeId = "penguin" | "codex" | "antigravity" | "opencode" | "claude";
+export type RuntimeId = "penguin" | "codex" | "antigravity" | "opencode" | "claude" | "muse";
 export type ExternalRuntimeId = Exclude<RuntimeId, "penguin">;
 /**
  * Permission scope handed to an external runtime. `full-access` removes the
@@ -278,7 +278,7 @@ export function defineRuntime(adapter: RuntimeDescriptor & {
   };
 }
 
-export const EXTERNAL_RUNTIME_IDS: readonly ExternalRuntimeId[] = Object.freeze(["codex", "antigravity", "opencode", "claude"]);
+export const EXTERNAL_RUNTIME_IDS: readonly ExternalRuntimeId[] = Object.freeze(["codex", "antigravity", "opencode", "claude", "muse"]);
 
 export function isExternalRuntime(value: unknown): value is ExternalRuntimeId {
   return typeof value === "string" && (EXTERNAL_RUNTIME_IDS as readonly string[]).includes(value);

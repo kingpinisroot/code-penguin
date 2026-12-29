@@ -255,11 +255,12 @@ test("runtime descriptors drive the picker, capability switches and interactive 
             { id: "second", name: "Second model", efforts: [] },
           ] });
         }
-        if (path.startsWith("/api/runtimes/opencode/models?") || path.startsWith("/api/runtimes/claude/models?")) {
+        if (["opencode", "claude", "muse"].some(id => path.startsWith("/api/runtimes/" + id + "/models?"))) {
           if (window.signedOut) return Response.json({ error: "Authentication required" }, { status: 401 });
           return Response.json({ models: [
             { id: "default", name: "Default", defaultModel: true, efforts: [] },
-            { id: path.includes("opencode") ? "opencode/deepseek-v3" : "sonnet", name: "Second", efforts: ["low", "high"] },
+            { id: path.includes("opencode") ? "opencode/deepseek-v3" : path.includes("muse") ? "muse-wonder-1.0" : "sonnet",
+              name: "Second", efforts: ["low", "high"] },
           ] });
         }
         if (path.startsWith("/api/runtimes/codex/models?")) {
@@ -309,10 +310,11 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await click("#back-to-chat");
     await click("#model-picker > summary");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#runtime-tabs use"), n => n.getAttribute("href"))`),
-      ["#i-penguin", "#i-codex", "#i-antigravity", "#i-opencode", "#i-claude"]);
+      ["#i-penguin", "#i-codex", "#i-antigravity", "#i-opencode", "#i-claude", "#i-muse"]);
     for (const [runtime, model, logo, gate] of [
       ["opencode", "opencode/deepseek-v3", "#i-brand-deepseek", /OpenCode asks Penguin before each tool/],
       ["claude", "sonnet", "#i-claude", /can_use_tool/],
+      ["muse", "muse-wonder-1.0", "#i-brand-meta", /Muse Code .*asks Penguin before unmatched tools/],
     ]) {
       await click(`#runtime-tabs [data-runtime=${runtime}]`);
       const row = `#model-choices [data-model="${model}"]`;
@@ -339,9 +341,10 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await click("#runtime-tabs [data-runtime=penguin]");
     await click("#runtime-tabs [data-runtime=antigravity]");
     await waitFor(() => evaluate('document.querySelector("#model-choices").innerText.includes("agy acp --login")'), "login guidance");
-    for (const runtime of ["opencode", "claude"]) {
+    for (const runtime of ["opencode", "claude", "muse"]) {
       await click(`#runtime-tabs [data-runtime=${runtime}]`);
-      await waitFor(() => evaluate(`${get("#model-choices")}.innerText.includes("${runtime} auth login")`), runtime + " login");
+      const login = runtime === "muse" ? "muse login" : `${runtime} auth login`;
+      await waitFor(() => evaluate(`${get("#model-choices")}.innerText.includes("${login}")`), runtime + " login");
     }
     await click("#runtime-tabs [data-runtime=codex]");
     await waitFor(() => evaluate('document.querySelector("#model-label").textContent === "Fixture model"'), "vendor model");

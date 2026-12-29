@@ -18,7 +18,7 @@ const [name, ...args] = process.argv.slice(2);
 const spec = JSON.parse(readFileSync(new URL("./" + name + ".json", import.meta.url), "utf8"));
 const record = (entry) => appendFileSync(new URL("./log.jsonl", import.meta.url), JSON.stringify({ name, ...entry }) + "\\n");
 if (spec.hang) process.on("SIGTERM", () => {});
-record({ args, pid: process.pid });
+record({ args, pid: process.pid, update: process.env.MUSE_NO_AUTO_UPDATE, login: process.env.MUSE_LOGIN });
 if (spec.hang) { setInterval(() => {}, 1000); }
 else if (!spec.replies) {
   if (spec.stderr) process.stderr.write(spec.stderr);
@@ -64,7 +64,7 @@ async function setup(t, clis) {
     log: async () => (await readFile(join(root, "log.jsonl"), "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)),
     async read() {
       const result = await subscriptionLimits();
-      assert.deepEqual(result.providers.map(({ id }) => id), ["codex", "claude", "antigravity", "opencode"]);
+      assert.deepEqual(result.providers.map(({ id }) => id), ["codex", "claude", "antigravity", "opencode", "muse"]);
       assert.equal(JSON.stringify(result).includes(SECRET), false, "CLI output must not leak");
       for (const { windows, unavailable } of result.providers) assert.equal(Boolean(unavailable), windows.length === 0);
       return Object.fromEntries(result.providers.map((provider) => [provider.id, provider]));
@@ -98,6 +98,8 @@ test("limits of every CLI are mapped without sending a prompt", async (t) => {
     opencode: opencode({ workspace: { id: "w", name: SECRET }, budgets: [], go: {
       rolling: { percent: 12, limited: false, resetsAt: 1797800985000 }, weekly: { percent: 0, limited: false, resetsAt: 1797800985000 },
       monthly: { percent: 100, limited: true, resetsAt: 1797800985000 } } }),
+    muse: { stdout: JSON.stringify({ allowance: { tier: SECRET, window: { usedPercent: 0, resetsAtMs: 1797800985000 },
+      weekly: { usedPercent: 16, resetsAtMs: 1797800985000 } } }) },
   });
   const result = await read();
   const resetAt = "2026-12-20T21:09:45.000Z";
@@ -113,6 +115,8 @@ test("limits of every CLI are mapped without sending a prompt", async (t) => {
   assert.deepEqual(result.opencode, { id: "opencode", name: "OpenCode", windows: [
     { label: "Rolling limit", usedPercent: 12, resetAt }, { label: "Weekly limit", usedPercent: 0, resetAt },
     { label: "Monthly limit", usedPercent: 100, resetAt }] });
+  assert.deepEqual(result.muse, { id: "muse", name: "Muse Code", windows: [
+    { label: "Rolling limit", usedPercent: 0, resetAt }, { label: "Weekly limit", usedPercent: 16, resetAt }] });
 
   // Only these read-only calls reach the CLIs: no thread, turn, session or user message.
   const entries = await log();
@@ -124,6 +128,9 @@ test("limits of every CLI are mapped without sending a prompt", async (t) => {
   assert.ok(launches("claude")[0].includes("--no-session-persistence"));
   assert.deepEqual(launches("agy"), [["usage", "--json"]]);
   assert.deepEqual(launches("opencode"), [["api", "--standalone", "experimental.usage.limits"]]);
+  assert.deepEqual(launches("muse"), [["usage", "--json"]]);
+  const { update, login } = entries.find(({ name }) => name === "muse");
+  assert.deepEqual([update, login], ["1", "0"]);
 });
 
 test("missing CLIs and signed-out accounts say why there are no limits", async (t) => {
@@ -135,21 +142,25 @@ test("missing CLIs and signed-out accounts say why there are no limits", async (
   await install("claude", claude({ rate_limits_available: false, rate_limits: null }, { tokenSource: "none" }));
   await install("agy", { code: 1, stderr: `Error: Please sign in to view account usage. ${SECRET}` });
   await install("opencode", opencode(null));
+  await install("muse", { code: 1, stderr: `muse usage: not logged in ${SECRET}` });
   resetSubscriptionLimitsCache();
   result = await read();
   assert.equal(result.codex.unavailable, "Not signed in. Run codex login.");
   assert.equal(result.claude.unavailable, "Not signed in. Run claude auth login.");
   assert.match(result.antigravity.unavailable, /^Not signed in\. Run agy /);
   assert.match(result.opencode.unavailable, /^Not signed in to OpenCode Console\./);
+  assert.equal(result.muse.unavailable, "Not signed in. Run muse login.");
 
   await install("codex", codex(undefined, { type: "apiKey" }));
   await install("claude", claude({ rate_limits_available: false, rate_limits: null }));
   await install("opencode", opencode({ workspace: { id: "w" }, budgets: [] }));
+  await install("muse", { stdout: JSON.stringify({ allowance: null, reason: SECRET, hint: SECRET }) });
   resetSubscriptionLimitsCache();
   result = await read();
   assert.match(result.codex.unavailable, /no subscription limits/);
   assert.match(result.claude.unavailable, /no plan limits/);
   assert.match(result.opencode.unavailable, /no OpenCode Go plan/);
+  assert.equal(result.muse.unavailable, "Muse Code reports no plan limits for this sign-in.");
 });
 
 test("vendor errors, invalid output and empty answers never become limits or leak", async (t) => {
@@ -158,23 +169,26 @@ test("vendor errors, invalid output and empty answers never become limits or lea
     claude: claude(undefined),
     agy: { stdout: `not json ${SECRET}` },
     opencode: { code: 1, stderr: `Operation not found ${SECRET}` },
+    muse: { code: 1, stderr: SECRET },
   });
   for (const { name, unavailable } of Object.values(await read())) {
     assert.equal(unavailable, `${name} could not report its limits. Update its CLI if this continues.`);
   }
   const empty = await setup(t, { codex: codex({ rateLimits: { primary: null, secondary: null } }),
-    claude: claude({ rate_limits_available: true, rate_limits: null }), agy: agy([]), opencode: opencode({}) });
+    claude: claude({ rate_limits_available: true, rate_limits: null }), agy: agy([]), opencode: opencode({}),
+    muse: { stdout: '{"allowance":{}}' } });
   for (const { name, unavailable } of Object.values(await empty.read())) assert.equal(unavailable, `${name} reported no limits.`);
 });
 
 test("a CLI that hangs and ignores SIGTERM times out and is killed", async (t) => {
-  const { read, log } = await setup(t, { codex: { hang: true }, claude: { hang: true }, agy: { hang: true }, opencode: { hang: true } });
+  const { read, log } = await setup(t, { codex: { hang: true }, claude: { hang: true }, agy: { hang: true }, opencode: { hang: true },
+    muse: { hang: true } });
   SUBSCRIPTION_PROBE.timeoutMs = 1500;
   const started = Date.now();
   for (const { name, unavailable } of Object.values(await read())) assert.equal(unavailable, `${name} did not answer in time.`);
   assert.ok(Date.now() - started < 4000);
   const pids = (await log()).map(({ pid }) => pid);
-  assert.equal(pids.length, 4);
+  assert.equal(pids.length, 5);
   const running = () => pids.filter((pid) => { try { return process.kill(pid, 0); } catch { return false; } });
   for (const end = Date.now() + 5000; running().length && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual(running(), []);

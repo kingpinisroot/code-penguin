@@ -394,7 +394,7 @@ test("MCP sharing saves local proxy choices and disables them for cleartext HTTP
     window.shares = () => [...document.querySelectorAll("#dialog [name=shareWithRuntimes]")];
     setField("name", "local-tool"); setField("command", "   ")`);
   assert.deepEqual(await evaluate('shares().map(input => [input.parentElement.innerText, input.disabled])'),
-    [["Share with Antigravity (local proxy)", true], ["Share with OpenCode (local proxy)", true]]);
+    [["Share with Antigravity (local proxy)", true], ["Share with OpenCode (local proxy)", true], ["Share with Muse Code (local proxy)", true]]);
   await evaluate('setField("command", "local-tool")');
   assert.ok(await evaluate('shares().every(input => input.checkVisibility() && !input.disabled)'));
   await evaluate('shares().forEach(input => input.click())');
@@ -402,13 +402,13 @@ test("MCP sharing saves local proxy choices and disables them for cleartext HTTP
   await submit("Add MCP server");
   assert.equal(updates.at(-1).transport, "stdio");
   assert.equal(updates.at(-1).timeoutMs, 90_000);
-  assert.deepEqual(updates.at(-1).shareWithRuntimes, ["antigravity", "opencode"]);
-  await until('q("#servers").textContent.includes("Shared with Antigravity, OpenCode")');
+  assert.deepEqual(updates.at(-1).shareWithRuntimes, ["antigravity", "opencode", "muse"]);
+  await until('q("#servers").textContent.includes("Shared with Antigravity, OpenCode, Muse Code")');
   await evaluate(`[...q("#servers").querySelectorAll("button")].find(b => b.textContent === "Edit").click()`);
-  assert.ok(await evaluate('shares().length === 2 && shares().every(input => input.checked && !input.disabled)'));
+  assert.ok(await evaluate('shares().length === 3 && shares().every(input => input.checked && !input.disabled)'));
   await evaluate('setField("transport", "http"); setField("url", "https://example.test/mcp")');
   assert.deepEqual(await evaluate('shares().map(input => [input.parentElement.innerText, input.disabled])'),
-    [["Share with Antigravity (HTTPS only)", false], ["Share with OpenCode (HTTPS only)", false]]);
+    [["Share with Antigravity (HTTPS only)", false], ["Share with OpenCode (HTTPS only)", false], ["Share with Muse Code (HTTPS only)", false]]);
   await evaluate('setField("url", "http://127.0.0.1/mcp")');
   assert.ok(await evaluate('shares().every(input => input.checkVisibility() && input.disabled)'));
   assert.equal(await evaluate('const limit = q("#dialog [name=callLimit]"); const shown = limit.value; limit.value = ""; shown'), "90");
@@ -443,7 +443,7 @@ test("global MCP access is project-specific and automatic continuations are save
   })`);
   assert.ok(configured.height > 0 && configured.height <= 22 && configured.width > configured.height);
   assert.deepEqual(configured, access);
-  for (const runtime of ["antigravity", "opencode", "claude"]) {
+  for (const runtime of ["antigravity", "opencode", "claude", "muse"]) {
     assert.ok(await evaluate(`(() => {
       const tab = q("#mcp .capability-tabs [data-runtime=${runtime}]");
       const dot = tab.querySelector(".runtime-dot");
@@ -452,7 +452,7 @@ test("global MCP access is project-specific and automatic continuations are save
     })()`), runtime);
   }
   let previous = ["antigravity"];
-  for (const next of [["antigravity", "opencode"], ["opencode"], [], ["antigravity"]]) {
+  for (const next of [["antigravity", "opencode", "muse"], ["opencode"], [], ["antigravity"]]) {
     await evaluate(`[...q("#servers [data-scope=global]").querySelectorAll("button")].find(b => b.textContent === "Edit").click()`);
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#dialog [name=shareWithRuntimes]:checked"), n => n.value)'), previous);
     await evaluate(`for (const input of document.querySelectorAll("#dialog [name=shareWithRuntimes]")) {

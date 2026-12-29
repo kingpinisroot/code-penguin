@@ -126,7 +126,7 @@ export const SETTINGS_CATALOG: readonly SettingsEntry[] = Object.freeze([
   { section: "models", label: "Fallback order", anchor: "fallbacks", keywords: "provider fallback" },
   { section: "models", label: "Model turn limit", anchor: "max-turns", keywords: "max turns" },
   { section: "models", label: "Automatic continuations", anchor: "auto-continue", keywords: "continue" },
-  { section: "models", label: "Runtimes", anchor: "runtimes", keywords: "codex claude opencode antigravity" },
+  { section: "models", label: "Runtimes", anchor: "runtimes", keywords: "codex claude opencode antigravity muse" },
   { section: "integrations", label: "Integrations", keywords: "mcp skills hooks plugins" },
   { section: "workspace", label: "Workspace", keywords: "project" },
   { section: "workspace", label: "Project instructions", anchor: "project-instructions", keywords: "project-specific behavior" },

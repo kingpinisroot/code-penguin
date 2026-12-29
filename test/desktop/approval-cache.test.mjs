@@ -91,7 +91,7 @@ test("other tools scope lazy MCP and fetch origins safely; multi-scope grants an
     assert.equal(approvalCacheKey({ ...bash("ls"), kind }), undefined, kind);
   }
   for (const tool of ["Codex permissions", "Codex file changes", "Repeat interrupted request",
-    "Antigravity tool", "OpenCode tool", "Claude Code tool", "Codex tool",
+    "Antigravity tool", "OpenCode tool", "Claude Code tool", "Codex tool", "Muse Code tool",
     "Helper (delegate): Codex permissions", "Helper (delegate): Antigravity tool"]) {
     assert.equal(approvalCacheKey({ tool, args: { kind: "other" }, reason: "", turn: 1 }), undefined, tool);
   }

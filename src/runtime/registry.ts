@@ -1,6 +1,7 @@
 import { antigravityRuntime } from "./antigravity.js";
 import { claudeRuntime } from "./claude.js";
 import { codexRuntime } from "./codex.js";
+import { museRuntime } from "./muse.js";
 import { opencodeRuntime } from "./opencode.js";
 import { penguinRuntime } from "./penguin.js";
 import type { AgentRuntime, RuntimeId } from "./agent.js";
@@ -9,6 +10,7 @@ import { runtimeExecutable } from "./rpc.js";
 export const defaultRuntime = penguinRuntime;
 export const runtimes: Record<RuntimeId, AgentRuntime> = {
   penguin: penguinRuntime, codex: codexRuntime, antigravity: antigravityRuntime, opencode: opencodeRuntime, claude: claudeRuntime,
+  muse: museRuntime,
 };
 
 export function runtimeFor(value: unknown) {

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { VERSION } from "../version.js";
-import type { RuntimeConfiguration, RuntimeModel, RuntimePolicy, RuntimeTurn } from "./agent.js";
+import type { RuntimeConfiguration, RuntimeModel, RuntimePolicy, RuntimeSelection, RuntimeTurn } from "./agent.js";
 import { ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
 import { array, object, runtimeExecutable, runtimeRpc, string, type RuntimeEnvironment } from "./rpc.js";
 import { isInside } from "../util/pathContainment.js";
@@ -62,7 +62,7 @@ export const ACP_READ_KINDS: ReadonlySet<string> = new Set(["read", "search", "t
 export const LOCATED_KINDS = new Set(["edit", "delete", "move"]);
 
 export interface AcpProfile {
-  id: "antigravity" | "opencode";
+  id: "antigravity" | "opencode" | "muse";
   label: string;
   command: string;
   /** Install directories searched after PATH and ~/.local/bin. */
@@ -72,7 +72,9 @@ export interface AcpProfile {
   missing: string;
   /** Shown when the runtime reports missing authentication. */
   signIn: string;
-  args(policy: RuntimePolicy): string[];
+  args(policy: RuntimePolicy, options?: { penguinShell?: boolean; trusted?: boolean; selection?: RuntimeSelection }): string[];
+  /** Startup arguments select effort when the session has no thought_level option. */
+  effortViaArgs?: boolean;
   probeArgs: string[];
   /**
    * Explicit variables for the spawned process (undefined removes an inherited key).

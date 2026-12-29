@@ -1,4 +1,4 @@
-// What the window says about an untrusted project: Antigravity's CLI is the exception to every promise (SECURITY.md).
+// What the window says about vendor trust in an untrusted project (SECURITY.md).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -14,14 +14,17 @@ test("the banner of an untrusted project warns that Antigravity can load its fil
 });
 
 test("the banner stays the same for every runtime once the project is trusted", () => {
-  for (const runtime of ["antigravity", ...others]) {
+  for (const runtime of ["antigravity", "muse", ...others]) {
     assert.equal(trustBannerText(undefined, runtime), "");
     assert.equal(trustBannerText({ trusted: true }, runtime), "");
     assert.match(trustBannerText({ trusted: true, review: true }, runtime), /^Project settings changed/);
   }
 });
 
-test("the description of an untrusted project names the Antigravity exception", () => {
-  assert.match(trustDescription(untrusted), /^Untrusted workspace\. Project hooks[\s\S]*Antigravity is the exception: its CLI decides itself/);
-  assert.doesNotMatch(trustDescription({ trusted: true }), /Antigravity/);
+test("the untrusted description and Muse banner explain the limits of vendor trust controls", () => {
+  assert.match(trustDescription(untrusted), /^Untrusted workspace\. Project hooks[\s\S]*Antigravity decides for itself/);
+  for (const text of [trustDescription(untrusted), trustBannerText(untrusted, "muse")]) {
+    assert.match(text, /omits --trust-workspace.*Muse Code still honors folders trusted in ~\/\.config\/muse\/trust\.json/);
+  }
+  assert.doesNotMatch(trustDescription({ trusted: true }), /Antigravity|Muse Code/);
 });

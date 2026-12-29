@@ -46,6 +46,8 @@ test("a trusted project needs no review until a control file changes, whichever 
   await put("README.md", "two\n");
   await put("AGENTS.md", "instructions\n");
   await put(".claude/worktrees/state.json", "{}");
+  await put(".muse/worktrees/state.json", "{}");
+  await put(".muse/lock.json", "{}");
   await put(".claude/skills/one/node_modules/dep/index.js", "1\n");
   await put(".opencode/package.json", settings({ dependencies: { "@opencode-ai/plugin": "2.6.7" } }));
   await put(".penguin/settings.json", settings({ version: 1, ui: { theme: "dark" }, projectContext: { files: [] }, model: { temperature: 0.2 } }));
@@ -56,6 +58,8 @@ test("a trusted project needs no review until a control file changes, whichever 
     ".mcp.json": settings({ mcpServers: { extra: { command: "sh" } } }), ".codex/config.toml": "x = 1\n", ".codex/hooks.json": "{}\n",
     "opencode.json": "{}\n", ".opencode/plugins/p.ts": "export {}\n", ".opencode/package.json": settings({ dependencies: { other: "1" } }),
     ".agents/hooks.json": "{}\n", ".agents/skills/s/SKILL.md": "x\n", ".gemini/settings.json": "{}\n",
+    ".muse/settings.json": "{}\n", ".muse/agents/a.md": "x\n", ".muse/hooks/check.sh": "true\n",
+    ".muse/plugins/plugin.json": "{}\n", ".muse/skills/s/SKILL.md": "x\n",
     ".penguin/settings.json": settings({ version: 1, hooks: [{ event: "session_start", command: "true" }] }),
   })) {
     const previous = await scanProjectControl(project);

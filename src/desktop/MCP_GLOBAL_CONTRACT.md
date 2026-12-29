@@ -22,9 +22,9 @@ saving (409 "already used by a harness MCP server").
 
 ## Trust and permissions
 
-- A global server is **opt-in per project**. Its capability entry has `scope: "global"` and `projectOptIn: true`, and it resolves to `state: "disabled", reason: "opt-in"` until the project enables it with `PATCH /api/capabilities { runtime, id: "mcp:<name>", enabled: true }`. This applies to both `penguin` and `antigravity`. Adding or migrating a global server never grants access to other projects.
+- A global server is **opt-in per project**. Its capability entry has `scope: "global"` and `projectOptIn: true`, and it resolves to `state: "disabled", reason: "opt-in"` until the project enables it with `PATCH /api/capabilities { runtime, id: "mcp:<name>", enabled: true }`. This applies to Penguin and each ACP runtime. Adding or migrating a global server never grants access to other projects.
 - Adding a server with `PUT /api/preferences { kind: "mcp", … }` while a project is open enables it for that project only. An explicit "off" choice in that project is kept.
-- Sandbox rules (`allowExternalMcp`, network), permission rules, approvals and the ACP sharing rules (HTTPS, and `shareWithRuntimes` or the legacy `shareWithAntigravity`) apply unchanged. Grants for a new server enable it for Penguin, Antigravity and OpenCode choices (`MCP_GRANT_RUNTIMES`).
+- Sandbox rules (`allowExternalMcp`, network), permission rules, approvals and the ACP sharing rules (HTTPS, and `shareWithRuntimes` or the legacy `shareWithAntigravity`) apply unchanged. Grants for a new server enable it for Penguin, Antigravity, OpenCode and Muse Code choices (`MCP_GRANT_RUNTIMES`).
 - Global stdio servers have no fixed working directory. They start in the workspace of the run that uses them, inside that run's sandbox. A migrated server keeps a custom `cwd` it already had.
 
 ## Tool call limit
@@ -38,7 +38,7 @@ saving (409 "already used by a harness MCP server").
 
 ## Local servers in external runtimes
 
-Antigravity and OpenCode load HTTP MCP servers only. A desktop stdio server the user shares with one of them (`shareWithRuntimes`, which now accepts stdio servers with a non-empty `command`; HTTP servers still need HTTPS) reaches it through a loopback proxy (`src/desktop/stdio-mcp-proxy.ts`):
+Penguin sends Antigravity, OpenCode and Muse Code HTTP MCP servers only. Muse skips ACP-supplied servers in folders it does not trust. A desktop stdio server the user shares with one of these runtimes (`shareWithRuntimes`, which accepts stdio servers with a non-empty `command`; HTTP servers still need HTTPS) reaches it through a loopback proxy (`src/desktop/stdio-mcp-proxy.ts`):
 
 - **Gates.** All must hold: the runtime uses `mcp: "shared-https"`; the server is explicitly shared with that runtime; its capability is active for the project and it is not disabled; its name is not the reserved delegation name; it comes from the desktop's own servers, never from repository `penguin.json`; and the run's sandbox, built from the run's policy (`read-only`, `workspace-write`, `full-access` → off), allows external MCP. Otherwise it is not offered, and a sandbox refusal is logged on the run stream. At most 16 servers per run.
 - **Slots.** Each server gets one slot per run (and per delegate of a run): `http://127.0.0.1:<port>/api/mcp/proxy/<32 hex>` with its own 32-byte bearer token. A token opens only its own slot. Slots are revoked when the run or delegate ends; the token then returns 401.

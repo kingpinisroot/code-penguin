@@ -312,7 +312,7 @@ test("bootstrap.integrations reports shared statuses and setup states without ho
   assert.deepEqual(integrations.reasonLabels, REASON_LABELS);
   assert.deepEqual(Object.keys(integrations).sort(),
     ["defaultRuntime", "hooks", "mcp", "plugins", "reasonLabels", "skills", "statusLabels", "statuses"]);
-  const runtimeIds = ["penguin", "codex", "antigravity", "opencode", "claude"];
+  const runtimeIds = ["penguin", "codex", "antigravity", "opencode", "claude", "muse"];
 
   const validateGroup = (kind) => {
     const group = integrations[kind];

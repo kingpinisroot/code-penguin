@@ -167,7 +167,7 @@ export function mountRuntimePicker(deps: RuntimePickerDeps) {
     ["brand-gemini", /^(gemini|gemma)(?=\d|$)/],
     ["brand-deepseek", /^deepseek(?=\d|$)/],
     ["brand-qwen", /^(qwen|qwq)(?=\d|$)/],
-    ["brand-meta", /^llama(?=\d|$)/],
+    ["brand-meta", /^(llama|muse)(?=\d|$)/],
     ["brand-mistral", /^(mistral|mixtral|codestral|devstral)(?=\d|$)/],
     ["brand-xai", /^grok(?=\d|$)/],
     ["brand-glm", /^(glm|chatglm)(?=\d|$)/],

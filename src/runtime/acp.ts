@@ -1,5 +1,5 @@
 // Shared Agent Client Protocol (ACP v1) client for external runtimes that
-// speak ACP over standard input and output (Antigravity, OpenCode).
+// speak ACP over standard input and output (Antigravity, OpenCode, Muse Code).
 //
 // Penguin never advertises the `fs` or `terminal` client capabilities: the
 // agent keeps its own file and process access, and Penguin's boundary is the
@@ -21,7 +21,9 @@ export { acpActivities } from "./acp-events.js";
 /** Run one ACP turn: open or reopen the session, apply settings, prompt, and stream updates. */
 export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promise<RuntimeTerminal | void> {
   turn.signal.throwIfAborted();
-  const rpc = await connect(profile, turn.cwd, turn.policy, profile.args(turn.policy), acpPenguinShell(turn), turn.trusted);
+  const penguinShell = acpPenguinShell(turn);
+  const args = profile.args(turn.policy, { penguinShell, trusted: turn.trusted, selection: turn.selection });
+  const rpc = await connect(profile, turn.cwd, turn.policy, args, penguinShell, turn.trusted);
   let sessionId: string | undefined;
   let model: string | undefined;
   let prompting = false;
@@ -281,6 +283,7 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
     async function select(category: string, value: string | undefined, required = true) {
       if (!value) return;
       const option = configOption(advertised, category);
+      if (category === "thought_level" && profile.effortViaArgs && !option.id) return;
       if (!option.id || !option.choices.some(({ id }) => id === value)) {
         if (!required) return;
         throw new Error(`${profile.label} does not advertise that ${category === "model" ? "model" : "reasoning level"} in this session.`);
